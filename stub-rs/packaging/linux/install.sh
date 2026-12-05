@@ -1,23 +1,25 @@
 #!/bin/sh
 # tar.gz 安装脚本（在解压目录里跑）。Linux 只发 musl 全静态包，所以这一个脚本
-# 就是 Debian/Ubuntu/CentOS/RHEL/Alma/Rocky/Alpine 的统一安装入口。
+# 就是 Debian/Ubuntu/CentOS/RHEL/Alma/Rocky/Alpine 的统一安装入口；macOS 用同一个
+# 脚本，但常驻交给 launchd（LaunchDaemon），不是 systemd。
 #
-#   ./install.sh                          # 当前用户：~/.local/bin/stubd + ~/.config/stubd/config.toml
-#   sudo ./install.sh --system            # root：/usr/local/bin/stubd + /etc/stubd/config.toml + systemd 单元
+#   ./install.sh                           # 当前用户：~/.local/bin/stubd + ~/.config/stubd/config.toml
+#   sudo ./install.sh --system             # root：/usr/local/bin/stubd + /etc/stubd/config.toml + 服务
 #   sudo ./install.sh --system \
 #        --center wss://center/satnet/tunnel --secret <link_secret> \
 #        --account <中心用户名> [--engine-base http://127.0.0.1:11434]
-#                                         # 顺手把配置写好，装完直接开机自启并启动
-#   sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制/单元；保留配置与账本
+#                                          # 顺手把配置写好，装完直接开机自启并启动
+#   sudo ./install.sh --system --uninstall  # 停服 + 取消自启 + 删二进制/服务；保留配置与账本
 #
-# --system 默认 systemctl enable --now（激进）：令牌都给了就直接开机自启并连上中心。
-# 只有一种情况不 --now：配置里 link_secret 还是示例占位符 —— 那样进程会立刻退出、
-# 被 Restart=always 反复拉起，中心侧还多一台「连不上」的机器；这时单元已 enable，
-# 脚本会打印一条 systemctl start 的提示。
+# --system 默认「开机自启 + 立即启动」（刻意激进）：令牌都给了就直连中心。
+# 只有一种情况不立即启动：配置里 link_secret 还是示例占位符 —— 那样进程会立刻退出、
+# 被 Restart=always / KeepAlive 反复拉起，中心侧还多一台「连不上」的机器；这时服务已
+# 设为自启，脚本会打印一条手动 start 的提示。
 set -eu
 
 BIN=./bin/stubd
 UNIT=./share/satnet/satnet-stubd.service
+PLIST=./share/satnet/com.satnet.stubd.plist
 EXAMPLE=./etc/stubd/config.example.toml
 SYSTEM=0
 UNINSTALL=0
@@ -34,21 +36,31 @@ while [ $# -gt 0 ]; do
     --secret) SECRET="$2"; shift 2 ;;
     --account) ACCOUNT="$2"; shift 2 ;;
     --engine-base) ENGINE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
 
+OS="$(uname -s)"
 CFG_SYSTEM=/etc/stubd/config.toml
 UNIT_SYSTEM=/etc/systemd/system/satnet-stubd.service
+PLIST_SYSTEM=/Library/LaunchDaemons/com.satnet.stubd.plist
+LAUNCHD_LABEL=com.satnet.stubd      # launchctl 用 label 寻址，不是文件路径
 TMPFILES=/usr/lib/tmpfiles.d/stubd.conf
 STATE_DIR=/var/lib/stubd
+LOG_MAC=/var/log/satnet-stubd.log   # plist 里 StandardOut/ErrorPath 指到这里
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
 
-# 服务以 User=stubd 跑：属组只有 stubd + 0640 才是「凭据只给这个服务读」，
-# 0600 + 属主 root 等于让节点起不来、只报一句 Permission denied（实测踩过）。
+# 服务身份与配置权限要配套：Linux 上 unit 里写 User=stubd，属组只有 stubd + 0640 才是
+# 「凭据只给这个服务读」，0600 + 属主 root 等于让节点起不来、只报一句 Permission denied
+# （实测踩过）。macOS 的 LaunchDaemon 默认以 root 跑，没有 stubd 这个用户可降，所以
+# 改成 root:wheel + 0600 —— 别照抄 Linux 那套 0640，那在 mac 上没有任何组能读。
 protect_config() { # $1 = 配置文件路径
+  if [ "$OS" = Darwin ]; then
+    chown root:wheel "$1"; chmod 600 "$1"
+    return 0
+  fi
   chmod 640 "$1"
   if id stubd >/dev/null 2>&1; then
     chown root:stubd "$1"
@@ -63,7 +75,10 @@ protect_config() { # $1 = 配置文件路径
   fi
 }
 
+# mac 上没有 useradd/groupadd/getent；建一个 daemon 用户要走 sysadminctl/dscl，那是另一套
+# 故事。当前 LaunchDaemon 以 root 常驻，先不建用户（少一个「建不出来还以为建好了」的坑）。
 ensure_user() {
+  [ "$OS" = Darwin ] && return 1
   if ! getent group stubd >/dev/null 2>&1; then
     groupadd -r stubd 2>/dev/null || addgroup --system stubd 2>/dev/null || true
   fi
@@ -78,21 +93,30 @@ ensure_user() {
 # ---------------------------------------------------------------- 卸载
 if [ "$UNINSTALL" = "1" ]; then
   [ "$(id -u)" = 0 ] || { echo "--uninstall 需要 root（或用 sudo）" >&2; exit 1; }
-  if have_systemd; then
+  removed=""
+  if [ "$OS" = Darwin ]; then
+    # label 寻址，plist 已经删掉也先 bootout，免得 launchd 里留个孤儿定义。
+    launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 ||
+      launchctl unload -w "$PLIST_SYSTEM" >/dev/null 2>&1 || true
+    rm -f "$PLIST_SYSTEM"
+    removed="/usr/local/bin/stubd、LaunchDaemon $PLIST_SYSTEM"
+  elif have_systemd; then
     systemctl disable --now satnet-stubd >/dev/null 2>&1 || true
     systemctl stop satnet-stubd >/dev/null 2>&1 || true
     rm -f "$UNIT_SYSTEM"
     systemctl daemon-reload || true
+    removed="/usr/local/bin/stubd、systemd 单元、tmpfiles.d 条目"
   else
     echo "本机没有 systemd：先手动停掉 stubd 进程再删二进制。" >&2
+    removed="/usr/local/bin/stubd"
   fi
   rm -f /usr/local/bin/stubd "$TMPFILES" "$UNIT_SYSTEM"
-  echo "已卸载：/usr/local/bin/stubd、systemd 单元、tmpfiles.d 条目"
+  echo "已卸载：$removed"
   echo "保留（升级/重装还要用）："
   echo "  $CFG_SYSTEM                 # link_secret + account，这台机器的身份"
   echo "  $STATE_DIR                  # 本地留底账本"
   echo "彻底清掉：rm -f $CFG_SYSTEM && rm -rf $STATE_DIR"
-  echo "注意：删了 link_secret 就等于换一台节点，中心侧渠道与历史结算不会跟着走。"
+  echo "注意：删了 link_secret 就等于换一台节点，中心侧的渠道与历史结算不会跟着走。"
   exit 0
 fi
 
@@ -105,9 +129,17 @@ if [ "$SYSTEM" = 1 ]; then
   mkdir -p /etc/stubd
   [ -f "$CFG_SYSTEM" ] || install -m 644 "$EXAMPLE" "$CFG_SYSTEM"
   install -m 644 "$EXAMPLE" /etc/stubd/config.example.toml
-  ensure_user || echo "（建不了 stubd 用户：服务会以 root 跑，建议手动 useradd stubd）" >&2
+  ensure_user || [ "$OS" = Darwin ] || echo "（建不了 stubd 用户：服务会以 root 跑，建议手动 useradd stubd）" >&2
   protect_config "$CFG_SYSTEM"
-  if have_systemd; then
+  if [ "$OS" = Darwin ]; then
+    [ -f "$PLIST" ] || { echo "包里缺 $PLIST（这份包不带 launchd 定义）" >&2; exit 1; }
+    # launchd 只认 /Library/LaunchDaemons 下 root:wheel、无写组权限的 plist，且文件名必须
+    # 与 Label 一致；否则 bootstrap 会静默不生效（或拒绝加载）。
+    mkdir -p /Library/LaunchDaemons
+    install -m 644 -o root -g wheel "$PLIST" "$PLIST_SYSTEM"
+    mkdir -p "$STATE_DIR"
+    chown root:wheel "$STATE_DIR"; chmod 755 "$STATE_DIR"
+  elif have_systemd; then
     install -m 644 "$UNIT" "$UNIT_SYSTEM"
     printf 'd %s 0750 stubd stubd -\n' "$STATE_DIR" > "$TMPFILES"
     systemd-tmpfiles --create "$TMPFILES" 2>/dev/null || mkdir -p "$STATE_DIR"
@@ -141,20 +173,37 @@ if [ -n "$CENTER" ] || [ -n "$SECRET" ] || [ -n "$ACCOUNT" ] || [ -n "$ENGINE" ]
 fi
 
 # ---------------------------------------------------------------- 启用
-# 激进默认：--system 一律开机自启。配置里令牌是实值就连上，仍是占位符就先不启动。
+# 激进默认：--system 一律设开机自启。配置里令牌是实值就连上，仍是占位符就先不启动。
 started=0
-if [ "$SYSTEM" = 1 ] && have_systemd; then
+secret_now=$(sed -n 's/^link_secret *= *"\(.*\)"$/\1/p' "$CFG" | head -1)
+real_secret=0
+case "$secret_now" in
+  ""|*请替换*|*"your "*|*"replace"*) : ;;
+  *) [ "${#secret_now}" -ge 16 ] && real_secret=1 ;;
+esac
+
+if [ "$SYSTEM" = 1 ] && [ "$OS" = Darwin ]; then
+  # bootstrap = 加载并开机自启（旧的 load -w 在启动后的 mac 上已不可靠）；kickstart 立刻跑
+  # 一次并复用已加载的定义，避免「已 bootout 过所以 bootstrap 报 already loaded」。
+  launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+  if launchctl bootstrap system "$PLIST_SYSTEM"; then
+    launchctl enable "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    if [ "$real_secret" = 1 ]; then
+      launchctl kickstart -k "system/$LAUNCHD_LABEL" && started=1
+    else
+      # plist 带 RunAtLoad，bootstrap 就会拉起来；实值缺失时靠 KeepAlive 会反复重启，
+      # 所以把已拉起的进程停掉，别在中心侧留一台连不上的机器。
+      launchctl kill TERM "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    fi
+  else
+    echo "launchctl bootstrap 失败：$PLIST_SYSTEM（确认 root、文件名与 Label 一致）" >&2
+  fi
+elif [ "$SYSTEM" = 1 ] && have_systemd; then
   systemctl daemon-reload || true
   systemctl enable satnet-stubd >/dev/null 2>&1 || true
-  secret_now=$(sed -n 's/^link_secret *= *"\(.*\)"$/\1/p' "$CFG" | head -1)
-  case "$secret_now" in
-    ""|*请替换*|*"your "*|*"replace"*) : ;;
-    *)
-      if [ "${#secret_now}" -ge 16 ]; then
-        systemctl restart satnet-stubd && started=1
-      fi
-      ;;
-  esac
+  if [ "$real_secret" = 1 ]; then
+    systemctl restart satnet-stubd && started=1
+  fi
 fi
 
 echo
@@ -162,9 +211,16 @@ echo "下一步："
 echo "  1) 检查配置：$CFG"
 echo "  2) 自检引擎：$DEST_BIN --self-check --config $CFG"
 if [ "$started" = "1" ]; then
-  echo "  3) 已开机自启并启动：journalctl -u satnet-stubd -f   # 看到 registered 即接入"
+  if [ "$OS" = Darwin ]; then
+    echo "  3) 已设开机常驻并启动：sudo tail -f $LOG_MAC   # 看到 registered 即接入"
+  else
+    echo "  3) 已开机自启并启动：journalctl -u satnet-stubd -f   # 看到 registered 即接入"
+  fi
 else
-  if [ "$SYSTEM" = 1 ] && have_systemd; then
+  if [ "$SYSTEM" = 1 ] && [ "$OS" = Darwin ]; then
+    echo "  3) 已设开机常驻，但未启动（$CFG 里 link_secret 还是占位符/太短）："
+    echo "       sudo launchctl kickstart -k system/$LAUNCHD_LABEL"
+  elif [ "$SYSTEM" = 1 ] && have_systemd; then
     echo "  3) 已设开机自启，但未启动（$CFG 里 link_secret 还是占位符/太短）："
     echo "       sudo systemctl start satnet-stubd"
   else

@@ -49,12 +49,24 @@ mkdir -p "$OUT" "$STAGE"
 rm -f "$OUT"/stubd-*.tar.gz "$OUT"/stubd-*.deb "$OUT"/stubd-*.zip \
       "$OUT"/SHA256SUMS.txt "$OUT"/MANIFEST.json "$OUT"/VERSION
 
-# name | rust target | 说明
+# name | rust target | 说明 | 只有这种宿主能出
 read -r -d '' TARGETS <<'EOF' || true
-linux-amd64|x86_64-unknown-linux-musl|musl 全静态：与发行版 glibc 无关（CentOS 7+/Ubuntu 20+/Alpine 通用）
-linux-arm64|aarch64-unknown-linux-musl|musl 全静态：链接驱动用 aarch64-linux-gnu-gcc，crt 与 libc.a 由 rust-std 自带
-windows-amd64|x86_64-pc-windows-gnu|需要 mingw-w64
+linux-amd64|x86_64-unknown-linux-musl|musl 全静态：与发行版 glibc 无关（CentOS 7+/Ubuntu 20+/Alpine 通用）|linux
+linux-arm64|aarch64-unknown-linux-musl|musl 全静态：链接驱动用 aarch64-linux-gnu-gcc，crt 与 libc.a 由 rust-std 自带|linux
+windows-amd64|x86_64-pc-windows-gnu|需要 mingw-w64|linux
+macos-arm64|aarch64-apple-darwin|Apple 的 ld 链接，arm64 默认带 ad-hoc 签名（macOS 拒绝执行无签名的 arm64 二进制）|macos
+macos-amd64|x86_64-apple-darwin|同一份 macOS SDK，在 arm mac 上顺手把 x86_64 也编了|macos
 EOF
+
+# Mach-O 只能在 mac 上链接，这不是交叉工具链的事：宿主 GNU ld 出不了 Mach-O；免费且
+# 支持 Mach-O 的 ld.lld 喂给它合法目标文件也只差一样东西 —— Apple SDK 里的 libSystem
+# 链接 stub（实测报 "library not found for -lSystem"）。那半截是 Apple 专有、任何发行
+# 版都不带，所以 mac 的两个包由 mac runner 出。
+case "$(uname -s)" in
+  Linux)  HOST_OS=linux ;;
+  Darwin) HOST_OS=macos ;;
+  *)      HOST_OS=other ;;
+esac
 
 installed_targets="$(rustup target list --installed 2>/dev/null)"
 SKIPPED=""
@@ -66,9 +78,15 @@ emit_skip() { # name, reason
   echo "  $1: SKIP（$2）"
 }
 
-while IFS='|' read -r name rt note; do
+while IFS='|' read -r name rt note osreq; do
   [ -z "${name:-}" ] && continue
   if [ -n "$ONLY" ] && ! echo "$ONLY" | tr ',' '\n' | grep -qx "$name"; then continue; fi
+  # 宿主天生出不了的包不进 skipped_targets（那栏只留「本该能出却失败」的情况），
+  # 由 MANIFEST 的 not_buildable_here 按宿主列出，前端才不会渲染出两行同名占位。
+  if [ "${osreq:-$HOST_OS}" != "$HOST_OS" ]; then
+    echo "  $name: 跳过（宿主 $(uname -s) 出不了这种包）"
+    continue
+  fi
 
   if ! echo "$installed_targets" | grep -qx "$rt"; then
     emit_skip "$name" "未装 rust 目标：rustup target add $rt"
@@ -96,7 +114,10 @@ while IFS='|' read -r name rt note; do
   if [ "$SKIP_BUILD" = "0" ]; then
     # 发布构建必须刷新 build.rs 里的时间戳，否则 --version 里的构建时间是缓存值。
     touch "$ROOT/build.rs"
-    if ! timeout 2400 cargo build --release --target "$rt" --manifest-path "$ROOT/Cargo.toml" >/tmp/stubd-build-$name.log 2>&1; then
+    # mac 镜像默认没有 GNU 的 timeout(1)，缺了就裸跑，别把整轮出包带崩。
+    tmo=""
+    if command -v timeout >/dev/null 2>&1; then tmo="timeout 2400"; fi
+    if ! $tmo cargo build --release --target "$rt" --manifest-path "$ROOT/Cargo.toml" >/tmp/stubd-build-$name.log 2>&1; then
       emit_skip "$name" "构建失败，见 /tmp/stubd-build-$name.log"
       grep -E "^(error|collect2|ld:|undefined reference)" /tmp/stubd-build-$name.log | head -3 | sed 's/^/      /'
       continue
@@ -120,6 +141,19 @@ while IFS='|' read -r name rt note; do
       ;;
   esac
 
+  # darwin 产物必须有签名：arm64 macOS 直接拒绝执行无签名二进制。Apple 的 ld 默认会
+  # ad-hoc 签，这一步是门禁 —— 万一链接器换成不签名的（例如 lld），别把跑不起来的包发出去。
+  case "$rt" in
+    *-apple-darwin)
+      if command -v codesign >/dev/null 2>&1; then
+        if ! codesign -dvv "$RBIN" >/dev/null 2>&1; then
+          emit_skip "$name" "产物无签名（arm64 macOS 会拒绝执行）：codesign -s - $RBIN"
+          continue
+        fi
+      fi
+      ;;
+  esac
+
   # —— 安装树 ——
   ROOTDIR="stubd-$VERSION-$name"
   D="$STAGE/$ROOTDIR"
@@ -133,6 +167,12 @@ while IFS='|' read -r name rt note; do
   case "$rt" in
     *windows*)
       cp "$HERE/windows/install-service.ps1" "$HERE/windows/uninstall-service.ps1" "$D/"
+      ;;
+    *apple-darwin)
+      # mac 没有 systemd：随包给 LaunchDaemon，install.sh 里走 launchctl 那一套。
+      cp "$HERE/macos/com.satnet.stubd.plist" "$D/share/satnet/com.satnet.stubd.plist"
+      chmod 644 "$D/share/satnet/com.satnet.stubd.plist"
+      cp "$HERE/linux/install.sh" "$D/install.sh"; chmod 755 "$D/install.sh"
       ;;
     *)
       cp "$HERE/systemd/satnet-stubd.service" "$D/share/satnet/satnet-stubd.service"
@@ -214,9 +254,9 @@ done <<< "$TARGETS"
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
 ( cd "$OUT" && ls -1 | grep -E '^stubd-.*\.(tar\.gz|deb|zip)$' | sort | xargs -r sha256sum > SHA256SUMS.txt )
 
-python3 - "$OUT" "$VERSION" "$SKIPPED" "$BUILT" <<'PY' > "$OUT/MANIFEST.json"
+python3 - "$OUT" "$VERSION" "$SKIPPED" "$BUILT" "$HOST_OS" <<'PY' > "$OUT/MANIFEST.json"
 import hashlib, json, os, subprocess, sys
-out, version, skipped, built = sys.argv[1:5]
+out, version, skipped, built, host_os = sys.argv[1:6]
 arts = []
 for line in built.strip().splitlines():
     if not line.strip():

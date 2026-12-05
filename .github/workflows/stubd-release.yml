@@ -1,0 +1,110 @@
+name: stubd 出包
+
+# 为什么分两个 job：Mach-O 只能在 macOS 上链接。Linux 上不仅 GNU ld 出不了 Mach-O，
+# 连免费且支持 Mach-O 的 ld.lld 也只缺 Apple SDK 的 libSystem 链接 stub —— 那半截是
+# Apple 专有、不可自由再分发，所以 mac 的包必须由 macos runner 出，不是交叉工具链问题。
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths:
+      - "stub-rs/**"
+      - ".github/workflows/stubd-release.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stubd-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装交叉链接驱动（aarch64 gcc 与 mingw）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64 musl-tools
+
+      - name: 装 rust 目标
+        run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
+
+      - name: 出包（Linux 只出 musl 全静态，arm64 也在这台 x86 runner 上交叉）
+        working-directory: stub-rs
+        run: ./packaging/build.sh
+
+      - name: 自检产物（全静态 / SHA256SUMS 一致 / install.sh 行为）
+        working-directory: stub-rs
+        run: ./packaging/verify.sh
+
+      - name: 产物快照
+        working-directory: stub-rs
+        run: |
+          ls -la dist/*/
+          head -40 dist/*/MANIFEST.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubd-linux
+          path: stub-rs/dist/*/
+          if-no-files-found: error
+
+  macos:
+    # macos-latest 现在是 arm64 runner：本机出 arm64，同一份 SDK 顺手交叉出 x86_64。
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 rust 目标
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: 出包（Apple 的 ld 链接，arm64 自动 ad-hoc 签名）
+        working-directory: stub-rs
+        run: ./packaging/build.sh
+
+      - name: 看包里的 launchd 定义与签名状态
+        working-directory: stub-rs
+        run: |
+          set -e
+          d="$(ls -d dist/*/)"
+          ls -la "$d"
+          tar tzf "$d/stubd-"*-macos-arm64.tar.gz | sed -n '1,12p'
+          # 出包前 build.sh 已经用 codesign 门禁挡过一遍，这里只是把签名类型留进日志。
+          codesign -dvvv target/aarch64-apple-darwin/release/stubd 2>&1 | sed -n '1,8p' || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubd-macos
+          path: stub-rs/dist/*/
+          if-no-files-found: error
+
+  # 打 tag 时才建 Release：把两家的包凑到一处，给一个可以直接发给用户的下载页。
+  release:
+    needs: [linux, macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+
+      - name: 汇总上传
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          # -type f：artifact 的目录名本身也叫 stubd-linux / stubd-macos，
+          # 少了这个过滤会把目录当成待上传文件塞给 gh release create。
+          find out -type f -name 'stubd-*' -printf '%p\n' | sort | tee /tmp/files.txt
+          args=()
+          while IFS= read -r f; do args+=("$f"); done < /tmp/files.txt
+          [ ${#args[@]} -gt 0 ] || { echo "没有可发布的产物" >&2; exit 1; }
+          gh release create "$TAG" "${args[@]}" --title "stubd $TAG" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
