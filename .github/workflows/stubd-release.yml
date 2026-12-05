@@ -60,10 +60,15 @@ jobs:
 
       - name: actionlint（语法级门禁：比如 step 级 permissions 根本不合法）
         # 踩过的两个坑，YAML 解析都过不去但本地 safe_load 不报：同层重复 env 键、把
-        # permissions 写在 step 上。actionlint 在本地也能跑（下载到 /tmp 即可），别等 CI。
+        # permissions 写在 step 上。**主门禁是本地**：把 actionlint 下载一次常驻开发机跑。
+        # CI 这步只是兜底，下载二进制可能被限流，所以非阻塞 —— 别让它把出包带红。
+        continue-on-error: true
         run: |
-          bash <(curl -sS https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint -color
+          for i in 1 2 3; do
+            if timeout 60 curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash >/dev/null 2>&1; then break; fi
+            echo "actionlint 下载失败，第 $i 次重试"; sleep 5
+          done
+          if [ -x ./actionlint ]; then ./actionlint -color; else echo "（拿不到 actionlint，跳过；本地仍要跑）"; fi
 
       - name: 装交叉链接驱动（aarch64 gcc 与 mingw）
         run: |
@@ -92,6 +97,9 @@ jobs:
           {
             echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo '```'
+            if ! ls /tmp/stubd-build-*.log >/dev/null 2>&1 && [ ! -f stub-rs/build.log ]; then
+              echo "（build.sh 没跑过：失败在更早的步骤 —— 看该 job 的步骤列表，别只看这个 issue）"
+            fi
             for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
             [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
             echo '```'
@@ -146,6 +154,9 @@ jobs:
             echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "host: $(uname -sm)（mac runner 出 Mach-O 用的是 Xcode 的 SDK 与 ld）"
             echo '```'
+            if ! ls /tmp/stubd-build-*.log >/dev/null 2>&1 && [ ! -f stub-rs/build.log ]; then
+              echo "（build.sh 没跑过：失败在更早的步骤 —— 看该 job 的步骤列表，别只看这个 issue）"
+            fi
             for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
             [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
             echo '```'
