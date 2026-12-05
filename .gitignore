@@ -21,3 +21,6 @@ nohup.out
 
 # CI 里 tee 出来的出包日志（失败时会被贴进 issue）
 build.log
+
+# CI 自检下载的 actionlint 二进制
+/actionlint

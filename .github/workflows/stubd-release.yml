@@ -22,6 +22,10 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    # issues: write 是给「失败时把日志开成 issue」那步用的；step 级 permissions 不合法。
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
 
@@ -54,6 +58,13 @@ jobs:
           sys.exit(1 if bad else 0)
           PY
 
+      - name: actionlint（语法级门禁：比如 step 级 permissions 根本不合法）
+        # 踩过的两个坑，YAML 解析都过不去但本地 safe_load 不报：同层重复 env 键、把
+        # permissions 写在 step 上。actionlint 在本地也能跑（下载到 /tmp 即可），别等 CI。
+        run: |
+          bash <(curl -sS https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
       - name: 装交叉链接驱动（aarch64 gcc 与 mingw）
         run: |
           sudo apt-get update
@@ -72,8 +83,6 @@ jobs:
 
       - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
         if: failure()
-        permissions:
-          issues: write
         env:
           GH_TOKEN: ${{ github.token }}
           JOBSLUG: ${{ github.job }}
@@ -110,6 +119,9 @@ jobs:
   macos:
     # macos-latest 现在是 arm64 runner：本机出 arm64，同一份 SDK 顺手交叉出 x86_64。
     runs-on: macos-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
 
@@ -124,8 +136,6 @@ jobs:
 
       - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
         if: failure()
-        permissions:
-          issues: write
         env:
           GH_TOKEN: ${{ github.token }}
           JOBSLUG: ${{ github.job }}
