@@ -25,6 +25,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: workflow 自检（拦重复键：本地 safe_load 会静默容忍，GitHub 却直接拒绝整个文件）
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob, sys, yaml
+          class Strict(yaml.SafeLoader): pass
+          def nodup(loader, node, deep=False):
+              m = {}
+              for k, v in node.value:
+                  key = loader.construct_object(k, deep=deep)
+                  if key in m:
+                      raise ValueError(f"重复键 {key!r}（第 {k.start_mark.line + 1} 行）")
+                  m[key] = loader.construct_object(v, deep=deep)
+              return m
+          Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, nodup)
+          bad = 0
+          for f in sorted(glob.glob(".github/workflows/*.yml")):
+              try:
+                  d = yaml.load(open(f), Loader=Strict)
+              except Exception as e:
+                  print(f"{f}: {e}"); bad += 1; continue
+              jobs = d.get("jobs") or {}
+              trig = d.get(True) or d.get("on")      # YAML 1.1 会把 on 解析成布尔 True
+              if not jobs or not trig:
+                  print(f"{f}: jobs={list(jobs)} trigger={bool(trig)}"); bad += 1; continue
+              print(f"{f}: jobs={list(jobs)}")
+          sys.exit(1 if bad else 0)
+          PY
+
       - name: 装交叉链接驱动（aarch64 gcc 与 mingw）
         run: |
           sudo apt-get update
@@ -97,6 +126,7 @@ jobs:
       - name: 汇总上传
         env:
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           # -type f：artifact 的目录名本身也叫 stubd-linux / stubd-macos，
@@ -106,5 +136,3 @@ jobs:
           while IFS= read -r f; do args+=("$f"); done < /tmp/files.txt
           [ ${#args[@]} -gt 0 ] || { echo "没有可发布的产物" >&2; exit 1; }
           gh release create "$TAG" "${args[@]}" --title "stubd $TAG" --generate-notes
-        env:
-          GH_TOKEN: ${{ github.token }}
