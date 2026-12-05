@@ -25,7 +25,7 @@ PUBLISH_DIST="${STUB_PUBLISH_DIST:-0}"
 PUBLISH_TARGETS="${STUB_PUBLISH_TARGETS:-}"   # 空 = 全部
 BASE="${STUB_DOWNLOAD_BASE:-}"
 
-[ -f "$SRC" ] || { echo "找不到 $SRC（先跑 build.sh）" >&2; exit 1; }
+[ -f "$SRC" ] || { echo "找不到 ${SRC}（先跑 build.sh）" >&2; exit 1; }
 
 SUBDIR="satnet-stub-dist"
 

@@ -202,8 +202,18 @@ PY
       artifacts="$OUT/stubd-$VERSION-$name.zip"
       ;;
     *)
-      ( cd "$STAGE" && tar czf "$OUT/stubd-$VERSION-$name.tar.gz" \
-          --owner=0 --group=0 --mode='go-w' "$ROOTDIR" )
+      # 归一到 root:root，别让打包机的 uid/gid 混进发布包。GNU tar 还顺手抹掉组/其他写位
+      # （工作区挂载点把文档也标成 777）；但 macOS 自带的 bsdtar 不认 --mode 的符号写法
+      # （实测 "tar: Option --mode=go-w is not supported"），那边改用 --uid/--gid，写位靠
+      # stage 树里已经 chmod 好的权限。
+      # 先取版本再判断：直接 `tar --version | grep -q` 在 pipefail 下会被 grep 提前关管道
+      # 搞出 SIGPIPE，条件结果不可靠（这个坑在 verify.sh 里记过）。
+      tar_ver="$(tar --version 2>/dev/null | head -1 || true)"
+      case "$tar_ver" in
+        *"GNU tar"*) tar_norm="--owner=0 --group=0 --mode=go-w" ;;
+        *)           tar_norm="--uid=0 --gid=0" ;;
+      esac
+      ( cd "$STAGE" && tar czf "$OUT/stubd-$VERSION-$name.tar.gz" $tar_norm "$ROOTDIR" )
       artifacts="$OUT/stubd-$VERSION-$name.tar.gz"
       if [ "$MAKE_DEB" = "1" ] && command -v dpkg-deb >/dev/null 2>&1; then
         debarch=""
@@ -244,7 +254,7 @@ EOF
       ;;
   esac
 
-  echo "  $name: OK（$rt）"
+  echo "  $name: OK（${rt}）"
   for a in $artifacts; do
     BUILT="${BUILT}${name}|$(basename "$a")|$(sha256sum "$a" | cut -d' ' -f1)
 "

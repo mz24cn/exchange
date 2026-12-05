@@ -94,7 +94,7 @@ for f in stubd-*; do
           info=$(elfinfo "$bin/bin/stubd")
           want=3e; label=x86-64
           case "$f" in *linux-arm64*) want=b7; label=AArch64 ;; esac
-          [ "${info%% *}" = "$want" ] && ok "$f 架构=$label" || bad "$f 架构不是 $label（elf=$info）"
+          [ "${info%% *}" = "$want" ] && ok "$f 架构=$label" || bad "$f 架构不是 ${label}（elf=${info}）"
           [ "${info##* }" = static ] && ok "$f 全静态：与发行版 glibc 无关" \
             || bad "$f 带 PT_INTERP：这种包会挑目标机的 libc 版本"
           ;;

@@ -120,7 +120,7 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
-[ -f "$BIN" ] || { echo "找不到 $BIN（请在解压目录里运行）" >&2; exit 1; }
+[ -f "$BIN" ] || { echo "找不到 ${BIN}（请在解压目录里运行）" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 系统安装
 if [ "$SYSTEM" = 1 ]; then
@@ -132,7 +132,7 @@ if [ "$SYSTEM" = 1 ]; then
   ensure_user || [ "$OS" = Darwin ] || echo "（建不了 stubd 用户：服务会以 root 跑，建议手动 useradd stubd）" >&2
   protect_config "$CFG_SYSTEM"
   if [ "$OS" = Darwin ]; then
-    [ -f "$PLIST" ] || { echo "包里缺 $PLIST（这份包不带 launchd 定义）" >&2; exit 1; }
+    [ -f "$PLIST" ] || { echo "包里缺 ${PLIST}（这份包不带 launchd 定义）" >&2; exit 1; }
     # launchd 只认 /Library/LaunchDaemons 下 root:wheel、无写组权限的 plist，且文件名必须
     # 与 Label 一致；否则 bootstrap 会静默不生效（或拒绝加载）。
     mkdir -p /Library/LaunchDaemons
@@ -156,7 +156,7 @@ else
   install -m 755 "$BIN" "$DEST_BIN"
   [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
   chmod 600 "$CFG"   # 用户级安装：只有你自己可读，够了
-  echo "已安装到 $DEST_BIN（确认 PATH 里有 ~/.local/bin）"
+  echo "已安装到 ${DEST_BIN}（确认 PATH 里有 ~/.local/bin）"
 fi
 
 # ---------------------------------------------------------------- 写配置
@@ -196,7 +196,7 @@ if [ "$SYSTEM" = 1 ] && [ "$OS" = Darwin ]; then
       launchctl kill TERM "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
     fi
   else
-    echo "launchctl bootstrap 失败：$PLIST_SYSTEM（确认 root、文件名与 Label 一致）" >&2
+    echo "launchctl bootstrap 失败：${PLIST_SYSTEM}（确认 root、文件名与 Label 一致）" >&2
   fi
 elif [ "$SYSTEM" = 1 ] && have_systemd; then
   systemctl daemon-reload || true
