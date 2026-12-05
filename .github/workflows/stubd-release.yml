@@ -64,7 +64,32 @@ jobs:
 
       - name: 出包（Linux 只出 musl 全静态，arm64 也在这台 x86 runner 上交叉）
         working-directory: stub-rs
-        run: ./packaging/build.sh
+        run: |
+          # tee 到文件是为了失败时还能把日志带出去（见下一步）；PIPESTATUS 保住真实退出码，
+          # 否则 tee 成功会把出包失败盖成成功。
+          ./packaging/build.sh 2>&1 | tee build.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
+        if: failure()
+        permissions:
+          issues: write
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBSLUG: ${{ github.job }}
+        run: |
+          set +e
+          b=$(mktemp)
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo '```'
+            for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
+            [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
+            echo '```'
+          } > "$b"
+          title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
+          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
+          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
 
       - name: 自检产物（全静态 / SHA256SUMS 一致 / install.sh 行为）
         working-directory: stub-rs
@@ -93,7 +118,31 @@ jobs:
 
       - name: 出包（Apple 的 ld 链接，arm64 自动 ad-hoc 签名）
         working-directory: stub-rs
-        run: ./packaging/build.sh
+        run: |
+          ./packaging/build.sh 2>&1 | tee build.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
+        if: failure()
+        permissions:
+          issues: write
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBSLUG: ${{ github.job }}
+        run: |
+          set +e
+          b=$(mktemp)
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "host: $(uname -sm)（mac runner 出 Mach-O 用的是 Xcode 的 SDK 与 ld）"
+            echo '```'
+            for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
+            [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
+            echo '```'
+          } > "$b"
+          title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
+          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
+          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
 
       - name: 看包里的 launchd 定义与签名状态
         working-directory: stub-rs
