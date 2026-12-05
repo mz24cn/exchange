@@ -90,7 +90,7 @@ for f in stubd-*; do
       tar xzf "$f" -C "$tmp"
       bin="$tmp/$(tar tzf "$f" | head -1)"
       case "$f" in
-        *linux-amd64*|*linux-arm64*)
+        *linux-x86_64*|*linux-arm64*)
           info=$(elfinfo "$bin/bin/stubd")
           want=3e; label=x86-64
           case "$f" in *linux-arm64*) want=b7; label=AArch64 ;; esac
@@ -115,6 +115,7 @@ for f in stubd-*; do
     *.deb)
       dpkg-deb -f "$f" Package Version Architecture >/dev/null 2>&1 && ok "$f 元数据可读" || bad "$f 元数据缺失"
       arch=$(dpkg-deb -f "$f" Architecture)
+      # deb 文件名保持 Debian 的架构写法（amd64），只有 tar 包用 x86_64 —— 两套写法各有主人，别混
       case "$f" in *_linux-amd64.deb) [ "$arch" = amd64 ] || bad "$f Architecture=$arch";; *_linux-arm64.deb) [ "$arch" = arm64 ] || bad "$f Architecture=$arch";; esac
       deblist=$(dpkg-deb -c "$f" 2>/dev/null)
       for need in ./usr/local/bin/stubd ./etc/stubd/config.example.toml ./usr/lib/systemd/system/satnet-stubd.service ./usr/lib/tmpfiles.d/stubd.conf; do
@@ -150,7 +151,7 @@ done
 # 本机可执行性（只跑与架构无关的 --version / --print-paths）
 NATIVE=""
 case "$(uname -m)" in
-  x86_64)  NATIVE=$(ls "$OUT"/stubd-*-linux-amd64.tar.gz   2>/dev/null | head -1) ;;
+  x86_64)  NATIVE=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz   2>/dev/null | head -1) ;;
   aarch64) NATIVE=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz   2>/dev/null | head -1) ;;
 esac
 if [ -n "${NATIVE:-}" ] && [ -f "$NATIVE" ]; then
@@ -174,7 +175,7 @@ CROSS=""
 XARCH=""
 case "$(uname -m)" in
   x86_64)  CROSS=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz 2>/dev/null | head -1); XARCH=aarch64-unknown-linux-musl ;;
-  aarch64) CROSS=$(ls "$OUT"/stubd-*-linux-amd64.tar.gz 2>/dev/null | head -1); XARCH=x86_64-unknown-linux-musl
+  aarch64) CROSS=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz 2>/dev/null | head -1); XARCH=x86_64-unknown-linux-musl
            QEMU="$(command -v qemu-x86_64-static || command -v qemu-x86_64 || true)" ;;
 esac
 if [ -n "${QEMU:-}" ] && [ -n "${CROSS:-}" ] && [ -f "$CROSS" ]; then

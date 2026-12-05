@@ -216,12 +216,19 @@ jobs:
             find out | head -40
             exit 1
           fi
-          gh release create "$TAG" "${args[@]}" --repo "$GITHUB_REPOSITORY" \
-            --title "stubd $TAG" --generate-notes 2>/tmp/gh.err
-          rc=$?
-          echo "gh release create 退出码 $rc"
-          sed 's/^/  /' /tmp/gh.err
-          exit "$rc"
+          # 同一 tag 重跑必须幂等：create 在 release 已存在时会失败；改名后旧包名的资产
+          # 也不能留着跟新包名并存（两个只差 arch 写法的包并排挂着是坑）。
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release 已存在 -> 先删旧资产再传新的"
+            for id in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].id"); do
+              gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/releases/assets/${id}" >/dev/null \
+                || echo "  删资产 id=${id} 失败（不阻塞，稍后手动清）"
+            done
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes "上传中…"
+          fi
+          gh release upload "$TAG" "${args[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes-file /tmp/notes.md
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}

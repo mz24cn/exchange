@@ -9,7 +9,7 @@
 #   STUB_PUBLISH_DIST=1 ./packaging/publish-manifest.sh
 #
 #   # 只想带上当前机器架构的包：
-#   STUB_PUBLISH_DIST=1 STUB_PUBLISH_TARGETS="linux-amd64 windows-amd64" ./packaging/publish-manifest.sh
+#   STUB_PUBLISH_DIST=1 STUB_PUBLISH_TARGETS="linux-x86_64 windows-x86_64" ./packaging/publish-manifest.sh
 #
 # download_base 没设且没开 STUB_PUBLISH_DIST 时**不生成下载链接**：首页会显示
 # 「向管理员索取安装包」，而不是指向一个不存在的路径。

@@ -24,7 +24,7 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar xzf stubd-0.1.0-linux-amd64.tar.gz && cd stubd-0.1.0-linux-amd64   # arm64 换 arch
+tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
 sudo ./install.sh --system \
     --center wss://你的中心/satnet/tunnel \
     --secret <节点令牌> --account <你的中心用户名>
@@ -71,9 +71,31 @@ Get-ScheduledTaskInfo -TaskName satnet-stubd
 
 ## macOS
 
-macOS 二进制需在 macOS 上构建（`cargo build --release --target aarch64-apple-darwin`），
-随包的 `com.satnet.stubd.plist` + `install-macos.sh` 提供 LaunchDaemon 安装；
-身份与配置路径与 Linux 相同。
+包名同样是架构本身：`stubd-<ver>-macos-arm64.tar.gz`、`stubd-<ver>-macos-x86_64.tar.gz`。
+这两个包只能在 macOS 上产出（Apple 的 ld 与 SDK），所以由 GitHub Actions 的 `macos-latest`
+runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（`libSystem.tbd` 之类），
+不是源码问题 —— 源码 `cargo check --target aarch64-apple-darwin` 早就过。
+
+```sh
+tar xzf stubd-0.1.0-macos-arm64.tar.gz && cd stubd-0.1.0-macos-arm64   # Intel 换 x86_64
+sudo ./install.sh --system \
+    --center wss://你的中心/satnet/tunnel \
+    --secret <节点令牌> --account <你的中心用户名>
+# 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
+sudo launchctl print system/com.satnet.stubd        # 看是否已加载
+log stream --predicate 'process == "stubd"'          # 或看 /var/log/satnet-stubd.log
+sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制，保留配置
+```
+
+签名这一层要说清楚，否则装不上时找不到原因：
+
+- CI 出的是 **ad-hoc 签名**（arm64 由 Apple 的 ld 自动签，x86_64 由 build.sh 补 `codesign --sign -`）。
+  ad-hoc 只保证「在这台机器上能跑」；从浏览器下载会带 quarantine 属性，Gatekeeper 仍可能拦。
+  正式对外分发要 Developer ID 签名 + `notarize`，那一步只能在有 Apple 开发者账号的机器/CI 上做。
+- 遇到 `killed`/`cannot be opened`：先 `xattr -d com.apple.quarantine bin/stubd`，
+  再 `codesign -dv bin/stubd` 确认签名段在不在。
+- launchd 下环境变量与登录 shell 不同，plist 里已显式设 `HOME` 与 `STUB_STATE_DIR=/var/lib/stubd`；
+  不显式设，重启后配置与本地账本会落到工作目录，中心会把它当成另一台节点。
 
 ## 配置
 

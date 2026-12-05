@@ -2,7 +2,7 @@
 # stubd 发布打包：本机 + 可交叉构建的目标。
 #
 #   ./packaging/build.sh                      # 构建所有能构建的目标
-#   ./packaging/build.sh --only linux-amd64,windows-amd64
+#   ./packaging/build.sh --only linux-x86_64,windows-x86_64
 #   ./packaging/build.sh --skip-build         # 复用已有 target/ 产物只打包
 #   ./packaging/build.sh --deb                # 额外再出 .deb（默认不出）
 #
@@ -51,11 +51,11 @@ rm -f "$OUT"/stubd-*.tar.gz "$OUT"/stubd-*.deb "$OUT"/stubd-*.zip \
 
 # name | rust target | 说明 | 只有这种宿主能出
 read -r -d '' TARGETS <<'EOF' || true
-linux-amd64|x86_64-unknown-linux-musl|musl 全静态：与发行版 glibc 无关（CentOS 7+/Ubuntu 20+/Alpine 通用）|linux
+linux-x86_64|x86_64-unknown-linux-musl|musl 全静态：与发行版 glibc 无关（CentOS 7+/Ubuntu 20+/Alpine 通用）|linux
 linux-arm64|aarch64-unknown-linux-musl|musl 全静态：链接驱动用 aarch64-linux-gnu-gcc，crt 与 libc.a 由 rust-std 自带|linux
-windows-amd64|x86_64-pc-windows-gnu|需要 mingw-w64|linux
+windows-x86_64|x86_64-pc-windows-gnu|需要 mingw-w64|linux
 macos-arm64|aarch64-apple-darwin|Apple 的 ld 链接，arm64 默认带 ad-hoc 签名（macOS 拒绝执行无签名的 arm64 二进制）|macos
-macos-amd64|x86_64-apple-darwin|同一份 macOS SDK，在 arm mac 上顺手把 x86_64 也编了|macos
+macos-x86_64|x86_64-apple-darwin|同一份 macOS SDK，在 arm mac 上顺手把 x86_64 也编了|macos
 EOF
 
 # Mach-O 只能在 mac 上链接，这不是交叉工具链的事：宿主 GNU ld 出不了 Mach-O；免费且
@@ -144,7 +144,7 @@ while IFS='|' read -r name rt note osreq; do
   # darwin 产物里 arm64 必须有签名：arm64 macOS 直接拒绝执行无签名二进制。Apple 的 ld 对
   # arm64 默认 ad-hoc 签，这一步是门禁 —— 万一链接器换成不签名的（例如 lld），别把跑不起来
   # 的包发出去。x86_64 不能套用这条：ld 默认不给 x86_64 ad-hoc 签，而 x86_64 macOS 允许未
-  # 签名二进制执行（实测门禁曾把 macos-amd64 整个误跳过）。
+  # 签名二进制执行（实测门禁曾把 macos-x86_64 整个误跳过）。
   case "$rt" in
     aarch64-apple-darwin)
       if command -v codesign >/dev/null 2>&1 && ! codesign -dvv "$RBIN" >/dev/null 2>&1; then
@@ -226,7 +226,7 @@ PY
       artifacts="$OUT/stubd-$VERSION-$name.tar.gz"
       if [ "$MAKE_DEB" = "1" ] && command -v dpkg-deb >/dev/null 2>&1; then
         debarch=""
-        case "$name" in linux-amd64*) debarch=amd64 ;; linux-arm64) debarch=arm64 ;; esac
+        case "$name" in linux-x86_64*) debarch=amd64 ;; linux-arm64) debarch=arm64 ;; esac
         if [ -n "$debarch" ]; then
           R="$STAGE/debroot-$name"
           rm -rf "$R"
@@ -255,8 +255,8 @@ Description: SatNet 本地供给桩（stubd）
  构建目标：$rt
  适用说明：$note
 EOF
-          dpkg-deb --build --root-owner-group "$R" "$OUT/stubd-${VERSION}_${name}.deb" >/dev/null \
-            && artifacts="$artifacts $OUT/stubd-${VERSION}_${name}.deb"
+          dpkg-deb --build --root-owner-group "$R" "$OUT/stubd-${VERSION}_linux-${debarch}.deb" >/dev/null \
+            && artifacts="$artifacts $OUT/stubd-${VERSION}_linux-${debarch}.deb"
           rm -rf "$R"
         fi
       fi
@@ -301,7 +301,7 @@ manifest = {
     "skipped_targets": skips,
     "not_buildable_here": [
         {"target": "macos-arm64", "reason": "Linux 上无法链接 Mach-O：需要 macOS 真机或 osxcross"},
-        {"target": "macos-amd64", "reason": "同上"},
+        {"target": "macos-x86_64", "reason": "同上"},
     ],
 }
 print(json.dumps(manifest, ensure_ascii=False, indent=2))
