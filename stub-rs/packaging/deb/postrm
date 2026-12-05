@@ -1,0 +1,10 @@
+#!/bin/sh
+# purge 也不删配置：/etc/stubd/config.toml 里的 link_secret 就是这台机器的身份，
+# 中心侧会把这台机器当新节点，历史结算与渠道归属就断了。
+set -e
+if [ "$1" = purge ]; then
+    rm -f /etc/stubd/config.example.toml /usr/lib/tmpfiles.d/stubd.conf
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+    echo "已保留：/etc/stubd/config.toml（含 link_secret，等于这台机器的身份）、/var/lib/stubd（本地留底账本）。"
+    echo "确认不再需要时手动删除： rm -rf /etc/stubd /var/lib/stubd"
+fi

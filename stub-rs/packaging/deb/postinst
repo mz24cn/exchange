@@ -1,0 +1,46 @@
+#!/bin/sh
+# 只准备运行环境，不自动启动：示例配置里的占位令牌会让服务反复重启，
+# 中心侧还会看到一台「连不上」的节点。装完后由人填配置再 enable。
+set -e
+
+if ! getent group stubd >/dev/null 2>&1; then
+    addgroup --system stubd 2>/dev/null || groupadd -r stubd || true
+fi
+if ! id stubd >/dev/null 2>&1; then
+    adduser --system --ingroup stubd --no-create-home --home /var/lib/stubd \
+        --shell /usr/sbin/nologin stubd 2>/dev/null \
+        || useradd -r -g stubd -d /var/lib/stubd -s /sbin/nologin stubd || true
+fi
+
+mkdir -p /var/lib/stubd /etc/stubd
+chown stubd:stubd /var/lib/stubd
+chmod 750 /var/lib/stubd
+
+if [ ! -f /etc/stubd/config.toml ]; then
+    cp /etc/stubd/config.example.toml /etc/stubd/config.toml
+fi
+chown root:stubd /etc/stubd/config.toml
+# 不是 0600：服务以 stubd 用户运行，0600 + 属主 root 等于让节点起不来，
+# 而且只报一句 "Permission denied"（实测踩过）。凭据的保护靠「属组只有 stubd」，
+# 不是靠「只有 root 能读」。
+chmod 640 /etc/stubd/config.toml
+if command -v su >/dev/null 2>&1 && id stubd >/dev/null 2>&1; then
+    if ! su -s /bin/sh stubd -c 'test -r /etc/stubd/config.toml' 2>/dev/null; then
+        echo "警告：stubd 用户读不到 /etc/stubd/config.toml，服务会起不来。" >&2
+        echo "      修：chown root:stubd /etc/stubd/config.toml && chmod 640 /etc/stubd/config.toml" >&2
+    fi
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+
+echo
+echo "下一步（必须）："
+echo "  1) 编辑 /etc/stubd/config.toml，填 center_url 和 link_secret"
+echo "  2) stubd --self-check --config /etc/stubd/config.toml   # 确认能列出本地模型"
+echo "  3) systemctl enable --now satnet-stubd"
+echo "  4) journalctl -u satnet-stubd -f                 # 看到 registered 即接入"
+echo
+echo "注意：/var/lib/stubd 里是本地留底账本；这台机器的身份是 /etc/stubd/config.toml 里的 link_secret + account。换 link_secret 等于换一台节点，"
+echo "      中心侧的渠道与历史结算不会跟着走。备份 /etc/stubd 和 /var/lib/stubd。"

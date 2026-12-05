@@ -1,0 +1,35 @@
+[Unit]
+Description=SatNet 本地供给桩 stubd（把本地推理引擎接入中心）
+Documentation=file:///usr/share/doc/stubd/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 配置里含节点令牌：属组 stubd + 0640（随包 postinst / install.sh --system 已设）。
+# 别用 0600 + 属主 root —— User=stubd 的进程读不到自己的配置，只会看到
+# "Permission denied"。
+ExecStart=/usr/local/bin/stubd --config /etc/stubd/config.toml
+Restart=always
+RestartSec=5
+
+# 以专用用户运行：本地留底账本写到 /var/lib/stubd。
+User=stubd
+Group=stubd
+Environment=HOME=/var/lib/stubd
+# 状态目录显式钉死：即使以后换 User= 或别人改了 HOME，账本也不会跟着搬到别的账号目录。
+Environment=STUB_STATE_DIR=/var/lib/stubd
+# 这台机器的身份是配置里的 link_secret + account（供应商账号名），不是本地某个文件。
+# 换 link_secret 等于换一台节点：中心侧的渠道与历史结算不会跟着走，所以备份
+# /etc/stubd 和 /var/lib/stubd，而不是备份某个 id 文件。
+# /var/lib/stubd 与 /etc/stubd 的属主由 tmpfiles.d 或安装脚本创建，
+# 不在 ExecStartPre 里 chown —— 那一步已经是以 stubd 身份跑的，改不动属主。
+
+# 隧道只需出站连接与本地引擎端口；这些加固项可按本地引擎形态放宽。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,121 @@
+# SatNet 本地供给桩（stubd）：安装与使用
+
+一份包对应一个平台。安装顺序建议：先跑 `--self-check` 确认引擎接得上，再启动常驻服务。
+
+## 它是什么
+
+stubd 是**你机器上的常驻进程**，做三件事：
+
+1. 用本地协议问你的推理引擎有哪些模型（Ollama `/api/tags`，或 OpenAI 兼容 `/v1/models`）；
+2. 通过 **一条出站的 WebSocket 隧道**（STun v0）把模型目录报到中心；
+3. 中心把用户请求经同一条隧道转回你这台机器，由本地引擎生成，结果原路返回中心结算。
+
+不开放任何入站端口，不需要公网 IP。中心侧的渠道与结算记录**按 `link_secret` 认机器、按 `account` 认归属**：
+配置里的 `account` 是供应者账号名（中心用户名），收益进它；`link_secret` 是这台
+机器的凭据；编号（`node_id`）由中心生成，桩自己不保存身份。**换掉 `link_secret`
+= 换一台节点**，历史结算不会跟过来。重装系统前请备份配置文件（里面存着 link_secret）。
+
+## Linux
+
+只有一种包：`stubd-<ver>-linux-<arch>.tar.gz`（musl 全静态）。CentOS/RHEL/Alma/Rocky、
+Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以没有 glibc 版本可对，
+也就不需要 deb/rpm 两种包格式去维护。install.sh 负责建服务用户、设配置权限、
+装 systemd 单元，并默认 `systemctl enable` + 启动。
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar xzf stubd-0.1.0-linux-amd64.tar.gz && cd stubd-0.1.0-linux-amd64   # arm64 换 arch
+sudo ./install.sh --system \
+    --center wss://你的中心/satnet/tunnel \
+    --secret <节点令牌> --account <你的中心用户名>
+# install.sh 已经做了：/usr/local/bin/stubd、专用用户 stubd、
+#   /etc/stubd/config.toml（root:stubd 0640）、systemd 单元、enable + 启动
+journalctl -u satnet-stubd -f          # 看到 registered 即接入
+sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，保留配置与账本
+```
+
+- 没有 systemd 的机器（容器、WSL1）：install.sh 照样装好二进制与配置，并提示你用
+  自己的进程管理器或前台跑 `stubd --config /etc/stubd/config.toml`。
+- 只给当前用户装：`./install.sh`（不带 `--system`）→ `~/.local/bin/stubd` +
+  `~/.config/stubd/config.toml`（0600）。
+- musl 的已知差异：不读 `nsswitch.conf`（`myhostname`/mdns 不生效）、`resolv.conf`
+  只取前 3 个 ns。对只出站连中心的桩没有实质影响；IPv6 坏的网络里最多首次连接慢几秒。
+- 别改链接方式：glibc 静态链接会让 `getaddrinfo` 加载不了 NSS 模块，DNS 会以更隐蔽的
+  方式坏掉；`verify.sh` 会把「产物带 PT_INTERP」直接判失败。
+
+## Windows
+
+在**有桌面会话的账户**或管理员 PowerShell 里：
+
+```powershell
+Unblock-File .\stubd.exe                     # 解除「来自internet」标记
+# 前台先验证（推荐）：
+.\stubd.exe --self-check --config .\etc\stubd\config.example.toml
+
+# 常驻（开机自启，走计划任务；需管理员 PowerShell）
+.\install-service.ps1 -Center wss://你的中心/satnet/tunnel -Secret <节点令牌> -Account 你的中心用户名
+Get-ScheduledTaskInfo -TaskName satnet-stubd
+```
+
+要点：
+- `install-service.ps1` 会把可执行与配置放 `%ProgramData%\satnet\`，
+  并把**工作目录设为该目录** —— 计划任务不把工作目录设对时，节点身份会落到别处，
+  重启后中心会把它当新节点。
+- 随包生成 `run-stubd.cmd`，计划任务跑的是它：设 `STUB_CONFIG_DIR` / `STUB_STATE_DIR`
+  把身份目录钉在 `%ProgramData%\satnet\state`，并把 stdout/stderr 追加到
+  `%ProgramData%\satnet\logs\stubd.log`。计划任务既不能设环境变量也不留日志，
+  这两件事不做，Windows 节点出问题时基本无从下手。
+- 钉死身份目录还有一层意义：以后把计划任务的运行账号从当前用户改成 `SYSTEM`，
+  配置（含 `link_secret`）与本地留底账本不会跟着账号搬走（搬走 = 中心侧变成另一台节点，通道与结算历史断链）。
+- 卸载：`.\uninstall-service.ps1`（保留配置，里面的 `link_secret` 就是这台机器的身份；`-Purge` 才删）。
+
+## macOS
+
+macOS 二进制需在 macOS 上构建（`cargo build --release --target aarch64-apple-darwin`），
+随包的 `com.satnet.stubd.plist` + `install-macos.sh` 提供 LaunchDaemon 安装；
+身份与配置路径与 Linux 相同。
+
+## 配置
+
+优先级：命令行 > 环境变量（`SATNET_CENTER_URL` / `STUB_*`）> 配置文件 > 默认值。
+配置位置：Linux/macOS `~/.config/stubd/config.toml`（或 `/etc/stubd/config.toml`），
+Windows `%APPDATA%\stubd\config.toml`。所有可用键见随包 `etc/stubd/config.example.toml`。
+
+身份目录可以被显式钉死，优先级高于平台约定：
+
+```sh
+STUB_CONFIG_DIR=/etc/stubd          # 找 config.toml / config.json 的目录
+STUB_STATE_DIR=/var/lib/stubd       # 本地留底账本写在这里（身份不在桩侧，配置里的 link_secret 才是）
+```
+
+做服务的机器（systemd / 计划任务 / launchd）建议总是设 `STUB_STATE_DIR`：
+配置（`link_secret`）一旦跟着运行账号或工作目录搬家、读不到了，中心就把你当成
+另一台节点，通道、频控、历史结算都不会跟过来。`stubd --print-paths` 会打印实际读到的
+配置、状态目录、`account` 及其来源，以及目录是第几级兜底来的。
+
+不认识的键会被点名警告（拼错的键过去会静默失效，白查半天）。
+
+改完配置要重启进程才生效。
+
+## 装完怎么确认接上了
+
+```sh
+stubd --print-paths --config <配置>     # 版本、构建目标、读到的配置、状态目录、account/node_id
+stubd --self-check  --config <配置>     # 引擎可达 + 将广播哪些模型
+# 启动后日志里看到:  [stubd] registered models=[...]  即已接入
+# 中心：系统设置 → 运维 → 供给结算（Satnet） → 节点，该行应 online
+```
+
+排障顺序建议：`--print-paths`（路径/身份对不对）→ `--self-check`（引擎接不接得上）
+→ 隧道握手（令牌、wss 证书、中心地址）→ 模型是否被 `model_deny` 收窄掉。
+
+## 升级
+
+```sh
+# tar.gz：重跑 install.sh --system（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
+sudo ./install.sh --system
+# 或者只换二进制：sudo cp bin/stubd /usr/local/bin/stubd && sudo systemctl restart satnet-stubd
+# windows: 先 UnRegister 再覆盖，或让 install-service.ps1 覆盖后再触发任务
+```
+
+`stubd --version` 会打印构建目标与构建时间，能确认「装的到底是哪个包」。

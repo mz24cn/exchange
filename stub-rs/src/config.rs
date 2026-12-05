@@ -1,0 +1,709 @@
+use anyhow::{anyhow, Result};
+use clap::Parser;
+use serde::Deserialize;
+use std::path::PathBuf;
+
+/// stubd 的全部可配置项。优先级：CLI 参数 > 环境变量 > 配置文件 > 默认值。
+///
+/// 配置文件：`--config` 或 `STUB_CONFIG`；按扩展名/内容嗅探支持 TOML 与 JSON。
+/// 默认路径 `~/.config/stubd/config.json`（不存在则忽略）。
+#[derive(Parser, Debug)]
+#[command(
+    name = "stubd",
+    about = "本地供给桩：把本地推理引擎接到中心（STun v0）",
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("STUB_BUILD_TARGET"),
+        " ",
+        env!("STUB_BUILD_PROFILE"),
+        " ",
+        env!("STUB_BUILD_TIME"),
+        " ",
+        env!("STUB_BUILD_COMMIT"),
+        ")"
+    )
+)]
+pub struct Cli {
+    /// 配置文件（.toml 或 .json）
+    #[arg(long)]
+    pub config: Option<String>,
+    /// 中心隧道地址，例如 ws://127.0.0.1:3002/satnet/tunnel
+    #[arg(long)]
+    pub center: Option<String>,
+    /// 与中心约定的 link_secret（>=16 字符；轮换用 POST /api/provider/nodes/:id/rotate）
+    #[arg(long)]
+    pub secret: Option<String>,
+    /// 供应者账号名（中心里的用户名）：这台机器的收益归它。例 --account prov1
+    #[arg(long)]
+    pub account: Option<String>,
+    /// 兼容项（不建议）：中心侧已有的 node_id。新流程只填 account，编号由中心生成
+    #[arg(long)]
+    pub node_id: Option<String>,
+    /// 展示名（中心渠道名会用它：satnet-<账号 · 设备>）
+    #[arg(long)]
+    pub name: Option<String>,
+
+    // ---- 引擎接线 ----
+    /// auto | ollama | openai（决定中心侧渠道类型：ollama→内置 Ollama 类型，openai→OpenAI 类型）
+    #[arg(long)]
+    pub engine: Option<String>,
+    /// ollama: http://127.0.0.1:11434  llama-server: http://host:port/v1
+    #[arg(long)]
+    pub engine_base: Option<String>,
+    #[arg(long)]
+    pub max_concurrency: Option<usize>,
+    /// 单次引擎调用硬上限（毫秒，默认 90000）：挂起的上游必须自己掐掉
+    #[arg(long)]
+    pub engine_timeout_ms: Option<u64>,
+
+    // ---- 供给目录（默认全量广播，只允许 provider 自己收窄）----
+    /// 只广播这些引擎模型，逗号分隔，支持 * 通配
+    #[arg(long)]
+    pub model_allow: Option<String>,
+    /// 永不广播这些引擎模型，逗号分隔，支持 * 通配
+    #[arg(long)]
+    pub model_deny: Option<String>,
+    /// 改名广播：`引擎名=平台名`，逗号分隔（默认不改名，模型名透传）
+    #[arg(long)]
+    pub model_alias: Option<String>,
+
+    // ---- 注册配置（中心按 SATNET_ALLOW_NODE_ROUTE_HINTS 采信）----
+    /// 上报到中心的路由分组（空=用中心默认）
+    #[arg(long)]
+    pub group: Option<String>,
+    /// 权重（同模型多供给时的相对权重，0-1000）
+    #[arg(long)]
+    pub weight: Option<i64>,
+    /// 优先级（越大越优先，0-1000）
+    #[arg(long)]
+    pub priority: Option<i64>,
+    /// 标签，逗号分隔（中心按 tag 归组渠道）
+    #[arg(long)]
+    pub tags: Option<String>,
+    /// 硬件描述，例如 "GTX 1080 8GB"（披露用）
+    #[arg(long)]
+    pub device: Option<String>,
+    /// 显存容量 MB（披露用）
+    #[arg(long)]
+    pub vram_mb: Option<i64>,
+
+    // ---- 模型参数集披露：闲时卸载 / 冷启动 ----
+    /// 冷启动预算 ms：模型卸载后再加载到能出第一个 token 的最坏时间。
+    /// 0=不声明；引擎自己报告 unloaded/sleeping 时自动套用（未配置则用 120000）
+    #[arg(long)]
+    pub cold_start_ms: Option<i64>,
+    /// 热态 TTFT 承诺（ms）；0=不声明。中心据此做 SLA 评分，未到阈值不摘除模型
+    #[arg(long)]
+    pub sla_ttft_ms: Option<i64>,
+
+    #[arg(long)]
+    pub self_check: bool,
+    /// 打印版本、解析出的配置/状态目录与节点身份来源后退出（安装/升级自检用）
+    #[arg(long)]
+    pub print_paths: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FileConfig {
+    pub center_url: Option<String>,
+    pub link_secret: Option<String>,
+    /// 供应者账号名（中心用户名）：决定这台机器的收益归属
+    pub account: Option<String>,
+    /// 兼容项：中心侧已有的 node_id；留空由中心编号
+    pub node_id: Option<String>,
+    pub name: Option<String>,
+    pub engine: Option<String>,
+    pub engine_base: Option<String>,
+    pub max_concurrency: Option<usize>,
+    pub body_chunk_bytes: Option<usize>,
+    pub ledger_path: Option<String>,
+    pub advertise_interval_secs: Option<u64>,
+    pub model_allow: Option<String>,
+    pub model_deny: Option<String>,
+    pub model_alias: Option<String>,
+    pub engine_timeout_ms: Option<u64>,
+    pub group: Option<String>,
+    pub weight: Option<i64>,
+    pub priority: Option<i64>,
+    pub tags: Option<String>,
+    pub device: Option<String>,
+    pub vram_mb: Option<i64>,
+    pub cold_start_ms: Option<i64>,
+    pub sla_ttft_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// 实际加载的配置文件（没有加载时是「将会查找」的默认路径）
+    pub config_path: String,
+    pub center_url: String,
+    pub link_secret: String,
+    /// 供应者账号名（中心用户名）。空 = 未配置，中心退回默认户头并被警告
+    pub account: String,
+    /// account 的来源，供 --print-paths 诊断用（cli/env/config file/unset）
+    pub account_source: &'static str,
+    /// 兼容 override：空 = 不发送 node_id，由中心编号
+    pub node_id: String,
+    pub name: String,
+    pub engine: String,
+    pub engine_base: String,
+    pub max_concurrency: usize,
+    pub body_chunk_bytes: usize,
+    pub ledger_path: String,
+    pub advertise_interval_secs: u64,
+    /// 只广播匹配这些模式的引擎模型（空=不限制）
+    pub model_allow: Vec<String>,
+    /// 永不广播的引擎模型（默认为空：引擎列什么就广播什么）
+    pub model_deny: Vec<String>,
+    /// `引擎名 → 平台名`。默认空 = 模型名透传（provider 只需改 URL，不需为平台改名）
+    pub model_alias: Vec<(String, String)>,
+    /// 单次引擎调用的硬上限（含首字节等待）。默认 90s：
+    /// 允许接入任意模型（含云端代跑）之后，挂起的上游会长期占用 max_concurrency 名额，
+    /// 必须由桩自己掐掉；冷启动预算在此之上再叠加。
+    pub engine_timeout_ms: u64,
+
+    // 注册配置
+    pub group: String,
+    pub weight: i64,
+    pub priority: i64,
+    pub tags: String,
+    pub device: String,
+    pub vram_mb: i64,
+
+    // 模型参数集披露
+    pub cold_start_ms: i64,
+    pub sla_ttft_ms: i64,
+}
+
+/// 引擎报告 unloaded/sleeping 而 provider 没显式声明冷启动预算时的兜底值。
+pub const DEFAULT_COLD_START_MS: i64 = 120_000;
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// 各平台的「配置目录 / 状态目录」。
+///
+/// 只看 HOME 在 Windows 上是错的：服务或计划任务的进程通常没有 HOME，
+/// 于是 node_id 会落到**当前工作目录**（服务模式下就是 system32），
+/// 重启即丢节点身份 —— 中心侧的渠道和历史账本会被切成两半。
+/// 因此按各平台自己的约定取目录；只剩工作目录兜底时返回 is_fallback，
+/// 调用方必须打警告（身份漂移是可观测事故，不是实现细节）。
+fn base_dirs_from(
+    os: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> (PathBuf, PathBuf, &'static str, bool) {
+    let (mut cfg, mut state, mut source, mut fallback) = platform_dirs(os, get);
+
+    // 显式覆盖放在最外层：服务（systemd / 计划任务 / launchd）要把身份目录钉死。
+    // 否则换运行账号（例如计划任务从当前用户改成 SYSTEM）时，node_id 会跟着账号
+    // 搬到另一个 AppData —— 中心侧看到的是「老节点掉了，多了个新节点」，
+    // 通道和历史账本就此断链。
+    let pick2 = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let overridden = pick2("STUB_CONFIG_DIR").is_some() || pick2("STUB_STATE_DIR").is_some();
+    if let Some(c) = pick2("STUB_CONFIG_DIR") {
+        cfg = PathBuf::from(c);
+    }
+    if let Some(s) = pick2("STUB_STATE_DIR") {
+        state = PathBuf::from(s);
+    }
+    if overridden {
+        source = "STUB_CONFIG_DIR/STUB_STATE_DIR";
+        fallback = false;
+    }
+    (cfg, state, source, fallback)
+}
+
+fn platform_dirs(
+    os: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> (PathBuf, PathBuf, &'static str, bool) {
+    let pick = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+
+    if os == "windows" {
+        if let (Some(roaming), Some(local)) = (pick("APPDATA"), pick("LOCALAPPDATA")) {
+            return (
+                PathBuf::from(roaming).join("stubd"),
+                PathBuf::from(local).join("stubd"),
+                "APPDATA/LOCALAPPDATA",
+                false,
+            );
+        }
+        if let Some(profile) = pick("USERPROFILE").or_else(|| pick("HOME")) {
+            return (
+                PathBuf::from(&profile).join("AppData").join("Roaming").join("stubd"),
+                PathBuf::from(&profile).join("AppData").join("Local").join("stubd"),
+                "USERPROFILE",
+                false,
+            );
+        }
+        return (
+            PathBuf::from("stubd-config"),
+            PathBuf::from("stubd-state"),
+            "cwd",
+            true,
+        );
+    }
+
+    let home = pick("HOME");
+    let cfg = pick("XDG_CONFIG_HOME")
+        .map(|v| PathBuf::from(v).join("stubd"))
+        .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".config").join("stubd")));
+    let state = pick("XDG_STATE_HOME")
+        .map(|v| PathBuf::from(v).join("stubd"))
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| PathBuf::from(h).join(".local").join("share").join("stubd"))
+        });
+    let source = if pick("XDG_CONFIG_HOME").is_some() || pick("XDG_STATE_HOME").is_some() {
+        "XDG"
+    } else {
+        "HOME"
+    };
+    match (cfg, state) {
+        (Some(c), Some(s)) => (c, s, source, false),
+        _ => (
+            PathBuf::from("stubd-config"),
+            PathBuf::from("stubd-state"),
+            "cwd",
+            true,
+        ),
+    }
+}
+
+/// 生产入口：按当前进程的真实环境解析目录。
+pub fn base_dirs() -> (PathBuf, PathBuf, &'static str, bool) {
+    base_dirs_from(std::env::consts::OS, &|k| std::env::var(k).ok())
+}
+
+fn state_dir() -> PathBuf {
+    let (_, dir, _, fallback) = base_dirs();
+    let _ = std::fs::create_dir_all(&dir);
+    if fallback {
+        // 身份写在 CWD 里 = 换个工作目录就变成另一台节点。必须让人看见。
+        eprintln!(
+            "[stubd] 警告：找不到用户目录，配置/账本降级写到当前目录（{}）。换目录跑就等于换一台机器，请设置 HOME 或 STUB_CONFIG_DIR/STUB_STATE_DIR。",
+            dir.display()
+        );
+    }
+    dir
+}
+
+/// 配置文件里认得的键（与 FileConfig 一一对应）。
+/// 加字段时同步这里：拼错的键会被点名，而不是静默失效。
+const KNOWN_KEYS: &[&str] = &[
+    "center_url",
+    "link_secret",
+    "account",
+    "node_id",
+    "name",
+    "engine",
+    "engine_base",
+    "max_concurrency",
+    "body_chunk_bytes",
+    "ledger_path",
+    "advertise_interval_secs",
+    "model_allow",
+    "model_deny",
+    "model_alias",
+    "engine_timeout_ms",
+    "group",
+    "weight",
+    "priority",
+    "tags",
+    "device",
+    "vram_mb",
+    "cold_start_ms",
+    "sla_ttft_ms",
+];
+
+/// 拼错的配置键过去会静默失效（实测把 link_token 写进去没人报错，
+/// 然后花半天查「为什么中心拒绝握手」）。发布给外部 provider 后这类
+/// 摩擦成本最高，所以这里把不认识的键挑出来给调用方点名。
+fn unknown_keys(text: &str, is_toml: bool) -> Vec<String> {
+    let keys: Vec<String> = if is_toml {
+        toml::from_str::<toml::value::Table>(text)
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let mut out: Vec<String> = Vec::new();
+    for k in keys {
+        if !KNOWN_KEYS.contains(&k.as_str()) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// 默认配置文件路径：显式 `--config` / `STUB_CONFIG` 优先；否则在配置目录里
+/// 找 config.toml（人手写）再找 config.json（程序生成），都没有就返回 .json 路径。
+fn default_config_path() -> String {
+    let (cfg_dir, _, _, _) = base_dirs();
+    for name in ["config.toml", "config.json"] {
+        let p = cfg_dir.join(name);
+        if p.exists() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    cfg_dir.join("config.json").to_string_lossy().to_string()
+}
+
+
+impl Config {
+    pub fn resolve(cli: &Cli) -> Result<Config> {
+        let mut file = FileConfig::default();
+        let path = cli
+            .config
+            .clone()
+            .or_else(|| env("STUB_CONFIG"))
+            .unwrap_or_else(default_config_path);
+        if std::path::Path::new(&path).exists() {
+            // 读不到配置文件时，裸 errno（"Permission denied (os error 13)"）对外部
+            // 用户几乎没法下手：不知道是哪个文件、也不知道服务账号读没权限。
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                anyhow!(
+                    "读取配置 {path} 失败: {e}\n  \
+                     服务模式下最常见的原因是文件权限：deb/系统安装应让运行用户可读，\n  \
+                     例如 chown root:stubd {path} && chmod 640 {path}（用 stubd 跑服务时）"
+                )
+            })?;
+            // 两种格式都支持：.toml（生产，人手写）与 .json（harness，程序生成）
+            let is_toml = path.ends_with(".toml") || !text.trim_start().starts_with('{');
+            for k in unknown_keys(&text, is_toml) {
+                eprintln!(
+                    "[stubd] 警告：{path} 里的键 `{k}` 不被识别，已忽略（拼写？可用键见随包 config.example.toml）"
+                );
+            }
+            file = if is_toml {
+                toml::from_str::<FileConfig>(&text)
+                    .map_err(|e| anyhow!("解析配置文件 {path} 失败: {e}"))?
+            } else {
+                serde_json::from_str::<FileConfig>(&text)
+                    .map_err(|e| anyhow!("解析配置文件 {path} 失败: {e}"))?
+            };
+        }
+
+        let pick = |cli_v: Option<&str>, envk: &str, file_v: Option<String>| -> Option<String> {
+            cli_v
+                .map(|s| s.to_string())
+                .or_else(|| env(envk))
+                .or(file_v)
+                .filter(|v| !v.trim().is_empty())
+        };
+        // 与 pick 相同优先级，但额外带回来源，供 --print-paths 诊断
+        // 「这个 account 到底是命令行给的、环境变量给的、还是配置文件给的」。
+        let pick_src = |cli_v: Option<&str>,
+                        envks: &[&str],
+                        file_v: Option<String>|
+         -> (String, &'static str) {
+            if let Some(v) = cli_v.filter(|s| !s.trim().is_empty()) {
+                return (v.trim().to_string(), "cli");
+            }
+            for e in envks {
+                if let Some(v) = env(e) {
+                    return (v, "env");
+                }
+            }
+            if let Some(v) = file_v.filter(|v| !v.trim().is_empty()) {
+                return (v.trim().to_string(), "config file");
+            }
+            (String::new(), "unset")
+        };
+        let pick_i64 =
+            |cli_v: Option<i64>, envk: &str, file_v: Option<i64>| -> Option<i64> {
+                cli_v
+                    .or_else(|| env(envk).and_then(|v| v.trim().parse().ok()))
+                    .or(file_v)
+            };
+
+        // 中心侧变量沿用 SATNET_ 前缀（与中心进程同源），但 provider 手写的 STUB_ 也接受：
+        // 实测踩坑——同一份配置里 STUB_ENGINE/STUB_NAME 生效而 STUB_LINK_SECRET 被忽略，非常费解。
+        let center_url = pick(cli.center.as_deref(), "SATNET_CENTER_URL", file.center_url)
+            .or_else(|| env("STUB_CENTER_URL"))
+            .unwrap_or_else(|| "ws://127.0.0.1:3001/satnet/tunnel".to_string());
+        let link_secret = pick(
+            cli.secret.as_deref(),
+            "SATNET_LINK_SECRET",
+            file.link_secret,
+        )
+        .or_else(|| env("STUB_LINK_SECRET"))
+        .unwrap_or_default();
+        if link_secret.len() < 16 {
+            return Err(anyhow!(
+                "link_secret 未设置或过短（--secret / SATNET_LINK_SECRET / 配置文件），中心会拒绝握手"
+            ));
+        }
+        // 身份不再由桩自己编：中心按 link_secret 认「哪台机器」，按 account 认
+        // 「这台机器属于哪个账号」，编号（node_id）归中心。桩只在对接老中心时
+        // 才显式带 node_id；正常留空，也不再往状态目录写 node_id 文件（以前即使
+        // 配置里写了 id 也会顺手落一个，换目录/换账号跑一次就可能读到别人的 id）。
+        let node_id = pick(cli.node_id.as_deref(), "STUB_NODE_ID", file.node_id)
+            .unwrap_or_default();
+        let (account, account_source) = pick_src(
+            cli.account.as_deref(),
+            &["STUB_ACCOUNT", "SATNET_ACCOUNT"],
+            file.account,
+        );
+
+        let model_alias = {
+            let s = pick(
+                cli.model_alias.as_deref(),
+                "STUB_MODEL_ALIAS",
+                file.model_alias,
+            )
+            .unwrap_or_default();
+            s
+                .split(',')
+                .map(|v| v.trim().to_string())
+                .filter(|v| v.contains('='))
+                .map(|v| {
+                    let mut it = v.splitn(2, '=');
+                    (
+                        it.next().unwrap_or("").trim().to_string(),
+                        it.next().unwrap_or("").trim().to_string(),
+                    )
+                })
+                .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+                .collect()
+        };
+
+        Ok(Config {
+            config_path: path,
+            center_url,
+            link_secret,
+            account,
+            account_source,
+            node_id,
+            // 展示名默认留空：由中心用「账号 · 设备」组名，桩不再编默认名字
+            // （以前默认 local-gpu，会让中心里一排机器都叫 local-gpu，分不清是谁的哪台）。
+            name: pick(cli.name.as_deref(), "STUB_NAME", file.name)
+                .unwrap_or_default(),
+            engine: pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine)
+                .unwrap_or_else(|| "auto".to_string()),
+            engine_base: pick(
+                cli.engine_base.as_deref(),
+                "STUB_ENGINE_BASE_URL",
+                file.engine_base,
+            )
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
+            max_concurrency: cli
+                .max_concurrency
+                .or_else(|| env("STUB_MAX_CONCURRENCY").and_then(|v| v.parse().ok()))
+                .or(file.max_concurrency)
+                .unwrap_or(2),
+            body_chunk_bytes: env("STUB_BODY_CHUNK_BYTES")
+                .and_then(|v| v.parse().ok())
+                .or(file.body_chunk_bytes)
+                .unwrap_or(32 * 1024),
+            ledger_path: env("STUB_LEDGER_PATH")
+                .or(file.ledger_path)
+                .unwrap_or_else(|| state_dir().join("ledger.jsonl").to_string_lossy().to_string()),
+            advertise_interval_secs: env("STUB_ADVERTISE_INTERVAL")
+                .and_then(|v| v.parse().ok())
+                .or(file.advertise_interval_secs)
+                .unwrap_or(15),
+            model_allow: split_list(
+                &pick(cli.model_allow.as_deref(), "STUB_MODEL_ALLOW", file.model_allow)
+                    .unwrap_or_default(),
+            ),
+            // 供给目录 = 引擎自己列出的模型，默认全部广播（含云端代跑、闭源、
+            // 订阅转 API）。平台不判断「是否本地算力」——那是定价/SLA/质量信号的职责。
+            model_deny: split_list(
+                &pick(cli.model_deny.as_deref(), "STUB_MODEL_DENY", file.model_deny)
+                    .unwrap_or_default(),
+            ),
+            model_alias,
+            engine_timeout_ms: cli
+                .engine_timeout_ms
+                .or_else(|| env("STUB_ENGINE_TIMEOUT_MS").and_then(|v| v.parse().ok()))
+                .or(file.engine_timeout_ms)
+                .unwrap_or(90_000),
+
+            group: pick(cli.group.as_deref(), "STUB_GROUP", file.group).unwrap_or_default(),
+            weight: pick_i64(cli.weight, "STUB_WEIGHT", file.weight).unwrap_or(0),
+            priority: pick_i64(cli.priority, "STUB_PRIORITY", file.priority).unwrap_or(0),
+            tags: pick(cli.tags.as_deref(), "STUB_TAGS", file.tags)
+                .unwrap_or_else(|| "satnet".to_string()),
+            device: pick(cli.device.as_deref(), "STUB_DEVICE", file.device).unwrap_or_default(),
+            vram_mb: pick_i64(cli.vram_mb, "STUB_VRAM_MB", file.vram_mb).unwrap_or(0),
+
+            cold_start_ms: pick_i64(cli.cold_start_ms, "STUB_COLD_START_MS", file.cold_start_ms)
+                .unwrap_or(0),
+            sla_ttft_ms: pick_i64(cli.sla_ttft_ms, "STUB_SLA_TTFT_MS", file.sla_ttft_ms)
+                .unwrap_or(0),
+        })
+    }
+
+    /// 引擎报告模型不在显存里时该广播的冷启动预算。
+    pub fn cold_budget(&self) -> i64 {
+        if self.cold_start_ms > 0 {
+            self.cold_start_ms
+        } else {
+            DEFAULT_COLD_START_MS
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base_dirs_from;
+    use std::collections::HashMap;
+
+    fn lookup(m: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = m
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn linux_uses_xdg_then_home() {
+        let (cfg, state, src, fb) = base_dirs_from(
+            "linux",
+            &lookup(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/xdg/cfg")]),
+        );
+        assert_eq!(cfg, std::path::PathBuf::from("/xdg/cfg/stubd"));
+        assert_eq!(state, std::path::PathBuf::from("/home/u/.local/share/stubd"));
+        assert_eq!(src, "XDG");
+        assert!(!fb);
+
+        let (cfg, state, src, fb) = base_dirs_from("linux", &lookup(&[("HOME", "/home/u")]));
+        assert_eq!(cfg, std::path::PathBuf::from("/home/u/.config/stubd"));
+        assert_eq!(state, std::path::PathBuf::from("/home/u/.local/share/stubd"));
+        assert_eq!(src, "HOME");
+        assert!(!fb);
+    }
+
+    #[test]
+    fn windows_prefers_appdata_over_home() {
+        // Windows 服务/计划任务里常见：HOME 缺失，只有 APPDATA/LOCALAPPDATA。
+        let (cfg, state, src, fb) = base_dirs_from(
+            "windows",
+            &lookup(&[("APPDATA", r"C:\Users\u\AppData\Roaming"), ("LOCALAPPDATA", r"C:\Users\u\AppData\Local")]),
+        );
+        assert_eq!(cfg, std::path::PathBuf::from(r"C:\Users\u\AppData\Roaming").join("stubd"));
+        assert_eq!(state, std::path::PathBuf::from(r"C:\Users\u\AppData\Local").join("stubd"));
+        assert_eq!(src, "APPDATA/LOCALAPPDATA");
+        assert!(!fb);
+    }
+
+    #[test]
+    fn windows_falls_back_to_userprofile_not_cwd() {
+        let (cfg, state, src, fb) = base_dirs_from("windows", &lookup(&[("USERPROFILE", r"C:\Users\u")]));
+        assert_eq!(
+            cfg,
+            std::path::PathBuf::from(r"C:\Users\u").join("AppData").join("Roaming").join("stubd")
+        );
+        assert_eq!(
+            state,
+            std::path::PathBuf::from(r"C:\Users\u").join("AppData").join("Local").join("stubd")
+        );
+        assert_eq!(src, "USERPROFILE");
+        assert!(!fb);
+    }
+
+    #[test]
+    fn missing_everything_reports_fallback_instead_of_silently_using_cwd() {
+        // 身份落到 CWD = 换目录运行就变成另一台节点（渠道与账本被切开）。
+        let (cfg, state, src, fb) = base_dirs_from("linux", &lookup(&[]));
+        assert_eq!(cfg, std::path::PathBuf::from("stubd-config"));
+        assert_eq!(state, std::path::PathBuf::from("stubd-state"));
+        assert_eq!(src, "cwd");
+        assert!(fb);
+
+        let (_, _, _, fb) = base_dirs_from("windows", &lookup(&[]));
+        assert!(fb);
+    }
+
+    #[test]
+    fn service_can_pin_identity_dirs_so_identity_does_not_follow_the_account() {
+        // 计划任务/systemd 换运行账号（当前用户 → SYSTEM）时，node_id 不能跟着
+        // 账号搬到另一个 AppData：那会让中心把同一个节点当成新节点。
+        let (cfg, state, src, fb) = base_dirs_from(
+            "windows",
+            &lookup(&[
+                ("USERPROFILE", r"C:\Users\u"),
+                ("STUB_CONFIG_DIR", r"C:\ProgramData\satnet"),
+                ("STUB_STATE_DIR", r"C:\ProgramData\satnet\state"),
+            ]),
+        );
+        assert_eq!(cfg, std::path::PathBuf::from(r"C:\ProgramData\satnet"));
+        assert_eq!(
+            state,
+            std::path::PathBuf::from(r"C:\ProgramData\satnet\state")
+        );
+        assert_eq!(src, "STUB_CONFIG_DIR/STUB_STATE_DIR");
+        assert!(!fb);
+
+        // 只钉 state：config 仍然走平台约定
+        let (cfg2, state2, src2, fb2) = base_dirs_from(
+            "linux",
+            &lookup(&[("HOME", "/home/u"), ("STUB_STATE_DIR", "/var/lib/stubd")]),
+        );
+        assert_eq!(cfg2, std::path::PathBuf::from("/home/u/.config/stubd"));
+        assert_eq!(state2, std::path::PathBuf::from("/var/lib/stubd"));
+        assert_eq!(src2, "STUB_CONFIG_DIR/STUB_STATE_DIR");
+        assert!(!fb2);
+    }
+
+    #[test]
+    fn typoed_config_keys_are_named_instead_of_silently_ignored() {
+        let u = super::unknown_keys(
+            "center_url=\"ws://x\"\nlink_token=\"abc\"\nmax_concurency=4\n",
+            true,
+        );
+        assert_eq!(u, vec!["link_token".to_string(), "max_concurency".to_string()]);
+        assert!(super::unknown_keys("center_url=\"ws://x\"\nlink_secret=\"s\"\n", true).is_empty());
+    }
+
+    /// 随包的示例配置必须能被解析、且只用认识的键 —— 文档与代码不能漂移。
+    #[test]
+    fn shipped_example_config_is_valid() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/config.example.toml");
+        let text = std::fs::read_to_string(path).expect("示例配置必须随仓库存在");
+        let unknown = super::unknown_keys(&text, true);
+        assert!(unknown.is_empty(), "示例配置里有不认识的键: {unknown:?}");
+        let fc: super::FileConfig = toml::from_str(&text).expect("示例配置必须能解析");
+        assert!(fc.center_url.as_deref().unwrap_or("").starts_with("wss://"));
+        assert!(fc.engine_base.as_deref().unwrap_or("").starts_with("http://"));
+        assert_eq!(
+            fc.account.as_deref().unwrap_or(""),
+            "你的中心用户名",
+            "示例配置必须把 account 摆在明面上：它决定收益进哪个账号"
+        );
+    }
+
+    #[test]
+    fn account_is_the_identity_field_and_node_id_still_parses() {
+        let fc: super::FileConfig =
+            toml::from_str("account = \"prov1\"\nnode_id = \"node-legacy\"\n")
+                .expect("account 与兼容 node_id 必须都能解析");
+        assert_eq!(fc.account.as_deref(), Some("prov1"));
+        assert_eq!(fc.node_id.as_deref(), Some("node-legacy"));
+
+        // 只有 node_id 的老配置也必须能读（对接老中心时仍可用）
+        let old: super::FileConfig =
+            toml::from_str("node_id = \"node-legacy\"\n").expect("老配置必须仍可解析");
+        assert_eq!(old.account, None);
+    }
+
+    #[test]
+    fn blank_env_values_do_not_count_as_set() {
+        let (_, _, src, fb) = base_dirs_from("windows", &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]));
+        assert_eq!(src, "cwd");
+        assert!(fb);
+    }
+}

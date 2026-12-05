@@ -1,0 +1,74 @@
+# stubd 本地供给桩 —— 配置示例
+#
+# 放置位置（任选其一，或用 --config / STUB_CONFIG 指定）：
+#   Linux / macOS : ~/.config/stubd/config.toml
+#   deb 包安装后   : /etc/stubd/config.toml
+#   Windows       : %APPDATA%\stubd\config.toml
+#
+# 优先级：命令行参数 > 环境变量 > 本文件 > 默认值
+# 改完配置要重启进程（systemctl restart satnet-stubd）才生效。
+
+# ---- 连到哪个中心 ---------------------------------------------------------
+# STun v0 隧道地址。生产请用 wss://（中心前面挂 TLS 终结）。
+# ws:// 只适合局域网或明确的测试环境。
+center_url = "wss://center.example.com/satnet/tunnel"
+
+# 节点令牌：中心「系统设置 → 运维 → 供给结算（Satnet）→ 节点」里创建/轮换。
+# 至少 16 字符；轮换后旧令牌立刻失效（中心会关闭该节点的隧道）。
+link_secret = "请替换成中心发给你的节点令牌"
+
+# ---- 这台机器属于谁 -------------------------------------------------------
+# 供应者账号名 = 中心里的用户名。这台机器服务产生的收益进这个账号。
+# 该填：不填时中心会把机器记到默认户头（管理员配的 node_owner），收益进错账号。
+account = "你的中心用户名"
+
+# 展示名（可选）：中心侧的渠道名/节点名会带上它，多台机器好区分。
+# name = "office-gpu"
+
+# 兼容项（一般别填）：中心侧已有的 node_id。新流程不填，编号由中心生成；
+# 只有对接不认识 account 的老中心时才需要。桩自己不再保存节点身份。
+# node_id = "node-office-01"
+
+# ---- 本地引擎 -------------------------------------------------------------
+# auto = 先试 Ollama(/api/tags)，不行再按 OpenAI 兼容(/v1/models) 探测
+# ollama = Ollama；openai = llama-server / vLLM / LM Studio 等 OpenAI 兼容端点
+engine = "auto"
+
+# Ollama: http://127.0.0.1:11434        llama-server: http://127.0.0.1:8080/v1
+# vLLM:   http://127.0.0.1:8000/v1
+engine_base = "http://127.0.0.1:11434"
+
+# 同时处理几个请求。给小了排队，给大了显存挤爆/超时。建议 = 你能并发的路数。
+max_concurrency = 2
+
+# 单次引擎调用硬上限（毫秒）：挂住的上游会被掐掉，不会吊死整个隧道。
+engine_timeout_ms = 90000
+
+# ---- 供给目录（默认引擎有什么就广播什么）----------------------------------
+# 只收窄，不放大：中心不会替你决定该暴露哪些模型。
+# model_allow = "qwen2.5*,llama3*"
+# model_deny = "*,embed,nomic-embed*"
+# 改名广播（默认模型名透传）：引擎名=平台名，逗号分隔
+# model_alias = "qwen2.5-coder:1.5b-base=qwen-coder-local"
+
+# ---- 路由提示（中心按策略采信，管理员可整体忽略）--------------------------
+# group = "default"
+# weight = 100
+# priority = 0
+# tags = "lan,gpu1080"
+
+# ---- 硬件披露（中心用来做展示与 SLA 评分，不影响是否可路由）--------------
+# device = "GTX 1080 8GB"
+# vram_mb = 8192
+
+# ---- 显存参数集：冷启动预算 ------------------------------------------------
+# cold_start_ms：模型被卸载后，重新加载到能吐第一个 token 的最坏时间。
+#   0 = 不声明；引擎自己报告 unloaded 时按此预算（未配置则默认 120000）。
+# sla_ttft_ms：热态 TTFT 承诺，中心据此评分；未达阈值不会摘除模型。
+# cold_start_ms = 30000
+# sla_ttft_ms = 3000
+
+# ---- 高级（一般不用动）----------------------------------------------------
+# advertise_interval_secs = 15   # 模型目录复述周期（秒）
+# body_chunk_bytes = 32768       # 隧道内单帧上限
+# ledger_path = ""               # 本地留痕 jsonl 路径（默认在状态目录）

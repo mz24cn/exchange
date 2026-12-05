@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# stubd 发布打包：本机 + 可交叉构建的目标。
+#
+#   ./packaging/build.sh                      # 构建所有能构建的目标
+#   ./packaging/build.sh --only linux-amd64,windows-amd64
+#   ./packaging/build.sh --skip-build         # 复用已有 target/ 产物只打包
+#   ./packaging/build.sh --deb                # 额外再出 .deb（默认不出）
+#
+# 产物：dist/<version>/
+#   stubd-<ver>-<name>.tar.gz / stubd-<ver>-<name>.zip（--deb 时另有 .deb）
+#   SHA256SUMS.txt  VERSION  MANIFEST.json
+#
+# 原则：拿不到的工具链就**明确跳过并写进 MANIFEST**，不产出「大概能跑」的包。
+# macOS 需要 macOS SDK（真机或 osxcross）—— Linux 上无法链接 Mach-O，直接列为不可构建。
+#
+# Linux 只出 musl 全静态一份：tar.gz + 随包 install.sh（Debian/Ubuntu/CentOS/RHEL/
+# Alma/Rocky/Alpine 通用），不再出 glibc 变体，deb 改成 --deb 才出。
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+SKIP_BUILD=0
+MAKE_DEB=0
+ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only) ONLY="$2"; shift 2 ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --deb) MAKE_DEB=1; shift ;;
+    --no-deb) MAKE_DEB=0; shift ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
+  esac
+done
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+OUT="$ROOT/dist/$VERSION"
+# 暂存树放真实文件系统：仓库所在挂载点常忽略 chmod（目录一律 777），
+# 直接打包会产出「文档也带执行位」的包；dpkg-deb 还会因 DEBIAN 权限 777 直接报错。
+STAGE="$(mktemp -d /tmp/stubd-stage.XXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$OUT" "$STAGE"
+
+# 先把上一轮的目标清掉：SHA256SUMS 是按目录里现存的包生成的，publish-manifest.sh
+# 也是按后缀拷贝。留着上一版（比如已下掉的 glibc 变体 / deb）就会一边从 MANIFEST
+# 消失、一边继续被求和、继续被复制进 center 里发出去。
+rm -f "$OUT"/stubd-*.tar.gz "$OUT"/stubd-*.deb "$OUT"/stubd-*.zip \
+      "$OUT"/SHA256SUMS.txt "$OUT"/MANIFEST.json "$OUT"/VERSION
+
+# name | rust target | 说明
+read -r -d '' TARGETS <<'EOF' || true
+linux-amd64|x86_64-unknown-linux-musl|musl 全静态：与发行版 glibc 无关（CentOS 7+/Ubuntu 20+/Alpine 通用）
+linux-arm64|aarch64-unknown-linux-musl|musl 全静态：链接驱动用 aarch64-linux-gnu-gcc，crt 与 libc.a 由 rust-std 自带
+windows-amd64|x86_64-pc-windows-gnu|需要 mingw-w64
+EOF
+
+installed_targets="$(rustup target list --installed 2>/dev/null)"
+SKIPPED=""
+BUILT=""
+
+emit_skip() { # name, reason
+  SKIPPED="${SKIPPED}${1}||${2}
+"
+  echo "  $1: SKIP（$2）"
+}
+
+while IFS='|' read -r name rt note; do
+  [ -z "${name:-}" ] && continue
+  if [ -n "$ONLY" ] && ! echo "$ONLY" | tr ',' '\n' | grep -qx "$name"; then continue; fi
+
+  if ! echo "$installed_targets" | grep -qx "$rt"; then
+    emit_skip "$name" "未装 rust 目标：rustup target add $rt"
+    continue
+  fi
+
+  bin=stubd
+  case "$rt" in *windows*) bin=stubd.exe ;; esac
+  RBIN="$ROOT/target/$rt/release/$bin"
+
+  # musl 交叉目标不能让 rustc 拿宿主 cc 当链接驱动：x86 的 ld 不认 aarch64 的
+  # --fix-cortex-a53-843419，代码全编过、只在全链接那步炸。rust-std 自带 musl 的
+  # crt1.o 与 libc.a，所以换个 aarch64 驱动就够，不必装 musl 的 aarch64 交叉工具链。
+  case "$rt" in
+    aarch64-unknown-linux-musl)
+      linker_bin="$(command -v aarch64-linux-gnu-gcc || true)"
+      if [ -z "$linker_bin" ]; then
+        emit_skip "$name" "缺 aarch64 链接驱动：apt install gcc-aarch64-linux-gnu"
+        continue
+      fi
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker_bin"
+      ;;
+  esac
+
+  if [ "$SKIP_BUILD" = "0" ]; then
+    # 发布构建必须刷新 build.rs 里的时间戳，否则 --version 里的构建时间是缓存值。
+    touch "$ROOT/build.rs"
+    if ! timeout 2400 cargo build --release --target "$rt" --manifest-path "$ROOT/Cargo.toml" >/tmp/stubd-build-$name.log 2>&1; then
+      emit_skip "$name" "构建失败，见 /tmp/stubd-build-$name.log"
+      grep -E "^(error|collect2|ld:|undefined reference)" /tmp/stubd-build-$name.log | head -3 | sed 's/^/      /'
+      continue
+    fi
+  fi
+  if [ ! -f "$RBIN" ]; then
+    emit_skip "$name" "缺二进制 $RBIN"
+    continue
+  fi
+
+  # musl 目标必须是全静态（ELF 里没有 PT_INTERP）。一旦带解释器，就退回「挑构建机
+  # glibc 版本」那种产物，正是这套打包要消灭的 GLIBC_2.3x not found。
+  case "$rt" in
+    *-musl)
+      static_ok=$(python3 -c "import struct,sys;d=open(sys.argv[1],'rb').read(8192);ph=struct.unpack_from('<Q',d,0x20)[0];es,num=struct.unpack_from('<HH',d,0x36);print('no' if any(struct.unpack_from('<I',d,ph+i*es)[0]==3 for i in range(num)) else 'yes')" "$RBIN" 2>/dev/null || echo unknown)
+      case "$static_ok" in
+        yes) : ;;
+        no) emit_skip "$name" "musl 产物带 PT_INTERP（不是全静态），不发这种包"; continue ;;
+        *) emit_skip "$name" "无法判定产物链接方式（需要 python3）"; continue ;;
+      esac
+      ;;
+  esac
+
+  # —— 安装树 ——
+  ROOTDIR="stubd-$VERSION-$name"
+  D="$STAGE/$ROOTDIR"
+  mkdir -p "$D/bin" "$D/etc/stubd" "$D/share/doc/stubd" "$D/share/satnet"
+  cp "$RBIN" "$D/bin/$bin"; chmod 755 "$D/bin/$bin"
+  cp "$HERE/config.example.toml" "$D/etc/stubd/config.example.toml"
+  cp "$HERE/README.md" "$D/share/doc/stubd/README.md"
+  # 权限归一化：挂载点常把所有文件标成 777，发布包里文档不该带执行位。
+  chmod 644 "$D/etc/stubd/config.example.toml" "$D/share/doc/stubd/README.md"
+  chmod 755 "$D/bin/$bin"
+  case "$rt" in
+    *windows*)
+      cp "$HERE/windows/install-service.ps1" "$HERE/windows/uninstall-service.ps1" "$D/"
+      ;;
+    *)
+      cp "$HERE/systemd/satnet-stubd.service" "$D/share/satnet/satnet-stubd.service"
+      chmod 644 "$D/share/satnet/satnet-stubd.service"   # 单元文件不是可执行文件
+      cp "$HERE/linux/install.sh" "$D/install.sh"; chmod 755 "$D/install.sh"
+      ;;
+  esac
+
+  artifacts=""
+  case "$rt" in
+    *windows*)
+      python3 - "$STAGE" "$ROOTDIR" "$OUT/stubd-$VERSION-$name.zip" <<'PY'
+import os, sys, time, zipfile
+stage, tree, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+    for base, _, files in os.walk(os.path.join(stage, tree)):
+        for f in files:
+            p = os.path.join(base, f)
+            arc = os.path.relpath(p, stage)
+            info = zipfile.ZipInfo(arc, date_time=time.gmtime()[:6])
+            mode = 0o100755 if f.endswith(".exe") or f.endswith(".ps1") else 0o100644
+            info.external_attr = mode << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with open(p, "rb") as fh:
+                z.writestr(info, fh.read())
+PY
+      artifacts="$OUT/stubd-$VERSION-$name.zip"
+      ;;
+    *)
+      ( cd "$STAGE" && tar czf "$OUT/stubd-$VERSION-$name.tar.gz" \
+          --owner=0 --group=0 --mode='go-w' "$ROOTDIR" )
+      artifacts="$OUT/stubd-$VERSION-$name.tar.gz"
+      if [ "$MAKE_DEB" = "1" ] && command -v dpkg-deb >/dev/null 2>&1; then
+        debarch=""
+        case "$name" in linux-amd64*) debarch=amd64 ;; linux-arm64) debarch=arm64 ;; esac
+        if [ -n "$debarch" ]; then
+          R="$STAGE/debroot-$name"
+          rm -rf "$R"
+          mkdir -p "$R/DEBIAN" "$R/usr/local/bin" "$R/etc/stubd" \
+                   "$R/usr/lib/systemd/system" "$R/usr/lib/tmpfiles.d" "$R/usr/share/doc/stubd"
+          cp "$D/bin/stubd" "$R/usr/local/bin/stubd"
+          cp "$HERE/config.example.toml" "$R/etc/stubd/config.example.toml"
+          cp "$HERE/systemd/satnet-stubd.service" "$R/usr/lib/systemd/system/satnet-stubd.service"
+          # 状态目录由 tmpfiles.d 建：本地留底账本在里面。
+          printf 'd /var/lib/stubd 0750 stubd stubd -\n' > "$R/usr/lib/tmpfiles.d/stubd.conf"
+          cp "$HERE/README.md" "$R/usr/share/doc/stubd/README.md"
+          cp "$HERE/deb/postinst" "$HERE/deb/prerm" "$HERE/deb/postrm" "$R/DEBIAN/"
+          chmod 755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm" "$R/DEBIAN/postrm"
+          chmod 644 "$R/etc/stubd/config.example.toml" "$R/usr/share/doc/stubd/README.md"
+          cat > "$R/DEBIAN/control" <<EOF
+Package: stubd
+Version: $VERSION
+Section: net
+Priority: optional
+Architecture: $debarch
+Maintainer: SatNet <ops@localhost>
+Description: SatNet 本地供给桩（stubd）
+ 把本地推理引擎（Ollama / llama-server / vLLM 等 OpenAI 兼容端点）经
+ STun v0 隧道接入 SatNet 中心：只用出站连接，不开放入站端口。
+ .
+ 构建目标：$rt
+ 适用说明：$note
+EOF
+          dpkg-deb --build --root-owner-group "$R" "$OUT/stubd-${VERSION}_${name}.deb" >/dev/null \
+            && artifacts="$artifacts $OUT/stubd-${VERSION}_${name}.deb"
+          rm -rf "$R"
+        fi
+      fi
+      ;;
+  esac
+
+  echo "  $name: OK（$rt）"
+  for a in $artifacts; do
+    BUILT="${BUILT}${name}|$(basename "$a")|$(sha256sum "$a" | cut -d' ' -f1)
+"
+  done
+done <<< "$TARGETS"
+
+printf '%s\n' "$VERSION" > "$OUT/VERSION"
+( cd "$OUT" && ls -1 | grep -E '^stubd-.*\.(tar\.gz|deb|zip)$' | sort | xargs -r sha256sum > SHA256SUMS.txt )
+
+python3 - "$OUT" "$VERSION" "$SKIPPED" "$BUILT" <<'PY' > "$OUT/MANIFEST.json"
+import hashlib, json, os, subprocess, sys
+out, version, skipped, built = sys.argv[1:5]
+arts = []
+for line in built.strip().splitlines():
+    if not line.strip():
+        continue
+    name, f, sha = line.split("|", 2)
+    p = os.path.join(out, f)
+    arts.append({"target": name, "file": f, "sha256": sha, "bytes": os.path.getsize(p)})
+skips = []
+for line in skipped.strip().splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("|")
+    skips.append({"target": parts[0], "reason": parts[-1]})
+manifest = {
+    "component": "stubd",
+    "version": version,
+    "built_at": subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip(),
+    "build_env": {
+        "rust": subprocess.run(["rustc", "-V"], capture_output=True, text=True).stdout.strip(),
+        "host": subprocess.run(["uname", "-sm"], capture_output=True, text=True).stdout.strip(),
+    },
+    "artifacts": sorted(arts, key=lambda a: a["file"]),
+    "skipped_targets": skips,
+    "not_buildable_here": [
+        {"target": "macos-arm64", "reason": "Linux 上无法链接 Mach-O：需要 macOS 真机或 osxcross"},
+        {"target": "macos-amd64", "reason": "同上"},
+    ],
+}
+print(json.dumps(manifest, ensure_ascii=False, indent=2))
+PY
+
+# stage/ 只是打包时的临时目录，别让它跟着发布物一起躺在 dist 里
+rm -rf "$OUT/stage"
+
+# 首页要能看到「现在有哪些包」：清单同步到中心的静态目录。
+# download_base 由发布方通过环境变量决定；不设就不显示下载链接。
+"$HERE/publish-manifest.sh" || true
+
+echo
+echo "产物： $OUT"
+( cd "$OUT" && ls -la | grep -E 'stubd-|SHA256|MANIFEST|VERSION' )
+if [ -n "$SKIPPED" ]; then
+  echo
+  echo "跳过："
+  printf '%s' "$SKIPPED" | grep -v '^$' | sed 's/^/  /'
+fi

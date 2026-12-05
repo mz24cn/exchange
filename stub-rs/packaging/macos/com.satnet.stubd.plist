@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LaunchDaemon：开机常驻。注意必须显式给 HOME，否则 launchd 环境下解析不到
+     用户目录，配置与账本会落到工作目录 —— 重启后中心把它当新节点。 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.satnet.stubd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/stubd</string>
+    <string>--config</string>
+    <string>/etc/stubd/config.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>/var/lib/stubd</string>
+    <!-- 目录钉死：换账号/改 HOME 都不会把配置与账本搬到别处 -->
+    <key>STUB_STATE_DIR</key><string>/var/lib/stubd</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/satnet-stubd.log</string>
+  <key>StandardErrorPath</key><string>/var/log/satnet-stubd.log</string>
+  <key>WorkingDirectory</key><string>/var/lib/stubd</string>
+</dict>
+</plist>

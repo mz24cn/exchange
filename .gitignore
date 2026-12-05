@@ -1,0 +1,20 @@
+# 设计文档与 new-api（上游 fork + 本地改动）不随本仓库跟踪：
+# docs/ 是 SatNet 设计文档，new-api/ 是带自己 git 历史的 fork 工作副本。
+docs/
+new-api/
+
+# Rust 构建产物与本地缓存
+stub-rs/target/
+stub-rs/dist/
+
+# 出包产物（由 CI / packaging/build.sh 生成，不入库）
+*.tar.gz
+*.deb
+*.rpm
+*.zip
+
+# 临时物
+*.log
+*.tmp
+.DS_Store
+nohup.out

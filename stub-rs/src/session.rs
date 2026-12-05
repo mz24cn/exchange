@@ -1,0 +1,577 @@
+// 一次 req 的生命周期：解码 → 校验 → 并发闸门 → 引擎执行 → resp_head/resp_body/resp_end。
+// 所有出站帧投递到 writer 任务的 mpsc（单写者），seq 在每个会话内单调递增。
+use crate::engine::{Engine, ExecEvent, ExecOutcome, ExecRequest};
+use crate::frames::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::AbortHandle;
+
+pub struct Sessions {
+    engine: Engine,
+    sem: Arc<Semaphore>,
+    chunk_limit: usize,
+    ledger_path: String,
+    engine_timeout_ms: u64,
+    active: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    active_count: Arc<AtomicUsize>,
+    pub max_concurrency: usize,
+    /// 模型 → 已披露的冷启动预算（ms）。冷启动不是故障：硬超时要在 engine_timeout_ms
+    /// 之上再给这么多，否则「闲时卸载换显存」的节点第一次用就会被自己掐死。
+    cold_ms: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+/// 被中心 cancel（任务 abort）时，桩本地台账也必须留下「被中断的尝试」，
+/// 否则 provider 侧事后无法与中心对账（中心侧有 usage event，桩侧却什么都没有）。
+struct InterruptLedger {
+    sid: String,
+    model: String,
+    engine: String,
+    started: std::time::Instant,
+    path: String,
+    finished: Arc<AtomicBool>,
+}
+
+impl Drop for InterruptLedger {
+    fn drop(&mut self) {
+        if self.finished.load(Ordering::Relaxed) {
+            return;
+        }
+        use std::io::Write;
+        let line = json!({
+            "sid": self.sid,
+            "model": self.model,
+            "engine": self.engine,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "usage_source": "none",
+            "finish_reason": "interrupted",
+            "interrupted": true,
+            "ttft_ms": -1,
+            "duration_ms": self.started.elapsed().as_millis() as i64,
+            "error": "interrupted_by_cancel",
+            "ts": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        let s = line.to_string();
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(mut f) => {
+                let _ = f.write_all(s.as_bytes());
+                let _ = f.write_all(b"\n");
+            }
+            Err(e) => eprintln!("[stubd] 写 ledger {} 失败: {e}", self.path),
+        }
+    }
+}
+
+struct ActiveGuard {
+    count: Arc<AtomicUsize>,
+    map: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    sid: String,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.sid);
+        }
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Sessions {
+    pub fn new(
+        engine: Engine,
+        max_concurrency: usize,
+        chunk_limit: usize,
+        ledger_path: String,
+        engine_timeout_ms: u64,
+    ) -> Self {
+        Sessions {
+            engine,
+            sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            chunk_limit: chunk_limit.clamp(1024, 64 * 1024),
+            ledger_path,
+            engine_timeout_ms: engine_timeout_ms.clamp(1_000, 3_600_000),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            max_concurrency: max_concurrency.max(1),
+            cold_ms: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// advertise 时刷新：哪些模型不在显存里、各需要多少冷启动预算
+    pub fn note_models(&self, ms: &[EngineModel]) {
+        if let Ok(mut m) = self.cold_ms.lock() {
+            for e in ms {
+                let v = if e.cold_start_ms > 0 { e.cold_start_ms } else { 0 };
+                m.insert(e.name.clone(), v);
+                if !e.platform_model.is_empty() {
+                    m.insert(e.platform_model.clone(), v);
+                }
+            }
+        }
+    }
+
+    fn cold_ms_for(&self, model: &str) -> u64 {
+        self.cold_ms
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(model)
+                    .or_else(|| m.get(model.trim_start_matches("ollama/")))
+                    .copied()
+            })
+            .unwrap_or(0)
+            .max(0) as u64
+    }
+
+    pub fn active(&self) -> usize {
+        self.active_count.load(Ordering::Relaxed)
+    }
+
+    pub fn engine_name(&self) -> &'static str {
+        self.engine.name()
+    }
+
+    fn frame(tx: &mpsc::UnboundedSender<Value>, v: Value) {
+        let _ = tx.send(v);
+    }
+
+    pub fn start(self: &Arc<Self>, tx: mpsc::UnboundedSender<Value>, f: Frame) {
+        let sid = f.sid.clone().unwrap_or_default();
+        if sid.is_empty() {
+            Self::frame(
+                &tx,
+                json!({"t": T_ERR, "err_code": "proto_mismatch", "message": "req without sid"}),
+            );
+            return;
+        }
+        let core = Arc::clone(self);
+        let sid_for_task = sid.clone();
+        let task = tokio::spawn(async move {
+            core.run(sid_for_task, tx, f).await;
+        });
+        if let Ok(mut m) = self.active.lock() {
+            m.insert(sid, task.abort_handle());
+        }
+    }
+
+    /// 中心取消：中止引擎任务并回一条 resp_end（幂等：重复 cancel 只是再发一次 end）。
+    pub fn cancel(&self, tx: &mpsc::UnboundedSender<Value>, sid: &str, reason: &str) {
+        if let Ok(mut m) = self.active.lock() {
+            if let Some(h) = m.remove(sid) {
+                h.abort();
+            }
+        }
+        Self::frame(
+            tx,
+            json!({
+                "t": T_RESP_END, "sid": sid, "seq": 0,
+                "client_cancel": true, "err_code": "client_cancel",
+                "message": reason, "engine": self.engine.name()
+            }),
+        );
+    }
+
+    async fn run(self: Arc<Self>, sid: String, tx: mpsc::UnboundedSender<Value>, f: Frame) {
+        self.active_count.fetch_add(1, Ordering::Relaxed);
+        let _guard = ActiveGuard {
+            count: Arc::clone(&self.active_count),
+            map: Arc::clone(&self.active),
+            sid: sid.clone(),
+        };
+
+        let method = f.method.clone().unwrap_or_else(|| "POST".into());
+        let path = f.path.clone().unwrap_or_else(|| "/v1/chat/completions".into());
+
+        // GET 类：目录与探针，由引擎直接回答（OpenAI 类型打 /v1/models，Ollama 类型打 /api/tags）
+        if method == "GET" {
+            if path.ends_with("/models") {
+                self.serve_models(&sid, &tx, false).await;
+            } else if path.ends_with("/api/tags") {
+                self.serve_models(&sid, &tx, true).await;
+            } else if path.ends_with("/api/version")
+                || path.ends_with("/api/ps")
+                || path.ends_with("/props")
+                || path.ends_with("/health")
+            {
+                self.serve_probe(&sid, &tx, &path).await;
+            } else {
+                self.send_err(&tx, &sid, 404, "not_found", &format!("unsupported path {path}"));
+            }
+            return;
+        }
+
+        // POST 类：OpenAI 兼容语义 or Ollama 原生语义（中心按渠道类型决定）
+        let native = path == "/api/chat"
+            || path == "/api/generate"
+            || path == "/api/show"
+            || path == "/api/embed";
+        let chatlike = path.ends_with("/chat/completions")
+            || path.ends_with("/completions")
+            || path.ends_with("/embeddings")
+            || path.ends_with("/responses");
+        if !native && !chatlike {
+            self.send_err(&tx, &sid, 404, "not_found", &format!("unsupported path {path}"));
+            return;
+        }
+
+        let raw = match B64.decode(f.b64.clone().unwrap_or_default()) {
+            Ok(b) => b,
+            Err(e) => {
+                self.send_err(&tx, &sid, 400, "body_base64", &e.to_string());
+                return;
+            }
+        };
+        if let Some(want) = f.body_sha256.as_deref() {
+            let mut h = Sha256::new();
+            h.update(&raw);
+            let got = to_hex(&h.finalize());
+            if !got.eq_ignore_ascii_case(want) {
+                self.send_err(&tx, &sid, 400, "body_digest_mismatch", &format!("sha256 {got} != {want}"));
+                return;
+            }
+        }
+        let body: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                self.send_err(&tx, &sid, 400, "bad_json", &e.to_string());
+                return;
+            }
+        };
+
+        let permit = match self.sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                self.send_err(&tx, &sid, 429, "satnet_busy", "stub concurrency limit reached");
+                return;
+            }
+        };
+
+        let deadline_at = f.deadline_at.unwrap_or(0);
+        let model = body
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // 硬超时预算 = 基础引擎超时 + 该模型已披露的冷启动预算；
+        // 中心给的相对预算（X-Satnet-Timeout-Ms，不用绝对时间戳以免时钟偏移）更小则服从中心。
+        let cold = self.cold_ms_for(&model);
+        let mut budget_ms = self.engine_timeout_ms + cold;
+        if let Some(hdrs) = f.headers.as_ref() {
+            for (k, v) in hdrs.iter() {
+                if k.eq_ignore_ascii_case("x-satnet-timeout-ms") {
+                    if let Ok(v) = v.trim().parse::<u64>() {
+                        if v > 0 {
+                            budget_ms = budget_ms.min(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rx = self.engine.execute(ExecRequest {
+            sid: sid.clone(),
+            model: model.clone(),
+            body,
+            deadline_at,
+            path: path.clone(),
+            native,
+        });
+
+        // 桩本地硬上限：允许接入任意模型（含引擎代跑的上游云 API）之后，
+        // 挂起的上游会一直占着 max_concurrency 名额，必须由桩自己掐掉。
+        let started = std::time::Instant::now();
+        let finished = Arc::new(AtomicBool::new(false));
+        let _ledger_guard = InterruptLedger {
+            sid: sid.clone(),
+            model: model.clone(),
+            engine: self.engine.name().to_string(),
+            started,
+            path: self.ledger_path.clone(),
+            finished: Arc::clone(&finished),
+        };
+        let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+
+        let mut seq: i64 = 0;
+        let mut head_status = 200u16;
+        let mut head_sent = false;
+        let mut timed_out = false;
+        let outcome = loop {
+            let ev = match tokio::time::timeout_at(hard_deadline, rx.recv()).await {
+                Err(_) => {
+                    timed_out = true;
+                    break None;
+                }
+                Ok(None) => break None,
+                Ok(Some(ev)) => ev,
+            };
+            match ev {
+                ExecEvent::Head { status, content_type } => {
+                    head_status = status;
+                    head_sent = true;
+                    Self::frame(
+                        &tx,
+                        json!({
+                            "t": T_RESP_HEAD, "sid": sid, "seq": seq,
+                            "status": status,
+                            "headers": {"Content-Type": content_type},
+                            "engine": self.engine.name()
+                        }),
+                    );
+                    seq += 1;
+                }
+                ExecEvent::Chunk(bytes) => {
+                    for piece in bytes.chunks(self.chunk_limit) {
+                        Self::frame(
+                            &tx,
+                            json!({
+                                "t": T_RESP_BODY, "sid": sid, "seq": seq,
+                                "b64": B64.encode(piece)
+                            }),
+                        );
+                        seq += 1;
+                    }
+                }
+                ExecEvent::Done(o) => {
+                    Self::frame(
+                        &tx,
+                        json!({
+                            "t": T_RESP_END, "sid": sid, "seq": seq,
+                            "status": head_status,
+                            "duration_ms": o.duration_ms,
+                            "ttft_ms": o.ttft_ms,
+                            "usage_source": o.usage_source,
+                            "usage": {
+                                "prompt_tokens": o.usage.prompt_tokens,
+                                "completion_tokens": o.usage.completion_tokens,
+                                "total_tokens": o.usage.total_tokens
+                            },
+                            "finish_reason": o.finish_reason,
+                            "err_code": o.error.clone().unwrap_or_default(),
+                            "message": o.error.clone().unwrap_or_default(),
+                            "engine": o.engine
+                        }),
+                    );
+                    break Some(o);
+                }
+            }
+        };
+        drop(permit);
+
+        if let Some(o) = outcome {
+            finished.store(true, Ordering::Relaxed);
+            self.ledger(&sid, &model, &o).await;
+            return;
+        }
+
+        // 引擎在硬上限内没有给出 Done：回一条明确的错误并落台账。
+        let msg = if timed_out {
+            format!(
+                "engine timeout after {} ms (cold_start_ms={})",
+                budget_ms, cold
+            )
+        } else {
+            "engine stream closed without final result".to_string()
+        };
+        if !head_sent {
+            self.send_err(&tx, &sid, 504, "engine_timeout", &msg);
+        } else {
+            Self::frame(
+                &tx,
+                json!({"t": T_RESP_END, "sid": sid, "seq": seq, "status": 504,
+                       "err_code": "engine_timeout", "message": msg, "usage_source": "none",
+                       "finish_reason": "error", "engine": self.engine.name(),
+                       "duration_ms": started.elapsed().as_millis() as i64}),
+            );
+        }
+        let o = ExecOutcome {
+            usage: crate::frames::Usage::default(),
+            usage_source: "none".into(),
+            finish_reason: "error".into(),
+            ttft_ms: -1,
+            duration_ms: started.elapsed().as_millis() as i64,
+            engine: self.engine.name().to_string(),
+            error: Some(msg),
+        };
+        finished.store(true, Ordering::Relaxed);
+        self.ledger(&sid, &model, &o).await;
+    }
+
+    /// GET /v1/models（OpenAI 语义）或 GET /api/tags（Ollama 语义）：
+    /// 两个格式都带上「模型参数集披露」字段，面板与中心都能读到冷启动/SLA 声明。
+    async fn serve_models(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, native_tags: bool) {
+        let (status, payload) = match self.engine.models().await {
+            Ok(ms) => {
+                self.note_models(&ms);
+                if native_tags {
+                    let data: Vec<Value> = ms
+                        .iter()
+                        .map(|m| {
+                            json!({
+                                "name": m.name,
+                                "model": m.name,
+                                "size": m.vram_mb * 1024 * 1024,
+                                "details": {
+                                    "quantization_level": m.quant,
+                                    "context_length": m.context
+                                },
+                                "state": m.state,
+                                "cold_start_ms": m.cold_start_ms,
+                                "sla_ttft_ms": m.sla_ttft_ms
+                            })
+                        })
+                        .collect();
+                    return self.respond_json(sid, tx, 200, &json!({"models": data}).to_string());
+                }
+                let data: Vec<Value> = ms
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.platform_model,
+                            "object": "model",
+                            "engine": self.engine.name(),
+                            "owned_by": "stubd",
+                            "native_name": m.name,
+                            "context_length": m.context,
+                            "quantization": m.quant,
+                            "vram_mb": m.vram_mb,
+                            "loaded": m.loaded,
+                            "state": m.state,
+                            "cold_start_ms": m.cold_start_ms,
+                            "sla_ttft_ms": m.sla_ttft_ms,
+                            "input_modalities": m.input_modalities
+                        })
+                    })
+                    .collect();
+                (200u16, json!({"object": "list", "data": data}).to_string())
+            }
+            Err(e) => (
+                502u16,
+                json!({"error": {"message": format!("engine models failed: {e}"), "type": "engine_error"}}).to_string(),
+            ),
+        };
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_HEAD, "sid": sid, "seq": 0, "status": status,
+                   "headers": {"Content-Type": "application/json"}, "engine": self.engine.name()}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_BODY, "sid": sid, "seq": 1, "b64": B64.encode(payload.as_bytes())}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_END, "sid": sid, "seq": 2, "status": status,
+                   "usage_source": "none", "finish_reason": "stop", "engine": self.engine.name()}),
+        );
+    }
+
+    /// GET 探针（/props、/api/version、/api/ps、/health）：由引擎直接回答
+    async fn serve_probe(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, path: &str) {
+        let clean = path.strip_prefix("/n").unwrap_or(&path).to_string();
+        let clean = clean.rsplit_once("/api/").map(|(_, r)| format!("/api/{r}")).unwrap_or(clean);
+        let clean = if clean.contains("/props") {
+            "/props".to_string()
+        } else if clean.contains("/health") {
+            "/health".to_string()
+        } else {
+            clean
+        };
+        let (status, body) = match self.engine.probe(&clean).await {
+            Ok((st, _ct, body)) => (st, body),
+            Err(e) => (
+                502u16,
+                json!({"error": {"message": format!("probe {clean} failed: {e}"), "type": "engine_error"}})
+                    .to_string(),
+            ),
+        };
+        self.respond_json(sid, tx, status, &body);
+    }
+
+    fn respond_json(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, status: u16, body: &str) {
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_HEAD, "sid": sid, "seq": 0, "status": status,
+                   "headers": {"Content-Type": "application/json"}, "engine": self.engine.name()}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_BODY, "sid": sid, "seq": 1, "b64": B64.encode(body.as_bytes())}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_END, "sid": sid, "seq": 2, "status": status,
+                   "usage_source": "none", "finish_reason": "stop", "engine": self.engine.name()}),
+        );
+    }
+
+    fn send_err(&self, tx: &mpsc::UnboundedSender<Value>, sid: &str, status: u16, code: &str, msg: &str) {
+        let body = json!({"error": {"message": msg, "type": "stub_error", "code": code}}).to_string();
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_HEAD, "sid": sid, "seq": 0, "status": status,
+                   "headers": {"Content-Type": "application/json"}, "engine": self.engine.name()}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_BODY, "sid": sid, "seq": 1, "b64": B64.encode(body.as_bytes())}),
+        );
+        Self::frame(
+            tx,
+            json!({"t": T_RESP_END, "sid": sid, "seq": 2, "status": status,
+                   "err_code": code, "message": msg, "usage_source": "none",
+                   "finish_reason": "error", "engine": self.engine.name()}),
+        );
+    }
+
+    async fn ledger(&self, sid: &str, model: &str, o: &ExecOutcome) {
+        let line = json!({
+            "sid": sid,
+            "model": model,
+            "engine": o.engine,
+            "usage": o.usage,
+            "usage_source": o.usage_source,
+            "finish_reason": o.finish_reason,
+            "ttft_ms": o.ttft_ms,
+            "duration_ms": o.duration_ms,
+            "error": o.error,
+            "ts": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        use tokio::io::AsyncWriteExt;
+        let path = self.ledger_path.clone();
+        tokio::spawn(async move {
+            match tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path.clone())
+                .await
+            {
+                Ok(mut fh) => {
+                    let _ = fh.write_all(format!("{line}\n").as_bytes()).await;
+                    let _ = fh.flush().await;
+                }
+                Err(e) => eprintln!("[stubd] 写 ledger {path} 失败: {e}"),
+            }
+        });
+    }
+}
