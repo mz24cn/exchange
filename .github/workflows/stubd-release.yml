@@ -170,28 +170,55 @@ jobs:
           path: stub-rs/dist/*/
           if-no-files-found: error
 
-  # 打 tag 时才建 Release：把两家的包凑到一处，给一个可以直接发给用户的下载页。
   release:
     needs: [linux, macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: out
 
       - name: 汇总上传
+        run: |
+          set +e
+          # -type f：artifact 的目录名本身也叫 stubd-linux / stubd-macos，
+          # 少了这个过滤会把目录当成待上传文件塞给 gh release create。
+          find out -type f -name 'stubd-*' | sort | tee /tmp/files.txt
+          mapfile -t args < /tmp/files.txt
+          if [ "${#args[@]}" = 0 ]; then
+            echo "没有可发布的产物；out 的实际结构："
+            find out | head -40
+            exit 1
+          fi
+          gh release create "$TAG" "${args[@]}" --title "stubd $TAG" --generate-notes 2>/tmp/gh.err
+          rc=$?
+          echo "gh release create 退出码 $rc"
+          sed 's/^/  /' /tmp/gh.err
+          exit "$rc"
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
+
+      - name: 失败时把细节开成 issue
+        if: failure()
         run: |
-          set -e
-          # -type f：artifact 的目录名本身也叫 stubd-linux / stubd-macos，
-          # 少了这个过滤会把目录当成待上传文件塞给 gh release create。
-          find out -type f -name 'stubd-*' -printf '%p\n' | sort | tee /tmp/files.txt
-          args=()
-          while IFS= read -r f; do args+=("$f"); done < /tmp/files.txt
-          [ ${#args[@]} -gt 0 ] || { echo "没有可发布的产物" >&2; exit 1; }
-          gh release create "$TAG" "${args[@]}" --title "stubd $TAG" --generate-notes
+          set +e
+          b=$(mktemp)
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo '```'
+            echo '$ gh --version'; gh --version 2>&1 | head -2
+            echo '$ find out（artifact 解下来的结构）'; find out | head -30
+            echo '$ 待上传清单'; cat /tmp/files.txt 2>/dev/null
+            echo '$ gh stderr'; cat /tmp/gh.err 2>/dev/null
+            echo '```'
+          } > "$b"
+          title="CI 发布失败 ${GITHUB_SHA:0:7} release"
+          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
+          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
