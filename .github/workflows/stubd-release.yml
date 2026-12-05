@@ -216,19 +216,63 @@ jobs:
             find out | head -40
             exit 1
           fi
-          # 同一 tag 重跑必须幂等：create 在 release 已存在时会失败；改名后旧包名的资产
-          # 也不能留着跟新包名并存（两个只差 arch 写法的包并排挂着是坑）。
+          # 同一个 tag 重跑必须幂等：create 在 release 已存在时会失败；改名后旧包名的
+          # 资产也不能留着跟新包名并存（两个只差 arch 写法的包并排挂着正是这次要消灭的混淆）。
+          : > /tmp/gh.err
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release 已存在 -> 先删旧资产再传新的"
-            for id in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].id"); do
-              gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/releases/assets/${id}" >/dev/null \
-                || echo "  删资产 id=${id} 失败（不阻塞，稍后手动清）"
+            for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].name"); do
+              gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes 2>>/tmp/gh.err \
+                || echo "  删旧资产 $name 失败（原因见 gh stderr）" >&2
             done
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes "上传中…"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes "上传中…" 2>>/tmp/gh.err \
+              || { echo "gh release create 失败" >&2; cat /tmp/gh.err >&2; exit 1; }
           fi
-          gh release upload "$TAG" "${args[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes-file /tmp/notes.md
+
+          # 校验和必须跟着包走：release 页上只有一堆 tar.gz 的话，用户没法验证下载到的东西。
+          # 各 job 自己出的 SHA256SUMS.txt 同名会互相覆盖，所以这里按待上传清单合成一份。
+          VER="${TAG#v}"
+          SUMS="stubd-${VER}-SHA256SUMS.txt"
+          : > "$SUMS"
+          # 只写「哈希 + 文件名」：runner 上的 out/<job>/<ver>/ 目录用户那边不存在，
+          # 写进校验文件的话 sha256sum -c 直接找不到文件。
+          for f in "${args[@]}"; do
+            h=$(sha256sum "$f" | cut -d" " -f1)
+            printf "%s  %s\n" "$h" "$(basename "$f")" >> "$SUMS"
+          done
+          echo "  $(cat "$SUMS")"
+
+          # 发布说明写在这一步里：notes 必须来自当前实际待上传的文件，不能留一份手工维护的清单
+          # （上一轮就因为这个，release 页里的文件名与真实资产对不上）。
+          {
+            echo "## 包名里的架构是 \`x86_64\` / \`arm64\`"
+            echo
+            echo "（以前写 \`amd64\`，和 \`arm64\` 只差两个字母，下载时容易挑错。）"
+            echo
+            echo "| 平台 | 包 | 说明 |"
+            echo "|---|---|---|"
+            echo "| Linux x86_64 | \`stubd-${VER}-linux-x86_64.tar.gz\` | musl 全静态，无需匹配发行版 glibc |"
+            echo "| Linux arm64 | \`stubd-${VER}-linux-arm64.tar.gz\` | 同上（CentOS/Ubuntu/Debian/Alpine 都用它） |"
+            echo "| Windows x86_64 | \`stubd-${VER}-windows-x86_64.zip\` | 计划任务常驻，\`install-service.ps1\` |"
+            echo "| macOS arm64 | \`stubd-${VER}-macos-arm64.tar.gz\` | launchd；**ad-hoc 签名** |"
+            echo "| macOS x86_64 | \`stubd-${VER}-macos-x86_64.tar.gz\` | 同上 |"
+            echo
+            echo "Linux 安装：解包后 \`sudo ./install.sh --system --center wss://<中心>/satnet/tunnel --secret <令牌> --account <中心用户名>\`，"
+            echo "一条命令装好二进制 + 服务用户 + 配置(0640) + systemd 单元并 enable/start；卸载加 \`--uninstall\`（保留配置与本地账本）。"
+            echo
+            echo "macOS 两个包是 **ad-hoc 签名**：本机执行没问题，但从浏览器下载会带 quarantine，"
+            echo "正式对外分发还需要 Developer ID 签名 + notarize。"
+            echo
+            echo "校验：\`sha256sum -c stubd-${VER}-SHA256SUMS.txt\`（本页已附）"
+          } > /tmp/notes.md
+
+          gh release upload "$TAG" "${args[@]}" "$SUMS" --repo "$GITHUB_REPOSITORY" --clobber 2>>/tmp/gh.err \
+            || { echo "gh release upload 失败" >&2; cat /tmp/gh.err >&2; rm -f "$SUMS"; exit 1; }
+          rm -f "$SUMS"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes-file /tmp/notes.md 2>>/tmp/gh.err \
+            || { echo "gh release edit 失败" >&2; cat /tmp/gh.err >&2; exit 1; }
+          echo "发布完成：$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].name" | tr '\n' ' ')"
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
