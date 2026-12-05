@@ -203,22 +203,32 @@ jobs:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
 
-      - name: 失败时把细节开成 issue
-        if: failure()
+      - name: 诊断（失败细节推到 ci-diagnostics 分支：本地 git fetch 就能看到）
+        if: always()
+        continue-on-error: true
         run: |
           set +e
-          b=$(mktemp)
+          # job 日志要 admin 才能下载，issue 又可能正因为权限/参数问题写不进去 —— 所以这里
+          # 用最原始的一条通道：把诊断作为一次提交推到独立分支。不碰 main，也不依赖 gh。
+          work="$(mktemp -d)"; cd "$work"
           {
-            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "# release job 诊断 run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
             echo '```'
+            echo '$ uname/rs'; uname -a; echo
             echo '$ gh --version'; gh --version 2>&1 | head -2
-            echo '$ find out（artifact 解下来的结构）'; find out | head -30
-            echo '$ 待上传清单'; cat /tmp/files.txt 2>/dev/null
-            echo '$ gh stderr'; cat /tmp/gh.err 2>/dev/null
+            echo '$ find $GITHUB_WORKSPACE/out（artifact 解下来的结构）'
+            find "$GITHUB_WORKSPACE/out" 2>&1 | head -30
+            echo '$ 待上传清单 /tmp/files.txt'; cat /tmp/files.txt 2>&1
+            echo '$ gh stderr'; cat /tmp/gh.err 2>&1
             echo '```'
-          } > "$b"
-          title="CI 发布失败 ${GITHUB_SHA:0:7} release"
-          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
-          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
+          } > diag.md
+          git init -q
+          git config user.name ci
+          git config user.email ci@invalid.local
+          git add -A
+          git commit -qm "diag run $GITHUB_RUN_ID"
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:refs/heads/ci-diagnostics
+          echo "诊断推送退出码 $?"
         env:
-          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
