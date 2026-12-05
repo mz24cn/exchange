@@ -171,9 +171,15 @@ jobs:
           set -e
           d="$(ls -d dist/*/)"
           ls -la "$d"
-          tar tzf "$d/stubd-"*-macos-arm64.tar.gz | sed -n '1,12p'
-          # 出包前 build.sh 已经用 codesign 门禁挡过一遍，这里只是把签名类型留进日志。
-          codesign -dvvv target/aarch64-apple-darwin/release/stubd 2>&1 | sed -n '1,8p' || true
+          for t in "$d"stubd-*-macos-*.tar.gz; do
+            echo "### $t"
+            tar tzf "$t" | sed -n '1,12p'
+          done
+          # arm64 由 ld 自动 ad-hoc 签，x86_64 是 build.sh 里补签的；两边都留个签名证据。
+          for b in target/aarch64-apple-darwin/release/stubd target/x86_64-apple-darwin/release/stubd; do
+            echo "### codesign $b"
+            codesign -dvvv "$b" 2>&1 | sed -n '1,6p' || true
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -189,6 +195,11 @@ jobs:
       contents: write
       issues: write
     steps:
+      # gh release create 会从当前目录的 git remote 推断仓库；没有 checkout 就直接
+      # 报 "failed to run git: fatal: not a git repository"（诊断分支里抓到的原话）。
+      # 顺手加 --repo，让这一步不依赖工作目录里有没有 .git。
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -205,7 +216,8 @@ jobs:
             find out | head -40
             exit 1
           fi
-          gh release create "$TAG" "${args[@]}" --title "stubd $TAG" --generate-notes 2>/tmp/gh.err
+          gh release create "$TAG" "${args[@]}" --repo "$GITHUB_REPOSITORY" \
+            --title "stubd $TAG" --generate-notes 2>/tmp/gh.err
           rc=$?
           echo "gh release create 退出码 $rc"
           sed 's/^/  /' /tmp/gh.err

@@ -141,15 +141,24 @@ while IFS='|' read -r name rt note osreq; do
       ;;
   esac
 
-  # darwin 产物必须有签名：arm64 macOS 直接拒绝执行无签名二进制。Apple 的 ld 默认会
-  # ad-hoc 签，这一步是门禁 —— 万一链接器换成不签名的（例如 lld），别把跑不起来的包发出去。
+  # darwin 产物里 arm64 必须有签名：arm64 macOS 直接拒绝执行无签名二进制。Apple 的 ld 对
+  # arm64 默认 ad-hoc 签，这一步是门禁 —— 万一链接器换成不签名的（例如 lld），别把跑不起来
+  # 的包发出去。x86_64 不能套用这条：ld 默认不给 x86_64 ad-hoc 签，而 x86_64 macOS 允许未
+  # 签名二进制执行（实测门禁曾把 macos-amd64 整个误跳过）。
   case "$rt" in
-    *-apple-darwin)
+    aarch64-apple-darwin)
+      if command -v codesign >/dev/null 2>&1 && ! codesign -dvv "$RBIN" >/dev/null 2>&1; then
+        emit_skip "$name" "arm64 产物无签名（macOS 会拒绝执行）：codesign -s - $RBIN"
+        continue
+      fi
+      ;;
+    x86_64-apple-darwin)
+      # ld 默认不给 x86_64 ad-hoc 签，这里补一个：两种切片行为一致，以后统一用
+      # codesign -v 校验也省心（注意 ad-hoc 签名不等于 Developer ID，浏览器下载仍带
+      # quarantine，要正式分发给别人得 Developer ID + notarize）。
       if command -v codesign >/dev/null 2>&1; then
-        if ! codesign -dvv "$RBIN" >/dev/null 2>&1; then
-          emit_skip "$name" "产物无签名（arm64 macOS 会拒绝执行）：codesign -s - $RBIN"
-          continue
-        fi
+        codesign --force --sign - "$RBIN" >/dev/null 2>&1 || \
+          echo "  $name: 提示：ad-hoc 签名失败（x86_64 本机仍可跑）"
       fi
       ;;
   esac
