@@ -36,8 +36,9 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 ```
 
 中心二进制自己带包（`STUB_PUBLISH_DIST=1 ./packaging/publish-manifest.sh`）保留为**镜像**
-用途：GitHub 到不了的网络里可以走 `/satnet-stub-dist/...`。它只覆盖出包那台机器能编的平台，
-所以清单指向 GitHub 时 mac 包在这个路径下会是 404 —— 这是如实结果，不是丢包。
+用途：GitHub 到不了的网络里可以走 `/satnet-stub-dist/...`。镜像最好直接拷 release 的包
+（五个平台都在，字节与 release 一致，拷完 `sha256sum -c` 一下）；中心自己出包只覆盖这台
+机器编得动的平台（Linux/Windows），别把它当全量。
 
 ## Linux
 
