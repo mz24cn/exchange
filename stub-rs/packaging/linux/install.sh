@@ -159,6 +159,12 @@ else
   echo "已安装到 ${DEST_BIN}（确认 PATH 里有 ~/.local/bin）"
 fi
 
+# macOS：浏览器下载的 tar 带 com.apple.quarantine，解包时会传到每个文件；launchd 拉这种
+# 二进制会被 Gatekeeper 拦（症状是服务一直重启）。这里只清刚装上的这一个文件。
+if [ "$OS" = Darwin ]; then
+  xattr -d com.apple.quarantine "$DEST_BIN" 2>/dev/null || true
+fi
+
 # ---------------------------------------------------------------- 写配置
 if [ -n "$CENTER" ] || [ -n "$SECRET" ] || [ -n "$ACCOUNT" ] || [ -n "$ENGINE" ]; then
   [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"

@@ -15,6 +15,30 @@ stubd 是**你机器上的常驻进程**，做三件事：
 机器的凭据；编号（`node_id`）由中心生成，桩自己不保存身份。**换掉 `link_secret`
 = 换一台节点**，历史结算不会跟过来。重装系统前请备份配置文件（里面存着 link_secret）。
 
+## 包从哪来（五个平台一个来源）
+
+五个包都由 GitHub Actions 出，放在同一个 release 里：`linux-x86_64`、`linux-arm64`、
+`windows-x86_64`、`macos-arm64`、`macos-x86_64`，外加一份 `stubd-<ver>-SHA256SUMS.txt`。
+下载名里的架构就是包本身的架构（`x86_64` / `arm64`，不写 `amd64`）。
+
+```sh
+sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验，别只看文件名
+```
+
+中心首页那份清单（`/satnet-stub-manifest.json`）默认由这个 release 生成，所以下载链接、
+体积、SHA-256 与 release 里的字节一致，不会出现「中心说自己有 mac 包」这种假事实：
+
+```sh
+# 先有 release（打 tag 触发 CI），再生成清单，最后编译前端：
+./packaging/publish-manifest-from-github.sh                 # STUB_GH_REPO / STUB_GH_TAG 可覆盖
+# 它对每个 URL 做真实可达性检查、从 SHA256SUMS.txt 取哈希；拿不到就失败退出，
+# 绝不写一份点了才 404 的清单。
+```
+
+中心二进制自己带包（`STUB_PUBLISH_DIST=1 ./packaging/publish-manifest.sh`）保留为**镜像**
+用途：GitHub 到不了的网络里可以走 `/satnet-stub-dist/...`。它只覆盖出包那台机器能编的平台，
+所以清单指向 GitHub 时 mac 包在这个路径下会是 404 —— 这是如实结果，不是丢包。
+
 ## Linux
 
 只有一种包：`stubd-<ver>-linux-<arch>.tar.gz`（musl 全静态）。CentOS/RHEL/Alma/Rocky、
@@ -92,7 +116,8 @@ sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制
 - CI 出的是 **ad-hoc 签名**（arm64 由 Apple 的 ld 自动签，x86_64 由 build.sh 补 `codesign --sign -`）。
   ad-hoc 只保证「在这台机器上能跑」；从浏览器下载会带 quarantine 属性，Gatekeeper 仍可能拦。
   正式对外分发要 Developer ID 签名 + `notarize`，那一步只能在有 Apple 开发者账号的机器/CI 上做。
-- 遇到 `killed`/`cannot be opened`：先 `xattr -d com.apple.quarantine bin/stubd`，
+- 遇到 `killed`/`cannot be opened`：`install.sh --system` 已经顺手清了装上那个二进制的
+  quarantine 标记；若是手动跑包里的 `bin/stubd`，先 `xattr -d com.apple.quarantine bin/stubd`，
   再 `codesign -dv bin/stubd` 确认签名段在不在。
 - launchd 下环境变量与登录 shell 不同，plist 里已显式设 `HOME` 与 `STUB_STATE_DIR=/var/lib/stubd`；
   不显式设，重启后配置与本地账本会落到工作目录，中心会把它当成另一台节点。
