@@ -28,7 +28,8 @@ pub struct Cli {
     /// 配置文件（.toml 或 .json）
     #[arg(long)]
     pub config: Option<String>,
-    /// 中心隧道地址，例如 ws://127.0.0.1:3002/satnet/tunnel
+    /// 中心隧道地址。不传就用包里烘好的出厂默认中心（公开版 wss://x.ei.ac.cn/satnet/tunnel）；
+    /// 自建中心/测试环境才需要传，例如 ws://127.0.0.1:3002/satnet/tunnel
     #[arg(long)]
     pub center: Option<String>,
     /// 与中心约定的 link_secret（>=16 字符；轮换用 POST /api/provider/nodes/:id/rotate）
@@ -178,6 +179,10 @@ pub struct Config {
 
 /// 引擎报告 unloaded/sleeping 而 provider 没显式声明冷启动预算时的兜底值。
 pub const DEFAULT_COLD_START_MS: i64 = 120_000;
+
+/// 出厂默认中心（编译期烘进二进制，见 build.rs 里的 STUB_CENTER_URL）。
+/// 公开版打的是生产中心，所以首页安装命令可以不写 --center；自建中心再传。
+pub const DEFAULT_CENTER_URL: &str = env!("STUB_DEFAULT_CENTER_URL");
 
 fn split_list(s: &str) -> Vec<String> {
     s.split(',')
@@ -379,6 +384,12 @@ impl Config {
                      例如 chown root:stubd {path} && chmod 640 {path}（用 stubd 跑服务时）"
                 )
             })?;
+            // Windows PowerShell 写出来的 UTF-8 常带 BOM。BOM 不算空白，TOML 会把
+            // 它并进第一个键名（报 invalid key），桩起不来且线索很难懂，这里吃掉。
+            let text = text
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&text)
+                .to_string();
             // 两种格式都支持：.toml（生产，人手写）与 .json（harness，程序生成）
             let is_toml = path.ends_with(".toml") || !text.trim_start().starts_with('{');
             for k in unknown_keys(&text, is_toml) {
@@ -432,7 +443,7 @@ impl Config {
         // 实测踩坑——同一份配置里 STUB_ENGINE/STUB_NAME 生效而 STUB_LINK_SECRET 被忽略，非常费解。
         let center_url = pick(cli.center.as_deref(), "SATNET_CENTER_URL", file.center_url)
             .or_else(|| env("STUB_CENTER_URL"))
-            .unwrap_or_else(|| "ws://127.0.0.1:3001/satnet/tunnel".to_string());
+            .unwrap_or_else(|| DEFAULT_CENTER_URL.to_string());
         let link_secret = pick(
             cli.secret.as_deref(),
             "SATNET_LINK_SECRET",
@@ -677,13 +688,52 @@ mod tests {
         let unknown = super::unknown_keys(&text, true);
         assert!(unknown.is_empty(), "示例配置里有不认识的键: {unknown:?}");
         let fc: super::FileConfig = toml::from_str(&text).expect("示例配置必须能解析");
-        assert!(fc.center_url.as_deref().unwrap_or("").starts_with("wss://"));
+        // 示例故意不写 center_url：中心地址由二进制里烘的出厂默认决定，
+        // 首页安装命令因此可以省掉 --center。写死一个示例域名反而会误导。
+        assert!(
+            fc.center_url.is_none(),
+            "示例配置不该写死中心地址，应以包内烘的默认值为准"
+        );
+        assert!(
+            super::DEFAULT_CENTER_URL.starts_with("wss://"),
+            "出厂默认中心必须是 wss://，got {}",
+            super::DEFAULT_CENTER_URL
+        );
         assert!(fc.engine_base.as_deref().unwrap_or("").starts_with("http://"));
         assert_eq!(
             fc.account.as_deref().unwrap_or(""),
             "你的中心用户名",
             "示例配置必须把 account 摆在明面上：它决定收益进哪个账号"
         );
+    }
+
+    /// 不传 --center 时用出厂默认中心。首页安装命令省掉 --center 靠的就是这条路径，
+    /// 这里回归了会变成「所有新装的桩连错中心」，所以钉住。
+    #[test]
+    fn center_falls_back_to_the_baked_in_default() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-center-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\n")
+            .expect("写临时配置");
+
+        let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::Config::resolve(&cli).expect("只给 link_secret 也该能解析出配置");
+        assert_eq!(cfg.center_url, super::DEFAULT_CENTER_URL);
+
+        // 显式 --center 必须压过默认值（自建中心的唯一出路）。
+        let cli2 = super::Cli::parse_from([
+            "stubd",
+            "--config",
+            file.to_str().unwrap(),
+            "--center",
+            "ws://127.0.0.1:3002/satnet/tunnel",
+        ]);
+        let cfg2 = super::Config::resolve(&cli2).expect("带 --center 应能解析");
+        assert_eq!(cfg2.center_url, "ws://127.0.0.1:3002/satnet/tunnel");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

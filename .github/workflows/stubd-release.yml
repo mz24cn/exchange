@@ -258,8 +258,11 @@ jobs:
             echo "| macOS arm64 | \`stubd-${VER}-macos-arm64.tar.gz\` | launchd；**ad-hoc 签名** |"
             echo "| macOS x86_64 | \`stubd-${VER}-macos-x86_64.tar.gz\` | 同上 |"
             echo
-            echo "Linux 安装：解包后 \`sudo ./install.sh --system --center wss://<中心>/satnet/tunnel --secret <令牌> --account <中心用户名>\`，"
+            echo "Linux 安装：解包后 \\`sudo ./install.sh --system --secret <节点令牌> --account <中心用户名>\\`，"
             echo "一条命令装好二进制 + 服务用户 + 配置(0640) + systemd 单元并 enable/start；卸载加 \`--uninstall\`（保留配置与本地账本）。"
+            echo
+            echo "--center 可省：包里烘的出厂默认中心是 \\`wss://x.ei.ac.cn/satnet/tunnel\\`，自建中心才需要传。"
+            echo "节点令牌不是调模型用的那个 key，自己生成即可（中心首次见到自动建档）：\\`openssl rand -hex 16\\`。"
             echo
             echo "macOS 两个包是 **ad-hoc 签名**：本机执行没问题，但从浏览器下载会带 quarantine，"
             echo "正式对外分发还需要 Developer ID 签名 + notarize。"

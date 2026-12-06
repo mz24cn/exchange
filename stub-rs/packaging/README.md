@@ -51,8 +51,10 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
 sudo ./install.sh --system \
-    --center wss://你的中心/satnet/tunnel \
     --secret <节点令牌> --account <你的中心用户名>
+# --center 可省：默认连包里烘好的中心（wss://x.ei.ac.cn/satnet/tunnel）；
+#   自建中心再加 --center wss://你的中心/satnet/tunnel
+# 节点令牌自己生成一个就行：openssl rand -hex 16（中心首次见到自动建档，归属看 account）
 # install.sh 已经做了：/usr/local/bin/stubd、专用用户 stubd、
 #   /etc/stubd/config.toml（root:stubd 0640）、systemd 单元、enable + 启动
 journalctl -u satnet-stubd -f          # 看到 registered 即接入
@@ -104,8 +106,8 @@ runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（
 ```sh
 tar xzf stubd-0.1.0-macos-arm64.tar.gz && cd stubd-0.1.0-macos-arm64   # Intel 换 x86_64
 sudo ./install.sh --system \
-    --center wss://你的中心/satnet/tunnel \
     --secret <节点令牌> --account <你的中心用户名>
+# --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
 sudo launchctl print system/com.satnet.stubd        # 看是否已加载
 log stream --predicate 'process == "stubd"'          # 或看 /var/log/satnet-stubd.log

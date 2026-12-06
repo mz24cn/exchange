@@ -9,11 +9,20 @@
 # 改完配置要重启进程（systemctl restart satnet-stubd）才生效。
 
 # ---- 连到哪个中心 ---------------------------------------------------------
-# STun v0 隧道地址。生产请用 wss://（中心前面挂 TLS 终结）。
-# ws:// 只适合局域网或明确的测试环境。
-center_url = "wss://center.example.com/satnet/tunnel"
+# 不填就用这个包里烘好的出厂默认中心（公开版 = wss://x.ei.ac.cn/satnet/tunnel）。
+# 只有自建中心、测试环境、或想连局域网那台才需要取消注释改地址。
+# 生产请用 wss://（中心前面挂 TLS 终结）；ws:// 只适合局域网或明确的测试环境。
+#center_url = "wss://x.ei.ac.cn/satnet/tunnel"
 
-# 节点令牌：中心「系统设置 → 运维 → 供给结算（Satnet）→ 节点」里创建/轮换。
+# 节点令牌（link_secret）：一台机器一个。中心只存哈希，明文只在创建/轮换那一次给出。
+# 两种拿法（效果一样）：
+#   1) 自己生成，第一次连上来中心自动建档（TOFU，SATNET_NODE_AUTOCREATE 默认开）：
+#        openssl rand -hex 16
+#     归属由下面的 account 决定，所以 account 一定要填对你的中心用户名。
+#   2) 让中心管理员创建/轮换：POST /api/provider/nodes/<id>/rotate（需管理员访问令牌），
+#     值形如 stun_xxxxxxx。管理端 UI 还没做，暂时只有 API。
+# 注意：这不是你调用模型时用的那个 key。那是中心的令牌（sk-xxx），只在「消费」
+#       别人算力时用；link_secret 是「供给」方向的凭证，两者别混。
 # 至少 16 字符；轮换后旧令牌立刻失效（中心会关闭该节点的隧道）。
 link_secret = "请替换成中心发给你的节点令牌"
 

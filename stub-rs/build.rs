@@ -36,9 +36,20 @@ fn main() {
         })
         .unwrap_or_else(|| "nogit".to_string());
 
+    // 出厂默认中心。公开版打的是 x.ei.ac.cn；私有部署想把自己中心烘进二进制，
+    // 出包时 `STUB_CENTER_URL=wss://你的中心/satnet/tunnel ./packaging/build.sh` 即可。
+    // 不传就得显式 --center，所以这里给个明确值而不是空串。
+    let center = std::env::var("STUB_CENTER_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "wss://x.ei.ac.cn/satnet/tunnel".to_string());
+
     println!("cargo:rustc-env=STUB_BUILD_TARGET={target}");
     println!("cargo:rustc-env=STUB_BUILD_PROFILE={profile}");
     println!("cargo:rustc-env=STUB_BUILD_TIME={time}");
     println!("cargo:rustc-env=STUB_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=STUB_DEFAULT_CENTER_URL={center}");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=STUB_CENTER_URL");
 }

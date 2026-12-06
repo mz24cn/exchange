@@ -6,10 +6,14 @@
 #   ./install.sh                           # 当前用户：~/.local/bin/stubd + ~/.config/stubd/config.toml
 #   sudo ./install.sh --system             # root：/usr/local/bin/stubd + /etc/stubd/config.toml + 服务
 #   sudo ./install.sh --system \
-#        --center wss://center/satnet/tunnel --secret <link_secret> \
-#        --account <中心用户名> [--engine-base http://127.0.0.1:11434]
-#                                          # 顺手把配置写好，装完直接开机自启并启动
+#        --secret <节点令牌> --account <中心用户名>
+#                                          # 顺手把配置写好，装完直接开机自启并启动。
+#                                          # --center 可省：不传就用包里烘的默认中心
+#                                          # （wss://x.ei.ac.cn/satnet/tunnel）；自建中心才传
 #   sudo ./install.sh --system --uninstall  # 停服 + 取消自启 + 删二进制/服务；保留配置与账本
+#
+# 节点令牌（link_secret）不是调模型用的那个 key：它往「供给」方向走，一台机器一个。
+# 自己生成一个就行（中心首次见到会自动建档，归属看 --account）：openssl rand -hex 16
 #
 # --system 默认「开机自启 + 立即启动」（刻意激进）：令牌都给了就直连中心。
 # 只有一种情况不立即启动：配置里 link_secret 还是示例占位符 —— 那样进程会立刻退出、
@@ -168,12 +172,41 @@ fi
 # ---------------------------------------------------------------- 写配置
 if [ -n "$CENTER" ] || [ -n "$SECRET" ] || [ -n "$ACCOUNT" ] || [ -n "$ENGINE" ]; then
   [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
-  tmp="$CFG.tmp"
-  sed -e "$(printf 's#^center_url = .*#center_url = "%s"#' "$CENTER")" \
-      -e "$(printf 's#^link_secret = .*#link_secret = "%s"#' "$SECRET")" \
-      -e "$(printf 's#^account = .*#account = "%s"#' "$ACCOUNT")" \
-      -e "$(printf 's#^engine_base = .*#engine_base = "%s"#' "$ENGINE")" \
-      "$CFG" > "$tmp" && mv "$tmp" "$CFG"
+
+  # 只写你真给的值。没给的键保持示例里的样子 —— 示例里 center_url 是注释掉的，
+  # 不传 --center 就用二进制里烘的出厂默认中心。原来那版无条件 sed 四个键，
+  # 只传 --secret 时会把 center_url 写成空串：桩连不上，日志里也看不到线索。
+  set_toml() { # $1=键 $2=值
+    # 用 awk 而不是 sed：中心地址里有 /，改成 # 作分隔符后，模式里那个「注释掉的键」
+    # 的 # 又会提前终止 s 命令（实测 sed: unknown option to `s'）。awk 传值没有
+    # 分隔符问题，也不用担心值里的 & 和 \。
+    key="$1"; val="$2"
+    tmp="$CFG.tmp"
+    if ! awk -v key="$key" -v val="$val" '
+      BEGIN { done = 0 }
+      # 行首空格 + 可选注释符 + key + 可选空格 + = 才算这个键的赋值行
+      $0 ~ "^[[:space:]]*#?[[:space:]]*" key "[[:space:]]*=" {
+        if (!done) { printf "%s = \"%s\"\n", key, val; done = 1 }
+        next  # 同一个键出现多次（注释版 + 旧值）只留第一条，避免「后写的才生效」
+      }
+      { print }
+      END { if (!done) printf "%s = \"%s\"\n", key, val }
+    ' "$CFG" >"$tmp"; then
+      rm -f "$tmp"
+      echo "写入 $CFG 的 $key 失败" >&2
+      return 1
+    fi
+    mv "$tmp" "$CFG"
+  }
+
+  if [ -n "$CENTER" ]; then set_toml center_url "$CENTER"; fi
+  if [ -n "$SECRET" ]; then set_toml link_secret "$SECRET"; fi
+  if [ -n "$ACCOUNT" ]; then set_toml account "$ACCOUNT"; fi
+  if [ -n "$ENGINE" ]; then set_toml engine_base "$ENGINE"; fi
+  if [ -z "$CENTER" ]; then
+    echo "  中心：没传 --center，用包内烘的默认中心；要换就在 $CFG 里加一行 center_url"
+  fi
+
   if [ "$SYSTEM" = 1 ]; then protect_config "$CFG"; else chmod 600 "$CFG"; fi
   echo "已写入配置 $CFG"
 fi
