@@ -26,6 +26,31 @@ BASE="${STUB_DOWNLOAD_BASE-https://x.ei.ac.cn/satnet-stub-dist/}"
 [ -f "$MANIFEST" ] || { echo "找不到清单 $MANIFEST（先跑 publish-manifest-from-github.sh 或 publish-manifest.sh）" >&2; exit 1; }
 [ -d "$MIRROR" ] || { echo "找不到镜像目录 $MIRROR：中心二进制里没有这批包，改了下载链接也是 404" >&2; exit 1; }
 
+# 改清单之前先过一遍产物体检。这一轮 0.1.1 我就是跳过了 verify.sh 直接改清单发出去的，
+# 结果同一批包在 CI 上红了两次（红的原因是门禁自己写错，不是包坏了 —— 但「本地发布不体检」
+# 这个洞是真的：真坏了也一样会静悄悄发出去）。要跳过只能显式 STUB_SKIP_VERIFY=1。
+if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
+  vlog=/tmp/stubd-mirror-verify.log
+  # 体检对象优先是本地 dist/<ver>（那里有 build.sh 写的 MANIFEST.json）；只有镜像目录、
+  # 没有 dist 时退回镜像目录本身 —— verify.sh 要 MANIFEST.json 才能对「清单里的包」和
+  # 「目录里躺着的包」，镜像目录里没有 MANIFEST.json 就如实报错，不静默放过去。
+  vdist="$ROOT/dist/$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)"
+  if [ -f "$vdist/MANIFEST.json" ]; then vtarget="$vdist"; else vtarget="$MIRROR"; fi
+  if [ -f "$HERE/verify.sh" ] && [ -f "$vtarget/SHA256SUMS.txt" ]; then
+    if bash "$HERE/verify.sh" "$vtarget" >"$vlog" 2>&1; then
+      echo "产物体检通过（verify.sh $vtarget）：$(grep -c '^  OK' "$vlog") 项，继续改下载链"
+    else
+      echo "体检对象：$vtarget" >&2
+      echo "verify.sh 没过，不改清单（详情 $vlog）" >&2
+      tail -15 "$vlog" >&2
+      exit 1
+    fi
+  else
+    echo "找不到 $HERE/verify.sh —— 不体检就发布是允许的例外，但要显式 STUB_SKIP_VERIFY=1" >&2
+    exit 1
+  fi
+fi
+
 if [ -n "$BASE" ] && ! printf '%s' "$BASE" | grep -Eq '^https?://'; then
   echo "STUB_DOWNLOAD_BASE 必须是 http(s):// 开头的绝对地址，现在是：$BASE" >&2
   echo "（首页把它直接拼进 curl -LO，相对路径用户复制过去跑不通）" >&2
