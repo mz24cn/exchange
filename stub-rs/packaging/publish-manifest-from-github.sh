@@ -23,11 +23,16 @@ TAG="${STUB_GH_TAG:-v${VERSION}}"
 REPO="${STUB_GH_REPO:-mz24cn/exchange}"
 WEB_PUBLIC="${STUB_WEB_DIST:-$ROOT/../new-api/web/public}"
 DEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
+# 中心地址也写进清单：三平台的安装命令都要显式带上 --center（公开 v0.1.0 的 Windows
+# 脚本三个参数全必填；Linux 只要给了任一身份参数就会顺手重写 center_url）。
+# 默认就是生产中心；自建的人导出 STUB_CENTER_URL=wss://你自己的/satnet/tunnel 即可。
+# 故意不写「<wss://your-center/...>」这种占位符：照抄就连不上，看起来却像能跑。
+CENTER_URL="${STUB_CENTER_URL-wss://x.ei.ac.cn/satnet/tunnel}"
 
-python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" <<'PY'
-import hashlib, json, os, re, sys, tempfile, urllib.error, urllib.request
+python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" "$CENTER_URL" "$WEB_PUBLIC" <<'PY'
+import hashlib, json, os, re, sys, tempfile, time, urllib.error, urllib.request
 
-repo, tag, version, dest, verify = sys.argv[1:6]
+repo, tag, version, dest, verify, center, web_public = sys.argv[1:8]
 base = f"https://github.com/{repo}/releases/download/{tag}/"
 ua = {"User-Agent": "satnet-publish-manifest"}
 
@@ -106,6 +111,8 @@ out = {
     "generated_by": "packaging/publish-manifest-from-github.sh",
     "artifacts": artifacts,
     "download_base": base,
+    "default_center_url": center,
+    "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "not_buildable_here": [{"target": t, "reason": "这次 release 里没有这个包"} for t in missing],
 }
 os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
@@ -113,8 +120,39 @@ with open(dest, "w", encoding="utf-8") as fh:
     json.dump(out, fh, ensure_ascii=False, indent=2)
     fh.write("\n")
 
+# 离线镜像（`new-api/web/public/satnet-stub-dist/`，GitHub 到不了的网走中心这条）里的
+# 校验和必须跟这次 release 一致。曾经出过这样的事：包是从 release 拷来的、
+# SHA256SUMS.txt 却是上一次本地打包留下的 —— 用户照 README 跑 `sha256sum -c` 全线失败，
+# 只会以为「下载坏了」。所以：逐个哈希对上才写新的；对不上就把旧的删掉并报错退出，
+# 绝不留一份错的在那儿。
+mirror = os.path.join(web_public, "satnet-stub-dist")
+if os.path.isdir(mirror):
+    sums_name = f"stubd-{version}-SHA256SUMS.txt"
+    bad = []
+    for f, sha in sorted(sums.items()):
+        p = os.path.join(mirror, f)
+        if not os.path.isfile(p):
+            continue
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha:
+            bad.append(f"{f}：本地 {h.hexdigest()[:16]}… ≠ release {sha[:16]}…")
+    if bad:
+        stale = os.path.join(mirror, sums_name)
+        if os.path.isfile(stale):
+            os.remove(stale)
+        sys.exit("离线镜像里的包与这次 release 对不上，已删除旧校验和（也不写新的）：\n  "
+                 + "\n  ".join(bad)
+                 + f"\n  把 release 的包重新拷进 {mirror} 再跑一次。")
+    with open(os.path.join(mirror, sums_name), "w", encoding="utf-8") as fh:
+        fh.write(raw.decode("utf-8"))
+    print(f"  镜像校验和 -> {os.path.join(mirror, sums_name)}（逐字节 = release 的那份）")
+
 print(f"清单 -> {dest}")
 print(f"  来源: {out['source']}")
+print(f"  中心地址: {center or '（留空：首页落到出厂默认）'}")
 for a in artifacts:
     print(f"  {a['target']:<16} {a['bytes']:>9}  {a['sha256'][:16]}…  {base}{a['file']}")
 if missing:

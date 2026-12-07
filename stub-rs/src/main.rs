@@ -3,6 +3,7 @@ mod engine;
 mod frames;
 mod httpclient;
 mod session;
+mod tls;
 mod version;
 
 use anyhow::{anyhow, Result};
@@ -73,6 +74,10 @@ fn filter_models(ms: Vec<EngineModel>, cfg: &Config) -> Vec<EngineModel> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // TLS 后端必须在任何 wss 连接之前定下来：没有 provider 时 rustls 是 panic 而不是报错，
+    // systemd 只会看到进程反复重启（见 tls.rs 里 0.1.0 的现场）。
+    tls::install_crypto_provider();
+
     let cli = Cli::parse();
     let cfg = Config::resolve(&cli)?;
     let (cfg_dir, state_dir, dirs_src, dirs_fallback) = config::base_dirs();

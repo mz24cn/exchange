@@ -24,6 +24,8 @@ DEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
 PUBLISH_DIST="${STUB_PUBLISH_DIST:-0}"
 PUBLISH_TARGETS="${STUB_PUBLISH_TARGETS:-}"   # 空 = 全部
 BASE="${STUB_DOWNLOAD_BASE:-}"
+# 同 publish-manifest-from-github.sh：中心地址写进清单，默认生产中心，STUB_CENTER_URL 可覆盖
+CENTER_URL="${STUB_CENTER_URL-wss://x.ei.ac.cn/satnet/tunnel}"
 
 [ -f "$SRC" ] || { echo "找不到 ${SRC}（先跑 build.sh）" >&2; exit 1; }
 
@@ -51,13 +53,47 @@ if [ "$PUBLISH_DIST" = "1" ]; then
   [ -n "$BASE" ] || BASE="/$SUBDIR"
   echo "  已复制安装包 -> $DSTDIR:$have"
   du -sh "$DSTDIR" | awk '{print "  体积: "$1}'
+  # 镜像里的校验和必须和镜像里的包对得上：dist/$VERSION 里可能是上一次打包的产物，
+  # 而镜像目录里躺着的可能是别的时间拷进去的包（ release 拷来的），两者混在一处，
+  # 用户 `sha256sum -c` 就会全线失败。对不上就删掉校验和并失败退出，别留错的。
+  python3 - "$DSTDIR" <<'PYM' || exit 1
+import hashlib, os, re, sys
+d = sys.argv[1]
+name = next((n for n in sorted(os.listdir(d)) if re.match(r"^stubd-.+-SHA256SUMS\.txt$", n)), None)
+if not name:
+    sys.exit(0)
+sums = {}
+for line in open(os.path.join(d, name), encoding="utf-8"):
+    m = re.match(r"^([0-9a-f]{64})\s+\S*?([\w.+-]+)$", line.strip())
+    if m:
+        sums[m.group(2)] = m.group(1)
+bad = []
+for f in sorted(os.listdir(d)):
+    if not re.match(r"^stubd-.+\.(tar\.gz|zip|deb|rpm)$", f):
+        continue
+    if f not in sums:
+        bad.append(f"{f}：校验和文件里没有这一条")
+        continue
+    h = hashlib.sha256()
+    with open(os.path.join(d, f), "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != sums[f]:
+        bad.append(f"{f}：镜像里的字节 {h.hexdigest()[:16]}… ≠ 校验和 {sums[f][:16]}…")
+if bad:
+    os.remove(os.path.join(d, name))
+    sys.exit("镜像目录里的包与校验和不一致，已删除 " + name + "：\n  " + "\n  ".join(bad) +
+             "\n  （要么把 release 的包重新拷进来，要么用本地 dist 的包覆盖，别混着放）")
+PYM
 fi
 
-python3 - "$SRC" "$DEST" "$BASE" <<'PY'
-import json, os, sys
-src, dst, base = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+python3 - "$SRC" "$DEST" "$BASE" "$CENTER_URL" <<'PY'
+import json, os, sys, time
+src, dst, base, center = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4]
 m = json.load(open(src, encoding="utf-8"))
 m["download_base"] = base
+m["default_center_url"] = center
+m["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 os.makedirs(os.path.dirname(dst), exist_ok=True)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(m, f, ensure_ascii=False, indent=2)

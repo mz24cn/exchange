@@ -35,6 +35,13 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 # 绝不写一份点了才 404 的清单。
 ```
 
+清单里还带一份**出厂默认中心地址**（`default_center_url = wss://x.ei.ac.cn/satnet/tunnel`），
+首页的安装命令就是用它拼的；**清单缺失时首页也回落到同一个地址**，不会给出
+`<wss://your-center/satnet/tunnel>` 这种贴上去必然失败的占位符（自建中心仍自己传
+`--center`）。中心跑起来后有一条只读校验：`bash packaging/tests/manifest-serve.sh`
+（`STUB_CENTER_URL` 默认 `http://127.0.0.1:3002`）——清单 200 + 有效 JSON + 五个平台、
+清单里每个包的 URL 与 `/satnet-stub-dist/` 镜像都拿到 2xx、页面上的命令带的是出厂中心地址。
+
 中心二进制自己带包（`STUB_PUBLISH_DIST=1 ./packaging/publish-manifest.sh`）保留为**镜像**
 用途：GitHub 到不了的网络里可以走 `/satnet-stub-dist/...`。镜像最好直接拷 release 的包
 （五个平台都在，字节与 release 一致，拷完 `sha256sum -c` 一下）；中心自己出包只覆盖这台
@@ -47,14 +54,28 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 也就不需要 deb/rpm 两种包格式去维护。install.sh 负责建服务用户、设配置权限、
 装 systemd 单元，并默认 `systemctl enable` + 启动。
 
+身份先过闸再动服务：`account` 与 `link_secret` 没凑齐（配置里已有也算凑齐）就在
+**写任何文件、建服务用户、注册 / enable / 启动服务之前**报错退出，中英各说一遍并附上中心网址，
+不会替你填一个默认账号。`link_secret` 缺了、或整串正好是示例里那句占位原文，就用 `/dev/urandom`
+生成一个 64 位十六进制写进配置（不打印明文，权限最小化、原子写），已有合法值原样保留。
+占位只按整串精确匹配 —— 你自己填的 secret 里出现 `replace` 不算占位；显式传进来但太短
+（<16 字符）或带引号/控制字符的值直接报错退出，不会悄悄换掉这台机器在中心的身份。
+
+读已有配置**不挑引号**：旧包的 `key = "v"`、新包的 `key = 'v'`、前面带空格或 Tab、行尾带注释
+都读得出来；读到有效值就原样复用，读到**重复 key、没有引号、引号没闭合、引号后还有杂串**
+这类可疑状态就报错退出、**一个文件都不动**——绝不会把「读不出来」当成「没有」再随机生成
+一个身份。首页给出的命令按同一条规则挑要传的参数。**换账号必须同时换令牌**：只改
+`--account` 而沿用旧 `link_secret` 会直接退出（中心按令牌归属校验，那条路不会成功），
+令牌和账号一起换则按「中心重新发令牌」处理。
+
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
-sudo ./install.sh --system \
-    --secret <节点令牌> --account <你的中心用户名>
+sudo ./install.sh --system --account <your center username>
 # --center 可省：默认连包里烘好的中心（wss://x.ei.ac.cn/satnet/tunnel）；
 #   自建中心再加 --center wss://你的中心/satnet/tunnel
-# 节点令牌自己生成一个就行：openssl rand -hex 16（中心首次见到自动建档，归属看 account）
+# --secret 省略即可：安装器用密码学随机源生成一个 64 位十六进制写进配置，不打印明文；
+#   已有合法值不会被换掉（换 secret = 换一台节点：旧渠道、历史结算、健康记录不再关联，不是删掉）
 # install.sh 已经做了：/usr/local/bin/stubd、专用用户 stubd、
 #   /etc/stubd/config.toml（root:stubd 0640）、systemd 单元、enable + 启动
 journalctl -u satnet-stubd -f          # 看到 registered 即接入
@@ -80,7 +101,9 @@ Unblock-File .\stubd.exe                     # 解除「来自internet」标记
 .\stubd.exe --self-check --config .\etc\stubd\config.example.toml
 
 # 常驻（开机自启，走计划任务；需管理员 PowerShell）
-.\install-service.ps1 -Center wss://你的中心/satnet/tunnel -Secret <节点令牌> -Account 你的中心用户名
+.\install-service.ps1 -Account <your center username>
+# -Secret 省略就现场生成一个写进配置（不打印明文），已有合法值不会被换掉；
+# -Center 也可省（默认连包烘好的中心），自建中心再传 -Center wss://你的中心/satnet/tunnel
 Get-ScheduledTaskInfo -TaskName satnet-stubd
 ```
 
@@ -105,8 +128,7 @@ runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（
 
 ```sh
 tar xzf stubd-0.1.0-macos-arm64.tar.gz && cd stubd-0.1.0-macos-arm64   # Intel 换 x86_64
-sudo ./install.sh --system \
-    --secret <节点令牌> --account <你的中心用户名>
+sudo ./install.sh --system --account <your center username>
 # --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
 sudo launchctl print system/com.satnet.stubd        # 看是否已加载
@@ -128,8 +150,12 @@ sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制
 ## 配置
 
 优先级：命令行 > 环境变量（`SATNET_CENTER_URL` / `STUB_*`）> 配置文件 > 默认值。
-配置位置：Linux/macOS `~/.config/stubd/config.toml`（或 `/etc/stubd/config.toml`），
-Windows `%APPDATA%\stubd\config.toml`。所有可用键见随包 `etc/stubd/config.example.toml`。
+配置位置（别凭印象找，跑 `stubd --print-paths` 它把真正生效的那条连来源打出来）：不指路径时看
+`$STUB_CONFIG_DIR`（没设看 `$XDG_CONFIG_HOME`，再退 `~/.config`）下的 `stubd/config.toml`，同目录
+再试 `config.json`；Windows 再试 `%USERPROFILE%\.satnet\config.json`。装成服务时路径是钉死的：
+systemd 单元与 macOS LaunchDaemon 用 `/etc/stubd/config.toml`（`root:stubd 0640`：服务用户读得到、
+别人读不到），Windows 计划任务用 `%ProgramData%\satnet\config.toml`。
+所有可用键见随包 `etc/stubd/config.example.toml`。
 
 身份目录可以被显式钉死，优先级高于平台约定：
 

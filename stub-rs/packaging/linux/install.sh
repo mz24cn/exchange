@@ -1,275 +1,556 @@
 #!/bin/sh
-# tar.gz 安装脚本（在解压目录里跑）。Linux 只发 musl 全静态包，所以这一个脚本
-# 就是 Debian/Ubuntu/CentOS/RHEL/Alma/Rocky/Alpine 的统一安装入口；macOS 用同一个
-# 脚本，但常驻交给 launchd（LaunchDaemon），不是 systemd。
+# 安装 stubd（Linux / macOS 通用）。最常用的用法：
+#     sudo ./install.sh --system --account <your center username>
 #
-#   ./install.sh                           # 当前用户：~/.local/bin/stubd + ~/.config/stubd/config.toml
-#   sudo ./install.sh --system             # root：/usr/local/bin/stubd + /etc/stubd/config.toml + 服务
-#   sudo ./install.sh --system \
-#        --secret <节点令牌> --account <中心用户名>
-#                                          # 顺手把配置写好，装完直接开机自启并启动。
-#                                          # --center 可省：不传就用包里烘的默认中心
-#                                          # （wss://x.ei.ac.cn/satnet/tunnel）；自建中心才传
-#   sudo ./install.sh --system --uninstall  # 停服 + 取消自启 + 删二进制/服务；保留配置与账本
+# 装到哪里、配置读哪里（--help 就是打印本文件开头这段注释：遇到第一行非注释自动收尾，
+# 所以改这段注释不会让 --help 截多或截少 —— 之前写死 `sed -n 2,16p` 就是这个坑）：
+#   --system（Linux 建议这样，开机自启 + 崩溃自拉起）：
+#       可执行文件  /usr/local/bin/stubd
+#       配置        /etc/stubd/config.toml（systemd 单元里 ExecStart 写死的就是这个路径）
+#       systemd     /etc/systemd/system/satnet-stubd.service，enable + restart
+#       身份        专用用户 stubd，状态目录 /var/lib/stubd
+#   --system（macOS）：同样开机常驻 —— /usr/local/bin/stubd、/etc/stubd/config.toml、
+#       /Library/LaunchDaemons/com.satnet.stubd.plist（launchctl bootstrap + kickstart）
+#   不带 --system（不推荐，退出终端就没了）：可执行文件 ~/.local/bin/stubd，
+#       配置 ~/.config/stubd/config.toml（XDG_CONFIG_HOME 优先）；脚本不会偷偷起
+#       后台进程，只打印一条能直接粘贴的前台启动命令。
+#   已经跑着的机器上再跑一次本脚本是安全的：只换二进制、把参数写回原配置文件，
+#   已有的 link_secret 与本地状态原样保留（secret 决定这台机器在中心的身份）。
 #
-# 节点令牌（link_secret）不是调模型用的那个 key：它往「供给」方向走，一台机器一个。
-# 自己生成一个就行（中心首次见到会自动建档，归属看 --account）：openssl rand -hex 16
+# 退出码（脚本被自动化调用时按这个分流，别只看有没有红字）：
+#   0  装好并按当前安装模式起好了（或按要求没起）
+#   1  身份没凑齐：缺 account，或缺随机源导致生成不出 link_secret。什么都没装、没注册、
+#      没 enable、没启动。
+#   2  参数本身不可用：未知参数、--secret/--account/--center 后面漏值，或传进来的值不合法
+#      （太短、带双引号/反斜杠/控制字符）。这类绝不「顺手换一个」，同样什么都没动。
+#      也包括已有配置里 link_secret / account 这一行读不出或同一个键写了两遍：双引号、单引号
+#      都认，行首空白也认；裸值、引号没闭合、同一个键重复都不算「有值」—— 既不敢猜，
+#      也不会当成没令牌去现场生成一个新的（换 token = 换一台节点），退 2 要求人工看这个文件。
 #
-# --system 默认「开机自启 + 立即启动」（刻意激进）：令牌都给了就直连中心。
-# 只有一种情况不立即启动：配置里 link_secret 还是示例占位符 —— 那样进程会立刻退出、
-# 被 Restart=always / KeepAlive 反复拉起，中心侧还多一台「连不上」的机器；这时服务已
-# 设为自启，脚本会打印一条手动 start 的提示。
+# 两个参数的来源（参数没凑齐之前，本脚本不会安装、注册、enable 或启动任何东西）：
+#   --account  你在中心（https://x.ei.ac.cn）的账号名。没有就先去登录 / 注册一个；
+#              安装器绝不替你填默认账号，缺了就明确报错并非 0 退出。
+#              配置里已有的 account 会被复用；传了个不一样的会退 2：换账号但沿用旧 token
+#              不算「重新归属」，中心按 token 归属认收益，会直接拒掉。
+#   --secret   中心发的 link_secret（32 字节 = 十六进制 64 个字符）。省略就现场用
+#              密码学随机源生成一个写进配置文件，不打印明文；已有合法值绝不会被换掉。
+#   --center   中心隧道地址（wss://…/satnet/tunnel）；公开版就是 wss://x.ei.ac.cn/satnet/tunnel。
+#   --engine-base 推理引擎基址：vllm / ollama / llama_cpp / trtllm / custom，或 http://127.0.0.1:8000。
 set -eu
+umask 077
 
-BIN=./bin/stubd
-UNIT=./share/satnet/satnet-stubd.service
-PLIST=./share/satnet/com.satnet.stubd.plist
-EXAMPLE=./etc/stubd/config.example.toml
-SYSTEM=0
-UNINSTALL=0
-CENTER=""
-SECRET=""
-ACCOUNT=""
-ENGINE=""
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BIN="$HERE/bin/stubd"
+UNIT="$HERE/share/satnet/satnet-stubd.service"
+PLIST="$HERE/share/satnet/com.satnet.stubd.plist"
+EXAMPLE="$HERE/etc/stubd/config.example.toml"
+[ -f "$UNIT" ] || UNIT="$HERE/../systemd/satnet-stubd.service"
+[ -f "$PLIST" ] || PLIST="$HERE/../macos/com.satnet.stubd.plist"
+[ -f "$EXAMPLE" ] || EXAMPLE="$HERE/../config.example.toml"
 
+# 中心站点：缺参数时把人指到这儿，别让他在终端里猜下一步。
+CENTER_WEB="https://x.ei.ac.cn"
+# link_secret 最短 16 字节（中心发的是 32 字节 / 64 个十六进制字符）。这个下限同时是
+# 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
+SECRET_MIN_CHARS=16
+
+SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --system) SYSTEM=1; shift ;;
-    --uninstall) SYSTEM=1; UNINSTALL=1; shift ;;
-    --center) CENTER="$2"; shift 2 ;;
-    --secret) SECRET="$2"; shift 2 ;;
-    --account) ACCOUNT="$2"; shift 2 ;;
-    --engine-base) ENGINE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
-    *) echo "未知参数: $1" >&2; exit 2 ;;
+    --system) SYSTEM=1 ;;
+    --secret) [ $# -ge 2 ] || { echo "[err] --secret 后面要跟值" >&2; exit 2; }; SECRET="$2"; shift ;;
+    --account) [ $# -ge 2 ] || { echo "[err] --account 后面要跟值" >&2; exit 2; }; ACCOUNT="$2"; shift ;;
+    --center) [ $# -ge 2 ] || { echo "[err] --center 后面要跟值" >&2; exit 2; }; CENTER="$2"; shift ;;
+    # 引擎基址（vllm / ollama / llama_cpp / trtllm / custom 或 http://127.0.0.1:8000）。
+    # 首页推荐命令一定会带上这个参数，缺了它 = 未知参数 exit 2，等于首页命令装不上。
+    --engine-base) [ $# -ge 2 ] || { echo "[err] --engine-base 后面要跟值" >&2; exit 2; }; ENGINE="$2"; shift ;;
+    --uninstall) UNINSTALL=1 ;;
+    -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
   esac
+  shift
 done
 
-OS="$(uname -s)"
-CFG_SYSTEM=/etc/stubd/config.toml
-UNIT_SYSTEM=/etc/systemd/system/satnet-stubd.service
-PLIST_SYSTEM=/Library/LaunchDaemons/com.satnet.stubd.plist
-LAUNCHD_LABEL=com.satnet.stubd      # launchctl 用 label 寻址，不是文件路径
-TMPFILES=/usr/lib/tmpfiles.d/stubd.conf
-STATE_DIR=/var/lib/stubd
-LOG_MAC=/var/log/satnet-stubd.log   # plist 里 StandardOut/ErrorPath 指到这里
+# 配置文件位置要先定下来：读已有 account / link_secret 全靠它，用不着等到装完。
+# 用户态走 stubd 自己的默认路径（XDG_CONFIG_HOME 优先，否则 ~/.config/stubd）；
+# 只有 --system 才用 /etc/stubd（systemd 单元 / launchd plist 里写死的就是它）。
+: "${HOME:?HOME 未设置，无法定位配置与状态目录（--system 也要用它兜底）}"
+if [ "$SYSTEM" = "1" ]; then
+  CFG="/etc/stubd/config.toml"; DEST_BIN="/usr/local/bin/stubd"
+  STATE_DIR="/var/lib/stubd"; PROTECT_DIR="/etc/stubd"
+else
+  CFG="${XDG_CONFIG_HOME:-$HOME/.config}/stubd/config.toml"; DEST_BIN="$HOME/.local/bin/stubd"
+  # 状态目录跟 stubd 自己的口径一致（XDG_STATE_HOME 优先，否则 ~/.local/share），
+  # 否则脚本建了一个、stubd 又建另一个，备份时只备了其中一个。
+  STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/share}/stubd"; PROTECT_DIR="$(dirname "$CFG")"
+fi
 
-have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
+# 示例配置 / 文档里出现过的占位串，只按「整串精确相等」判定。
+# 绝不能用「包含 replace / 请替换 之类子串」判定：account 可以是任意用户名，
+# 中心现在发的 secret 是十六进制（永不含字母 p/r…之外的词），但历史版本发过带连字符的
+# 字符串，用户手填的更长随机串里出现 replace 完全合法 —— 误判会把好好的一台机器换掉。
+is_placeholder_account() {
+  case "$1" in
+    "你的中心用户名" | "<your center username>" | "your center username" | "<中心账号名>" | "中心账号名") return 0 ;;
+  esac
+  return 1
+}
+is_placeholder_secret() {
+  case "$1" in
+    "请替换成中心发给你的节点令牌" | "<link_secret>" | "<你的 link_secret>" | "<从中心拿 link_secret>" | "link_secret") return 0 ;;
+  esac
+  return 1
+}
 
-# 服务身份与配置权限要配套：Linux 上 unit 里写 User=stubd，属组只有 stubd + 0640 才是
-# 「凭据只给这个服务读」，0600 + 属主 root 等于让节点起不来、只报一句 Permission denied
-# （实测踩过）。macOS 的 LaunchDaemon 默认以 root 跑，没有 stubd 这个用户可降，所以
-# 改成 root:wheel + 0600 —— 别照抄 Linux 那套 0640，那在 mac 上没有任何组能读。
-protect_config() { # $1 = 配置文件路径
-  if [ "$OS" = Darwin ]; then
-    chown root:wheel "$1"; chmod 600 "$1"
-    return 0
-  fi
-  chmod 640 "$1"
-  if id stubd >/dev/null 2>&1; then
-    chown root:stubd "$1"
-    if command -v su >/dev/null 2>&1; then
-      su -s /bin/sh stubd -c "test -r $1" 2>/dev/null || {
-        echo "警告：stubd 用户读不到 $1，服务起不来。" >&2
-        echo "      修：chown root:stubd $1 && chmod 640 $1" >&2
+# 读 toml 里的字符串值。TOML 的字符串有两种引号：双引号（basic，带转义）和单引号
+# （literal，原样）—— 新一点的工具/人手改的配置很可能是单引号，只认双引号就会把
+# 「明明有 token」读成「没有 token」，接着现场生成一个新的：那等于把这台机器变成
+# 中心眼里的一个新节点，老通道、历史结算、健康记录全接不上。所以这里两种都认，
+# 行首空白也认，并且把读不出来的情况如实报出来，绝不当成空值。
+# 结果放全局 TOML_VAL / TOML_ST：
+#   0 取到值（TOML_VAL）          1 这个键不存在，或值是空串
+#   2 同一个键出现多次（哪条生效判定不了）  3 键在但值读不出（没引号 / 引号没闭合 / 引号后还有别的东西）
+# 2 与 3 一律停下来让人工检查：猜一个、或者顺手生成一个新的，都可能毁掉一台机器在中心的身份。
+TOML_VAL=""; TOML_ST=0
+toml_get() { # $1=key $2=file
+  TOML_VAL=""; TOML_ST=0
+  [ -f "$2" ] || { TOML_ST=1; return 1; }
+  TOML_VAL=$(LC_ALL=C awk -v key="$1" -v sq="'" '
+    function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    # 注意用 next / 嵌套 if，不用 continue：awk 的 continue 只能在循环里，
+    # mawk 会直接报 "continue statement outside of loop"（整段读配置静默失败）。
+    {
+      line = trim($0)
+      if (line ~ "^#") next                          # 注释掉的键不算赋值
+      if (line !~ "^" key "[ \t]*=") next
+      found++
+      v = trim(substr(line, index(line, "=") + 1))
+      if (v == "") { empty++ }
+      else {
+        q1 = substr(v, 1, 1)
+        p = (q1 == "\"" || q1 == sq) ? index(substr(v, 2), q1) : 0   # 引号闭合位置
+        rest = (p > 0) ? trim(substr(v, p + 2)) : ""                 # 闭合引号之后的残留
+        if (p == 0 || (rest != "" && substr(rest, 1, 1) != "#")) bad++
+        else { val = substr(v, 2, p - 1); ok++ }
       }
-    fi
-  else
-    chown root:root "$1"
-  fi
+    }
+    END {
+      if (found > 1) exit 2
+      if (bad) exit 3
+      if (!found || empty) exit 1
+      if (ok != 1) exit 3
+      print val
+      exit 0
+    }
+  ' "$2") || TOML_ST=$?
+  [ "$TOML_ST" = "0" ] || return "$TOML_ST"
+  return 0
 }
 
-# mac 上没有 useradd/groupadd/getent；建一个 daemon 用户要走 sysadminctl/dscl，那是另一套
-# 故事。当前 LaunchDaemon 以 root 常驻，先不建用户（少一个「建不出来还以为建好了」的坑）。
-ensure_user() {
-  [ "$OS" = Darwin ] && return 1
-  if ! getent group stubd >/dev/null 2>&1; then
-    groupadd -r stubd 2>/dev/null || addgroup --system stubd 2>/dev/null || true
-  fi
-  if ! id stubd >/dev/null 2>&1; then
-    useradd -r -g stubd -d "$STATE_DIR" -s /sbin/nologin stubd 2>/dev/null ||
-      adduser --system --ingroup stubd --no-create-home --home "$STATE_DIR" \
-        --shell /usr/sbin/nologin stubd 2>/dev/null || true
-  fi
-  id stubd >/dev/null 2>&1
+# 要写进 toml 引号串里的值不该出现的字符：双引号会提前闭合字符串（能把后面的 key
+# 改掉），反斜杠是转义符，控制字符会直接把这一行打断（之前 --account 带引号能装坏）。
+is_safe_value() {
+  LC_ALL=C printf '%s' "$1" | LC_ALL=C grep -q '[^[:space:]]' || return 1
+  case "$1" in *'"'* | *'\'*) return 1 ;; esac
+  if LC_ALL=C printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
+  return 0
 }
 
-# ---------------------------------------------------------------- 卸载
+have_systemd() {
+  # 不是「有没有 systemctl 这个命令」，而是「现在跑在 init=systemd 的系统里吗」。
+  # 判据用只有 systemd 会建的 /run/systemd/system（debian policy 同款）：deb 装进容器、
+  # 早期 WSL、systemd 没起来的机器上都有 systemctl，直接 enable 会报错让安装卡死。
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+die() { printf '[err] %s\n' "$1" >&2; exit 1; }
+# 值本身不可用（太短、带引号/反斜杠/控制字符）走 2：调用方要能把它和「缺身份」（1）分开处理。
+die_value() { printf '[err] %s\n' "$1" >&2; exit 2; }
+
+validate_value() {
+  # 只校验「命令行传进来的值」：它们要被写进 toml，带引号/反斜杠/控制字符会写出坏文件。
+  case "$2" in
+    *[\"\\]*)
+      echo "[err] --$1 不能含双引号或反斜杠（会破坏 toml 字符串）：$2" >&2; exit 2 ;;
+  esac
+  if printf '%s' "$2" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "[err] --$1 含控制字符（换行 / 制表符等），拒了：$2" >&2; exit 2
+  fi
+}
+# 命令行给的值先验（--center / --engine-base 可能还没套默认值，用 :- 兜住 set -u）。
+for _pair in "account=${ACCOUNT:-}" "secret=${SECRET:-}" "center=${CENTER_URL:-}" "engine-base=${ENGINE_BASE:-}"; do
+  _value=${_pair#*=}
+  if [ -n "$_value" ]; then validate_value "${_pair%%=*}" "$_value"; fi
+done
+unset _pair _value
+
+# 卸载不需要身份：account / link_secret 那一两行坏没坏，都不该妨碍把服务停掉、把单元删掉。
+# （反过来才要紧：装东西之前必须先把身份读明白，见下面第 1 步。）配置和状态目录是故意留着的，
+# 这台机器在中心的身份就在配置文件里那行 link_secret，删了它等于抹掉这台机器的历史。
 if [ "$UNINSTALL" = "1" ]; then
-  [ "$(id -u)" = 0 ] || { echo "--uninstall 需要 root（或用 sudo）" >&2; exit 1; }
-  removed=""
-  if [ "$OS" = Darwin ]; then
-    # label 寻址，plist 已经删掉也先 bootout，免得 launchd 里留个孤儿定义。
-    launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 ||
-      launchctl unload -w "$PLIST_SYSTEM" >/dev/null 2>&1 || true
-    rm -f "$PLIST_SYSTEM"
-    removed="/usr/local/bin/stubd、LaunchDaemon $PLIST_SYSTEM"
-  elif have_systemd; then
-    systemctl disable --now satnet-stubd >/dev/null 2>&1 || true
-    systemctl stop satnet-stubd >/dev/null 2>&1 || true
-    rm -f "$UNIT_SYSTEM"
-    systemctl daemon-reload || true
-    removed="/usr/local/bin/stubd、systemd 单元、tmpfiles.d 条目"
-  else
-    echo "本机没有 systemd：先手动停掉 stubd 进程再删二进制。" >&2
-    removed="/usr/local/bin/stubd"
+  if have_systemd; then
+    systemctl disable --now satnet-stubd 2>/dev/null || true
+    rm -f /etc/systemd/system/satnet-stubd.service
+    systemctl daemon-reload 2>/dev/null || true
+    echo "[ok] 已移除 systemd 单元（$CFG 与 $STATE_DIR 保留）"
   fi
-  rm -f /usr/local/bin/stubd "$TMPFILES" "$UNIT_SYSTEM"
-  echo "已卸载：$removed"
-  echo "保留（升级/重装还要用）："
-  echo "  $CFG_SYSTEM                 # link_secret + account，这台机器的身份"
-  echo "  $STATE_DIR                  # 本地留底账本"
-  echo "彻底清掉：rm -f $CFG_SYSTEM && rm -rf $STATE_DIR"
-  echo "注意：删了 link_secret 就等于换一台节点，中心侧的渠道与历史结算不会跟着走。"
+  if [ "$(uname -s)" = "Darwin" ] && [ -f /Library/LaunchDaemons/com.satnet.stubd.plist ]; then
+    launchctl bootout system/com.satnet.stubd 2>/dev/null || launchctl remove com.satnet.stubd 2>/dev/null || true
+    rm -f /Library/LaunchDaemons/com.satnet.stubd.plist
+    echo "[ok] 已移除 LaunchDaemon（$CFG 与 $STATE_DIR 保留）"
+  fi
+  echo "[next] 配置和状态目录是故意留着的：$PROTECT_DIR / $STATE_DIR"
+  echo "[next] 这台机器在中心的身份就是配置里的 link_secret（本机没有单独的 identity 文件）"
+  echo "[next] 真要彻底清除：rm -rf $PROTECT_DIR $STATE_DIR（先确认中心侧历史结算不再需要它）"
   exit 0
 fi
 
-[ -f "$BIN" ] || { echo "找不到 ${BIN}（请在解压目录里运行）" >&2; exit 1; }
-
-# ---------------------------------------------------------------- 系统安装
-if [ "$SYSTEM" = 1 ]; then
-  [ "$(id -u)" = 0 ] || { echo "--system 需要 root（或用 sudo）" >&2; exit 1; }
-  install -m 755 "$BIN" /usr/local/bin/stubd
-  mkdir -p /etc/stubd
-  [ -f "$CFG_SYSTEM" ] || install -m 644 "$EXAMPLE" "$CFG_SYSTEM"
-  install -m 644 "$EXAMPLE" /etc/stubd/config.example.toml
-  ensure_user || [ "$OS" = Darwin ] || echo "（建不了 stubd 用户：服务会以 root 跑，建议手动 useradd stubd）" >&2
-  protect_config "$CFG_SYSTEM"
-  if [ "$OS" = Darwin ]; then
-    [ -f "$PLIST" ] || { echo "包里缺 ${PLIST}（这份包不带 launchd 定义）" >&2; exit 1; }
-    # launchd 只认 /Library/LaunchDaemons 下 root:wheel、无写组权限的 plist，且文件名必须
-    # 与 Label 一致；否则 bootstrap 会静默不生效（或拒绝加载）。
-    mkdir -p /Library/LaunchDaemons
-    install -m 644 -o root -g wheel "$PLIST" "$PLIST_SYSTEM"
-    mkdir -p "$STATE_DIR"
-    chown root:wheel "$STATE_DIR"; chmod 755 "$STATE_DIR"
-  elif have_systemd; then
-    install -m 644 "$UNIT" "$UNIT_SYSTEM"
-    printf 'd %s 0750 stubd stubd -\n' "$STATE_DIR" > "$TMPFILES"
-    systemd-tmpfiles --create "$TMPFILES" 2>/dev/null || mkdir -p "$STATE_DIR"
-    if id stubd >/dev/null 2>&1; then chown stubd:stubd "$STATE_DIR"; chmod 750 "$STATE_DIR"; fi
-  else
-    echo "本机没有 systemd：直接用前台或你的进程管理器启动 /usr/local/bin/stubd"
-  fi
-  CFG="$CFG_SYSTEM"
-  DEST_BIN=/usr/local/bin/stubd
-else
-  DEST_BIN="$HOME/.local/bin/stubd"
-  CFG="$HOME/.config/stubd/config.toml"
-  mkdir -p "$HOME/.local/bin" "$(dirname "$CFG")"
-  install -m 755 "$BIN" "$DEST_BIN"
-  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
-  chmod 600 "$CFG"   # 用户级安装：只有你自己可读，够了
-  echo "已安装到 ${DEST_BIN}（确认 PATH 里有 ~/.local/bin）"
-fi
-
-# macOS：浏览器下载的 tar 带 com.apple.quarantine，解包时会传到每个文件；launchd 拉这种
-# 二进制会被 Gatekeeper 拦（症状是服务一直重启）。这里只清刚装上的这一个文件。
-if [ "$OS" = Darwin ]; then
-  xattr -d com.apple.quarantine "$DEST_BIN" 2>/dev/null || true
-fi
-
-# ---------------------------------------------------------------- 写配置
-if [ -n "$CENTER" ] || [ -n "$SECRET" ] || [ -n "$ACCOUNT" ] || [ -n "$ENGINE" ]; then
-  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
-
-  # 只写你真给的值。没给的键保持示例里的样子 —— 示例里 center_url 是注释掉的，
-  # 不传 --center 就用二进制里烘的出厂默认中心。原来那版无条件 sed 四个键，
-  # 只传 --secret 时会把 center_url 写成空串：桩连不上，日志里也看不到线索。
-  set_toml() { # $1=键 $2=值
-    # 用 awk 而不是 sed：中心地址里有 /，改成 # 作分隔符后，模式里那个「注释掉的键」
-    # 的 # 又会提前终止 s 命令（实测 sed: unknown option to `s'）。awk 传值没有
-    # 分隔符问题，也不用担心值里的 & 和 \。
-    key="$1"; val="$2"
-    tmp="$CFG.tmp"
-    if ! awk -v key="$key" -v val="$val" '
-      BEGIN { done = 0 }
-      # 行首空格 + 可选注释符 + key + 可选空格 + = 才算这个键的赋值行
-      $0 ~ "^[[:space:]]*#?[[:space:]]*" key "[[:space:]]*=" {
-        if (!done) { printf "%s = \"%s\"\n", key, val; done = 1 }
-        next  # 同一个键出现多次（注释版 + 旧值）只留第一条，避免「后写的才生效」
-      }
-      { print }
-      END { if (!done) printf "%s = \"%s\"\n", key, val }
-    ' "$CFG" >"$tmp"; then
-      rm -f "$tmp"
-      echo "写入 $CFG 的 $key 失败" >&2
-      return 1
-    fi
-    mv "$tmp" "$CFG"
-  }
-
-  if [ -n "$CENTER" ]; then set_toml center_url "$CENTER"; fi
-  if [ -n "$SECRET" ]; then set_toml link_secret "$SECRET"; fi
-  if [ -n "$ACCOUNT" ]; then set_toml account "$ACCOUNT"; fi
-  if [ -n "$ENGINE" ]; then set_toml engine_base "$ENGINE"; fi
-  if [ -z "$CENTER" ]; then
-    echo "  中心：没传 --center，用包内烘的默认中心；要换就在 $CFG 里加一行 center_url"
-  fi
-
-  if [ "$SYSTEM" = 1 ]; then protect_config "$CFG"; else chmod 600 "$CFG"; fi
-  echo "已写入配置 $CFG"
-fi
-
-# ---------------------------------------------------------------- 启用
-# 激进默认：--system 一律设开机自启。配置里令牌是实值就连上，仍是占位符就先不启动。
-started=0
-secret_now=$(sed -n 's/^link_secret *= *"\(.*\)"$/\1/p' "$CFG" | head -1)
-real_secret=0
-case "$secret_now" in
-  ""|*请替换*|*"your "*|*"replace"*) : ;;
-  *) [ "${#secret_now}" -ge 16 ] && real_secret=1 ;;
+# ---------------- 1) 先把身份凑齐：account + link_secret ----------------
+# 这一步在任何安装动作之前：缺参数时不装文件、不建用户、不注册单元、不 enable、不启动。
+# 读已有配置一律走 toml_get：单引号/双引号/行首空白都认；键重复或值读不出直接非 0 退出，
+# 绝不「当成没有」然后现场生成一个 —— 换 link_secret 等于换一台节点。
+CFG_ACCOUNT=""; CFG_ACCOUNT_ST=1
+CFG_SECRET=""; CFG_SECRET_ST=1
+toml_get account "$CFG" || CFG_ACCOUNT_ST=$?
+CFG_ACCOUNT="$TOML_VAL"
+toml_get link_secret "$CFG" || CFG_SECRET_ST=$?
+CFG_SECRET="$TOML_VAL"
+case "$CFG_ACCOUNT_ST" in
+  2) die_value "$CFG 里 account 出现了不止一次：哪条生效判定不了。先人工删掉多余的一行再重跑（本次没装、没改任何文件）。" ;;
+  3) die_value "$CFG 里的 account 读不出（TOML 的值要用引号包住，一行一个键）。人工修好再重跑（本次没装、没改任何文件）。" ;;
 esac
+case "$CFG_SECRET_ST" in
+  2) die_value "$CFG 里 link_secret 出现了不止一次：哪条生效判定不了，不敢猜。先人工删掉多余的一行再重跑（本次没装、没改任何文件、不会换身份）。" ;;
+  3) die_value "$CFG 里已有 link_secret，但这一行读不出（TOML 的值要用引号包住，一行一个键）。人工改好这一行再重跑：本次不会覆盖它、不会换身份。" ;;
+esac
+if is_placeholder_account "$CFG_ACCOUNT"; then CFG_ACCOUNT=""; fi
+if is_placeholder_secret "$CFG_SECRET"; then CFG_SECRET=""; fi
 
-if [ "$SYSTEM" = 1 ] && [ "$OS" = Darwin ]; then
-  # bootstrap = 加载并开机自启（旧的 load -w 在启动后的 mac 上已不可靠）；kickstart 立刻跑
-  # 一次并复用已加载的定义，避免「已 bootout 过所以 bootstrap 报 already loaded」。
-  launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
-  if launchctl bootstrap system "$PLIST_SYSTEM"; then
-    launchctl enable "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
-    if [ "$real_secret" = 1 ]; then
-      launchctl kickstart -k "system/$LAUNCHD_LABEL" && started=1
+ACCOUNT_SRC="命令行"
+if [ -z "$ACCOUNT" ]; then
+  ACCOUNT="$CFG_ACCOUNT"
+  if [ -n "$ACCOUNT" ]; then ACCOUNT_SRC="已有配置"; fi
+fi
+if [ -n "$CFG_ACCOUNT" ] && [ -n "$ACCOUNT" ] && [ "$ACCOUNT" != "$CFG_ACCOUNT" ]; then
+  # 换账号但 token 不变：中心按「token 属于哪个账号」认收益归属，这种组合会被拒。
+  # 与其装完让日志里刷一串 401，不如在这里停下并说清楚下一步。
+  if [ -z "$SECRET" ] || [ "$SECRET" = "$CFG_SECRET" ]; then
+    {
+      printf '[err] %s 里已有 account=%s，这次传的却是 --account %s。\n' "$CFG" "$CFG_ACCOUNT" "$ACCOUNT" >&2
+      printf '      换账号但保留旧 link_secret 不算「重新归属」：中心按 token 的归属认收益，会直接拒掉。\n' >&2
+      printf '      要换账号就先在中心给新账号重新签发 node token，再用新令牌重跑：\n' >&2
+      printf '          sudo ./install.sh --system --account <新账号> --secret <中心为新账号签发的新 token>\n' >&2
+      printf '      想保留原账号就别带 --account（配置文件里那条会自动复用）。本次没装、没改任何文件。\n' >&2
+    }
+    exit 2
+  fi
+  # 换账号 + 中心为新账号新签的 token：这是「新节点接入」，不是原节点改归属 —— 能做，
+  # 但旧账号名下的渠道、历史结算不会跟过来，必须让用户知道自己在做哪件事。
+  {
+    printf '[!] %s 里已有 account=%s，这次换成 --account %s，并同时换了 link_secret。\n' "$CFG" "$CFG_ACCOUNT" "$ACCOUNT" >&2
+    printf '    中心会把它当成%s名下的新节点：旧账号的渠道和历史结算不会跟过来，需要在新账号下重新建渠道。\n' "$ACCOUNT" >&2
+  }
+fi
+if is_placeholder_account "$ACCOUNT"; then
+  # 示例配置里那句「你的中心用户名」不是账号；照它装上去中心只会 401，
+  # 日志里只有一串请求，用户根本看不出是账号没填。
+  ACCOUNT=""
+fi
+if [ -z "$ACCOUNT" ]; then
+  {
+    printf '[err] 缺 account —— 这是你在中心 %s 的账号名，安装器不会替你填一个默认账号。\n' "$CENTER_WEB"
+    printf '      先在 %s 登录或注册一个中心用户，再重跑（参数齐了才会装服务）：\n' "$CENTER_WEB"
+    printf '          sudo ./install.sh --system --account <your center username>\n'
+    printf '      已经配好的机器不用担心：配置文件里已有的 account 直接算有效。\n'
+    printf '[err] Missing account: it is your account name on the center (%s). This installer will\n' "$CENTER_WEB"
+    printf '      not fall back to a default account. Sign in or register at %s, then re-run with\n' "$CENTER_WEB"
+    printf '      --account <your center username>.\n'
+    printf '      Nothing was installed, registered, enabled or started (exit code is non-zero).\n'
+  } >&2
+  exit 1
+fi
+is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+
+SECRET_SRC="命令行"
+if [ -z "$SECRET" ]; then
+  # 只有「配置文件里确实没有可用的 link_secret」才走下面的现场生成；
+  # 读不出 / 重复已经在上面非 0 退出了，不会掉到这里。
+  SECRET="$CFG_SECRET"
+  if [ -n "$SECRET" ]; then SECRET_SRC="已有配置"; fi
+elif [ -n "$CFG_SECRET" ] && [ "$SECRET" != "$CFG_SECRET" ]; then
+  # 显式传了不同的令牌：只有「中心侧给同一节点 rotate 过令牌」这种情形是对的。
+  # 若这个新令牌是中心签给别的账号的，中心按 token 归属会拒掉握手。不猜、不拦，
+  # 但把后果说清楚：覆盖之后本机不留旧令牌副本，除非你自己备份过这个文件。
+  printf '[warn] %s 里已有 link_secret，这次要用 --secret 传进来的值覆盖它。\n' "$CFG" >&2
+  printf '[warn] 只有「管理员在中心侧给同一节点 rotate 了令牌」才是对的；新令牌若属于别的账号，中心会拒掉握手。\n' >&2
+  printf '[warn] 覆盖后本机不留旧令牌副本（要留就先 cp %s 到别处）；想保留原身份就重跑并去掉 --secret。\n' "$CFG" >&2
+  SECRET_SRC="命令行（覆盖已有）"
+fi
+GENERATED=0
+if [ -z "$SECRET" ]; then
+  # 密码学随机源：优先 python3 的 secrets（底层 getrandom(2)，会等熵池就绪而不是返回弱值），
+  # 退回 /dev/urandom（Linux / macOS 都有）。两条都是密码学安全源，绝不用时间戳 / PID。
+  SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null || true)"
+  if [ "${#SECRET}" -ne 64 ] && [ -r /dev/urandom ]; then
+    SECRET="$(od -An -N32 -v -tx1 /dev/urandom 2>/dev/null | tr -d ' \n\t')"
+  fi
+  [ "${#SECRET}" -eq 64 ] || die "生成 link_secret 失败：这台机器既没有 python3 也读不到 /dev/urandom。请自己准备一个 32 字节随机值（十六进制 64 个字符），用 --secret <hex> 传进来。"
+  SECRET_SRC="本机生成"
+  GENERATED=1
+fi
+# 显式给过短 / 带引号 / 带控制字符的值：报错退出，绝不「顺手换一个」。
+# 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
+[ "${#SECRET}" -ge "$SECRET_MIN_CHARS" ] || die_value "link_secret 太短（当前 ${#SECRET} 个字符，至少 $SECRET_MIN_CHARS；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 --secret <新令牌> 传进来。"
+is_safe_value "$SECRET" || die_value "link_secret 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+if LC_ALL=C printf '%s' "$SECRET" | LC_ALL=C grep -q '[^0-9a-fA-F]'; then
+  printf '[warn] link_secret 不是纯十六进制：中心发的是 32 字节的十六进制串。带其它字符多半是粘贴时串了字符 —— 能装，但中心可能不认。\n' >&2
+fi
+# --center / --engine-base 合不合法必须在动手写文件之前判掉：带引号或控制字符会把配置写坏，
+# 而写坏配置等于丢令牌 = 丢这台机器在中心的身份。
+if [ -n "$CENTER" ]; then
+  is_safe_value "$CENTER" || die_value "center_url 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+  case "$CENTER" in wss://* | ws://*) : ;; *) printf '[warn] center_url 不像 wss://…/satnet/tunnel：%s（自建中心才这样）\n' "$CENTER" >&2 ;; esac
+fi
+if [ -n "$ENGINE" ]; then
+  is_safe_value "$ENGINE" || die_value "engine_base 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+fi
+
+TMPCFG=""
+cleanup_tmp() { if [ -n "$TMPCFG" ] && [ -f "$TMPCFG" ]; then rm -f "$TMPCFG"; fi; }
+trap cleanup_tmp EXIT INT TERM
+
+# ---------------- 2) 卸掉开机常驻（故意留着配置与状态：删了等于丢身份）----------------
+
+# ---------------- 3) 参数齐了才装文件 ----------------
+if [ "$SYSTEM" = "1" ]; then
+  if [ "$(id -u)" != "0" ]; then echo "[err] --system 需要 root（要装系统级单元）。改用不带 --system 的用户级安装，或 sudo" >&2; exit 1; fi
+  mkdir -p /etc/stubd
+  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
+  ensure_user() {
+    # 专用用户 + 配置目录组可读：root 写的 0600 配置才能让服务进程读到，
+    # 同时不放空成 0644（含令牌，别的本地用户不该读得到）。
+    if id stubd >/dev/null 2>&1; then return 0; fi
+    if command -v useradd >/dev/null 2>&1; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin --user-group stubd 2>/dev/null \
+        || adduser --system --no-create-home --group stubd 2>/dev/null \
+        || { echo "[warn] 建 stubd 用户失败；服务以 root 跑仍能读配置，但权限没收窄" >&2; return 0; }
     else
-      # plist 带 RunAtLoad，bootstrap 就会拉起来；实值缺失时靠 KeepAlive 会反复重启，
-      # 所以把已拉起的进程停掉，别在中心侧留一台连不上的机器。
-      launchctl kill TERM "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+      echo "[warn] 没有 useradd/adduser，跳过建用户（权限收窄没做成）" >&2
+    fi
+  }
+  ensure_user
+  ensure_state_dir() {
+    # 账本目录：单元里 Environment=HOME 与 STUB_STATE_DIR 都指向它。
+    # 不提前建的话 stubd 启动时才建，权限由 umask 决定，容易开成 0777。
+    mkdir -p "$STATE_DIR"
+    chmod 750 "$STATE_DIR"
+    if id stubd >/dev/null 2>&1; then chown stubd:stubd "$STATE_DIR"; fi
+  }
+  ensure_state_dir
+  protect_config() {
+    # 含 link_secret（= 这台机器在中心的身份）：root:stubd 0640。
+    # 比 0644 严（别的本地用户读不到），又比 0600+root 可用（User=stubd 才读得到）。
+    # 机器上没有 stubd 用户时退回 0600 root:root —— 服务就得用 root 跑，会提示。
+    if id stubd >/dev/null 2>&1; then chown root:stubd "$CFG"; chmod 0640 "$CFG"
+    else chown root:root "$CFG"; chmod 0600 "$CFG"; fi
+  }
+else
+  mkdir -p "$(dirname "$DEST_BIN")" "$PROTECT_DIR"
+  # 用户态也提前建状态目录：账本目录不该由 stubd 在启动时按当时的 umask 随手建
+  # （历史上出过 0777 的账本目录）。这里 umask 077 → 0700。
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
+fi
+
+# ---------------- 4) 把身份参数写进配置（CLI 覆盖必须落盘）----------------
+set_toml() {
+  # 原子写：同目录临时文件 + mv（同分区 rename）。中途断电 / 被杀不会留下半截配置，
+  # 而半截配置等于丢令牌 = 丢这台机器在中心的身份。
+  if [ ! -f "$CFG" ]; then
+    # 配置文件不存在 = 安装 / 升级被中断过。在没基线的文件上补一行，缺的 key 只能靠
+    # stubd 默认值填 —— 宁可报错让人去看。
+    echo "[err] 配置文件不存在：$CFG" >&2
+    echo "[err] 安装可能被中断过。要么重跑安装，要么从 $EXAMPLE 复制一份再改" >&2
+    exit 1
+  fi
+  TMPCFG="$CFG.tmp.$$"
+  umask 077
+  # 同一个键出现多次先停下：改一条留一条会让配置文件变成「后写的生效」甚至直接解析失败，
+  # 那时候这枚令牌还在文件里、但程序读不出来，跟丢了身份没区别。
+  key_lines=$(LC_ALL=C awk -v key="$1" '
+    { line = $0; sub(/^[ \t\r]+/, "", line) }
+    line ~ "^#" { next }
+    line ~ ("^[[:space:]]*" key "[[:space:]]*=") { n++ }
+    END { print n + 0 }
+  ' "$CFG") || { echo "[err] 读 $CFG 失败（权限 / 磁盘），没有改配置文件。" >&2; exit 1; }
+  if [ "${key_lines:-0}" -gt 1 ]; then
+    echo "[err] $CFG 里 $1 出现了 $key_lines 次：先人工删掉多余的一行再重跑（本次没改配置文件）。" >&2
+    TMPCFG=""
+    exit 2
+  fi
+  LC_ALL=C awk -v key="$1" -v val="$2" '
+    !done && match($0, "^[[:space:]]*" key "[[:space:]]*=") {
+      printf "%s = \"%s\"\n", key, val; done = 1; next
+    }
+    { print }
+    END { if (!done) printf "%s = \"%s\"\n", key, val }
+  ' "$CFG" > "$TMPCFG"
+  chmod 600 "$TMPCFG"
+  mv -f "$TMPCFG" "$CFG"
+  TMPCFG=""
+}
+set_toml link_secret "$SECRET"
+set_toml account "$ACCOUNT"
+if [ -n "$CENTER" ]; then
+  # key 名要跟 stubd 读的字段一致：配置里是 center_url（config.rs 的字段表），
+  # 写成 center 就等于没写，还多出一条看不懂的键。
+  set_toml center_url "$CENTER"
+fi
+if [ -n "$ENGINE" ]; then
+  # engine_base 同理：vllm / ollama / llama_cpp / trtllm / custom，或直接 http://127.0.0.1:8000。
+  set_toml engine_base "$ENGINE"
+fi
+if [ "$SYSTEM" = "1" ]; then protect_config; fi
+echo "[i ] 身份参数已写入 $CFG（account 来源：$ACCOUNT_SRC；link_secret 来源：$SECRET_SRC）"
+
+# 用包里这个刚解出来的二进制验一遍配置（用的是 $BIN，不是还没装的 DEST_BIN）：
+# 验的是「这台机器起不起得来」，不是「我手写猜的 key 对不对」—— 两边共用同一份解析器，
+# 脚本自己再校验一遍迟早和真代码分叉。这里失败就退出：仍然没有注册、没有 enable、没有启动。
+if [ -x "$BIN" ]; then
+  if ! "$BIN" --config "$CFG" --print-paths >/dev/null; then
+    echo "[err] 配置写完了，但 $BIN 读不通它（见上面它自己的报错）。没有注册、没有 enable、没有启动任何服务。" >&2
+    echo "[err] 检查 $CFG；必要时从 $EXAMPLE 重新复制一份，或用 --account/--secret 重跑。" >&2
+    exit 1
+  fi
+fi
+
+# ---------------- 5) 装可执行文件与开机常驻 ----------------
+if [ "$(uname -s)" = "Darwin" ]; then
+  # Gatekeeper 只拦「浏览器下载来的、带 com.apple.quarantine 属性的文件」。中心目前
+  # ad-hoc 签名、没走 99 美元的 notarize —— 这是事实，别在脚本或文档里说成已公证：
+  # 首次运行确实会被拦一下，所以这里把隔离位清掉，别让人对着弹窗摸不着头脑。
+  # （只对「从中心下载解包」这条路径有效；自己 cp 一份出去还会被打上隔离位。）
+  command -v xattr >/dev/null 2>&1 && xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
+fi
+# 先删再装：直接覆盖正在运行的文件会 ETXTBSY（装一半失败），而重装本来就该是安全的。
+rm -f "$DEST_BIN" 2>/dev/null || true
+if ! install -m 755 "$BIN" "$DEST_BIN"; then
+  echo "[err] 写 $DEST_BIN 失败（磁盘满？只读挂载？）。身份参数没问题，是落盘这一步断的。" >&2
+  exit 1
+fi
+if [ "$(uname -s)" = "Darwin" ]; then
+  # launchd / 终端起的进程都受 Gatekeeper 检查，装到 /usr/local/bin 的那份也要清隔离位。
+  command -v xattr >/dev/null 2>&1 && xattr -d com.apple.quarantine "$DEST_BIN" 2>/dev/null || true
+fi
+if [ "$SYSTEM" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
+  if [ -f "$PLIST" ]; then
+    install -m 644 "$PLIST" /Library/LaunchDaemons/com.satnet.stubd.plist
+    echo "[ok] 已安装 LaunchDaemon 到 /Library/LaunchDaemons/com.satnet.stubd.plist"
+  fi
+elif [ "$SYSTEM" = "1" ] && [ -f "$UNIT" ]; then
+  install -m 644 "$UNIT" /etc/systemd/system/satnet-stubd.service
+  if [ -f /etc/systemd/system/satnet-stubd.service.d/local.conf ]; then
+    echo "[i ] 检测到 drop-in 覆盖：/etc/systemd/system/satnet-stubd.service.d/local.conf"
+  fi
+  # daemon-reload 只在真有 systemd 在跑时调：没有 systemd 的机器上这条命令必然失败，
+  # 失败信息还会把上面「文件已就位」的说明盖掉，让人以为装坏了。
+  if have_systemd; then
+    systemctl daemon-reload 2>/dev/null || true
+    echo "[ok] systemd 单元已安装到 /etc/systemd/system/satnet-stubd.service"
+  else
+    echo "[warn] 这台机器上没有跑着的 systemd（容器 / 早期 WSL / init 不是 systemd）：" >&2
+    echo "[warn] 单元文件已就位，但不 enable、不启动 —— 否则就在这里报错退出，像是装坏了。" >&2
+    echo "[warn] 前台跑：$DEST_BIN --config $CFG" >&2
+    echo "[warn] 要开机自启（如 WSL）先启用 systemd，再重跑本脚本" >&2
+  fi
+fi
+
+# ---------------- 6) 按安装模式把常驻起来（身份已校验，这里只管起）----------------
+INSTALLED=1
+if [ "$SYSTEM" = "1" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    # 新键 bootstrap（老系统退回 load -w），再 kickstart -k 强制立刻起一次：
+    # 不然改了配置要等到下次开机才生效，用户以为没装好。
+    if ! launchctl bootstrap system /Library/LaunchDaemons/com.satnet.stubd.plist 2>/dev/null; then
+      launchctl load -w /Library/LaunchDaemons/com.satnet.stubd.plist 2>/dev/null || true
+    fi
+    # bootstrap / load -w 的返回码不可信（已加载过会报 already loaded），直接问 launchd 现在有没有这个 label。
+    if ! launchctl print system/com.satnet.stubd >/dev/null 2>&1; then
+      rm -f /Library/LaunchDaemons/com.satnet.stubd.plist 2>/dev/null || true
+      echo "[err] launchd 没能装载 com.satnet.stubd：已把刚拷的 plist 撤掉，" >&2
+      echo "[err] 不留一个下次开机才生效的半注册状态（KeepAlive=true 起不来会一直重试）。" >&2
+      echo "[err] 配置和二进制都在，手动装载试一次：" >&2
+      echo "[err]   sudo launchctl bootstrap system /Library/LaunchDaemons/com.satnet.stubd.plist" >&2
+      exit 1
+    fi
+    # 改了配置要立刻生效，不然得等下次开机，用户以为没装好。
+    launchctl kickstart -k system/com.satnet.stubd 2>/dev/null || true
+    echo "[ok] 已让 launchd 常驻（日志：/var/log/satnet-stubd.log）"
+  elif have_systemd; then
+    if ! systemctl enable satnet-stubd >/dev/null 2>&1; then
+      # enable 都做不到就别把 unit 留在那儿：下一次开机它可能被别的 trigger 拉起来，
+      # 而这次安装实际上没配成。
+      rm -f /etc/systemd/system/satnet-stubd.service 2>/dev/null || true
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      echo "[err] systemctl enable 失败：已把刚装的单元撤掉（配置与二进制留着，没动身份）。" >&2
+      echo "[err] 手动试一次看细节：systemctl enable --now satnet-stubd" >&2
+      exit 1
+    fi
+    if ! systemctl restart satnet-stubd 2>/dev/null; then
+      # 起不来就 disable：单测里这台机器现在就在 crash loop（RestartSec=5 会一直拉），
+      # 而且用户完全看不出来。
+      systemctl disable satnet-stubd >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/satnet-stubd.service 2>/dev/null || true
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      echo "[err] 服务起不来：已 disable 并撤掉单元，不留一个开机自启的坏服务。" >&2
+      echo "[err] 先手动跑一次看真实报错：$(basename "$DEST_BIN") --config $CFG" >&2
+      exit 1
+    fi
+    echo "[ok] 已 enable + start（开机自启，崩溃 5 秒后自动重试）"
+  else
+    INSTALLED=0
+  fi
+fi
+
+# ---------------- 7) 说明结果，并把「换 secret 等于换机器」这条讲清楚 ----------------
+if [ "$GENERATED" = "1" ]; then
+  # 不打印明文：终端回滚缓冲、截图、CI 日志都留得住明文，而这就是一台机器的身份。
+  echo "[ok] 已现场生成 link_secret 并写入 $CFG（不打印明文；要自己确认就 cat 这个文件）"
+  {
+    echo "[i ] link_secret 代表「一个推理引擎」这一个节点的身份，不是这台机器的硬件指纹："
+    echo "[i ]   * 本机再生成一个新的 secret，中心就把它当成新节点接入、要重新开渠道；"
+    echo "[i ]     旧渠道、历史结算、健康记录不再和这台机器关联（中心不会删它们，只是接不上）。"
+    echo "[i ]   * 管理员在中心侧对同一个节点做 rotate 是另一回事：节点本身保留，只是换令牌 —— "
+    echo "[i ]     那种情况把新令牌用 --secret <新令牌> 传进来就行。"
+    echo "[i ] A link_secret identifies one inference engine (one node), not this machine's hardware:"
+    echo "[i ]   * generating a different secret locally makes the center see a brand-new node with a"
+    echo "[i ]     brand-new channel. The old channel, settlement history and health records are kept"
+    echo "[i ]     on the center but are no longer linked to this machine (they are not deleted)."
+    echo "[i ]   * an admin rotating the token of the same node on the center is a different operation:"
+    echo "[i ]     the node itself is kept, only its token changes - pass that new token with --secret."
+    echo "[i ] 所以备份 = 备份 $CFG（外加状态目录 $STATE_DIR），别弄丢。"
+  }
+fi
+if [ "$INSTALLED" = "1" ]; then
+  if [ "$SYSTEM" = "1" ]; then
+    echo "[ok] stubd 已开机常驻：配置 $CFG（权限 $(stat -c '%a %U:%G' "$CFG" 2>/dev/null || stat -f '%Sp %Su:%Sg' "$CFG")，含 link_secret，备份它）"
+    echo "[next] 看服务真实状态：systemctl status satnet-stubd --no-pager"
+    if command -v journalctl >/dev/null 2>&1; then
+      echo "[next] 看日志：journalctl -u satnet-stubd -f   （macOS：tail -f /var/log/satnet-stubd.log）"
+    else
+      echo "[next] 看日志：tail -f /var/log/satnet-stubd.log"
     fi
   else
-    echo "launchctl bootstrap 失败：${PLIST_SYSTEM}（确认 root、文件名与 Label 一致）" >&2
+    echo "[!] 用户级安装：没有注册任何服务，也没有偷偷起后台进程。"
+    echo "[!] 要常驻就重跑：sudo $HERE/install.sh --system --account <your center username>"
+    echo "[!] 前台试跑（看日志最直接，Ctrl-C 就停）：$DEST_BIN --config $CFG"
+    echo "[!] 确实要自己放后台（不推荐，重启不拉起）：nohup $DEST_BIN --config $CFG >/var/tmp/stubd.log 2>&1 &"
   fi
-elif [ "$SYSTEM" = 1 ] && have_systemd; then
-  systemctl daemon-reload || true
-  systemctl enable satnet-stubd >/dev/null 2>&1 || true
-  if [ "$real_secret" = 1 ]; then
-    systemctl restart satnet-stubd && started=1
-  fi
-fi
-
-echo
-echo "下一步："
-echo "  1) 检查配置：$CFG"
-echo "  2) 自检引擎：$DEST_BIN --self-check --config $CFG"
-if [ "$started" = "1" ]; then
-  if [ "$OS" = Darwin ]; then
-    echo "  3) 已设开机常驻并启动：sudo tail -f $LOG_MAC   # 看到 registered 即接入"
-  else
-    echo "  3) 已开机自启并启动：journalctl -u satnet-stubd -f   # 看到 registered 即接入"
-  fi
+  echo "[i ] 生效配置（版本 / 配置路径 / account / 由 link_secret 派生的 node_id / 引擎，不含令牌）："
+  "$BIN" --config "$CFG" --print-paths
+  echo "[i ] 装完后中心侧还要新建 / 编辑渠道才能用（中心文档「接入推理资源」）。"
+  echo "[i ] 卸载开机常驻：sudo $0 --uninstall（故意保留配置与状态）"
 else
-  if [ "$SYSTEM" = 1 ] && [ "$OS" = Darwin ]; then
-    echo "  3) 已设开机常驻，但未启动（$CFG 里 link_secret 还是占位符/太短）："
-    echo "       sudo launchctl kickstart -k system/$LAUNCHD_LABEL"
-  elif [ "$SYSTEM" = 1 ] && have_systemd; then
-    echo "  3) 已设开机自启，但未启动（$CFG 里 link_secret 还是占位符/太短）："
-    echo "       sudo systemctl start satnet-stubd"
-  else
-    echo "  3) 前台试跑（看日志最直接）：$DEST_BIN --config $CFG"
-  fi
+  echo "[err] 文件已就位，但这台机器起不起来常驻服务（见上面的 [warn]）：退出码非 0。" >&2
+  exit 1
 fi
-if [ "$SYSTEM" = 1 ]; then
-  echo "  卸载：sudo $0 --system --uninstall   # 保留配置与本地账本"
-fi
-echo
-echo "注意：这台机器的身份是配置里的 link_secret + account（供应商账号名），"
-echo "      不是某个本地文件。换 link_secret 等于换一台节点，"
-echo "      中心侧的渠道与历史结算不会跟着走 —— 重装/迁移前请备份配置文件。"

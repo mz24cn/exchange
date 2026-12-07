@@ -24,3 +24,6 @@ build.log
 
 # CI 自检下载的 actionlint 二进制
 /actionlint
+
+# 本地起中心用的 pid
+center.pid

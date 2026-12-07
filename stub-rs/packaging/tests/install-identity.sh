@@ -1,0 +1,527 @@
+#!/bin/sh
+# 安装脚本的身份参数回归测试（Linux；POSIX sh，跑得快，无网络、无真服务）。
+#
+#   ./packaging/tests/install-identity.sh
+#
+# 思路：造一个假包目录（bin/stubd 是假二进制）+ 假 HOME + 假 systemctl/launchctl，
+# 把 install.sh 的每条身份规则都跑一遍。为什么值得单测：这些规则一旦写错，症状是
+# 「中心 401」或「这台机器在中心变成新节点、旧渠道和历史结算接不上」—— 都是装完当天
+# 看不出来、几周后才炸的事故。
+#
+# 覆盖：
+#   缺 account → 中英双语提示含中心地址、非 0 退出、且没有任何副作用（不装文件、不注册、
+#   不 enable、不启动）；已有配置里的 account 有效（不静默套默认值）；CLI --account 覆盖并落盘；
+#   缺 secret → 用 /dev/urandom 或 python3 现场生成 64 位十六进制、不打印明文；
+#   已有合法 secret 一律保留（含「装第二次 = 重装」）；占位值只按整串精确识别；
+#   含 replace / 请替换 子串的合法值不被误杀；过短 / 带引号 / 带反斜杠的值报错且不改动原配置；
+#   --system 且 systemd 在跑 → 真的 enable + restart，配置权限 0640 root:stubd；
+#   配置读不通（假 stubd 失败）→ 不 enable、不装单元；--help 覆盖整段头部注释。
+#
+# --system 那一组需要 root（要写 /etc 与 /usr/local/bin）。非 root 时明确 SKIP，
+# 不拿用户级结果冒充。macOS / Windows 的实机路径这里跑不了：macOS 用 --system 分支的
+# 静态审阅 + 前台路径手测，Windows 的 install-service.ps1 没有 pwsh 就只能静态审阅，
+# 都写进 REPORT，不在这里假称跑过。
+set -u
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"     # stub-rs/
+SRC_INSTALL="$ROOT/packaging/linux/install.sh"
+UNIT_SRC="$ROOT/packaging/systemd/satnet-stubd.service"
+EXAMPLE_SRC="$ROOT/packaging/config.example.toml"
+[ -f "$SRC_INSTALL" ] || { echo "找不到 $SRC_INSTALL"; exit 2; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/stubd-installer-test.XXXXXX")"
+# have_systemd 的判据是 /run/systemd/system。这台机器上没有（容器 / WSL）就临时建一个来
+# 驱动 systemd 分支，退出时一定撤掉 —— 留着它，下一次跑就会把「没有 systemd」那条分支
+# 悄悄 skip 掉，测试就再也盖不住这条路径了。
+SYSTEMD_PREEXISTED=1
+[ -d /run/systemd/system ] || SYSTEMD_PREEXISTED=0
+# --system 那组会像真安装一样建 stubd 系统用户；测试自己建的自己在退出时删掉，
+# 免得在 CI / 开发机上留下一个来历不明的账号。
+STUBD_USER_CREATED=0
+cleanup_end() {
+  rm -rf "$WORK"
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+  if [ "$STUBD_USER_CREATED" = "1" ] && command -v userdel >/dev/null 2>&1; then
+    userdel stubd >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_end EXIT HUP INT TERM
+
+PASS=0; FAIL=0; SKIP=0
+CASE=""
+t()     { CASE="$1"; }
+ok()    { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+bad()   { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; printf '       用例: %s\n' "$CASE" >&2; }
+skip()  { SKIP=$((SKIP+1)); printf '  skip %s（%s）\n' "$1" "$2"; }
+has()   { case "$OUT" in *"$1"*) ok "含「$1」" ;; *) bad "应含「$1」" ;; esac; }
+hasnt() { case "$OUT" in *"$1"*) bad "不该含「$1」" ;; *) ok "不含「$1」" ;; esac; }
+code_is() { [ "$CODE" = "$1" ] && ok "退出码 $CODE" || bad "退出码应为 $1，实际 $CODE"; }
+code_ne() { [ "$CODE" != "$1" ] && ok "退出码非 $1" || bad "退出码不该是 $1"; }
+absent() { [ ! -e "$1" ] && ok "不存在 $2" || bad "不该存在 $2（$1）"; }
+exists() { [ -e "$1" ] && ok "存在 $2" || bad "应存在 $2（$1）"; }
+
+# ---------- 假包 ----------
+PKG="$WORK/pkg"
+mkdir -p "$PKG/bin" "$PKG/share/satnet" "$PKG/etc/stubd" "$WORK/fakebin" "$WORK/home"
+cp "$SRC_INSTALL" "$PKG/install.sh"
+cp "$UNIT_SRC" "$PKG/share/satnet/satnet-stubd.service"
+cp "$EXAMPLE_SRC" "$PKG/etc/stubd/config.example.toml"
+
+# 假 stubd：只验「配置读不读得通」，故意共用真 stubd 的口径（link_secret 至少 16 字符、
+# account 非空、必须有 center）。真二进制的行为由 packaging/verify.sh 与 harness 覆盖。
+cat > "$PKG/bin/stubd" <<'FAKE'
+#!/bin/sh
+cfg=""
+while [ $# -gt 0 ]; do
+  case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) shift ;; *) shift ;; esac
+done
+[ -n "$cfg" ] || { echo "fake-stubd: 缺 --config" >&2; exit 2; }
+[ -f "$cfg" ] || { echo "fake-stubd: 配置文件不存在 $cfg" >&2; exit 1; }
+[ "${FAKE_STUBD_FAIL:-0}" = "1" ] && { echo "fake-stubd: 故意失败（模拟配置读不通）" >&2; exit 1; }
+sec=$(LC_ALL=C awk 'match($0,/^[[:space:]]*link_secret[[:space:]]*=[[:space:]]*"/){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$cfg")
+acc=$(LC_ALL=C awk 'match($0,/^[[:space:]]*account[[:space:]]*=[[:space:]]*"/){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$cfg")
+[ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 至少 16 字符（当前 ${#sec}）" >&2; exit 1; }
+[ -n "$acc" ] || { echo "fake-stubd: account 不能为空" >&2; exit 1; }
+LC_ALL=C printf '%s' "$sec" | LC_ALL=C grep -q '[[:cntrl:]]' && { echo "fake-stubd: link_secret 含控制字符" >&2; exit 1; }
+printf 'stubd test\n  配置: %s\n  account: %s\n  node_id: %s\n' "$cfg" "$acc" "nd_$(printf '%s' "$sec" | LC_ALL=C cksum | awk '{print $1}')"
+FAKE
+chmod 755 "$PKG/bin/stubd"
+
+# 假 systemctl / launchctl：把调用记到日志，好断言「校验没过之前绝不 enable / 绝不启动」。
+cat > "$WORK/fakebin/systemctl" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >> "${SYSCCTL_LOG:-/dev/null}"
+# 用例开关：模拟「文件装好了但服务配不起来」。脚本必须回滚，
+# 不能留一个开机自启、一直重试的坏服务。
+case "$*" in
+  restart\ *|start\ *) [ "${FAIL_START:-0}" = "1" ] && exit 1 ;;
+esac
+case "$*" in
+  enable\ *) [ "${FAIL_ENABLE:-0}" = "1" ] && exit 1 ;;
+esac
+exit 0
+FAKE
+cat > "$WORK/fakebin/launchctl" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >> "${LAUNCHCTL_LOG:-/dev/null}"
+exit 0
+FAKE
+chmod 755 "$WORK/fakebin/systemctl" "$WORK/fakebin/launchctl"
+
+CFG_USER="$WORK/home/.config/stubd/config.toml"
+BIN_USER="$WORK/home/.local/bin/stubd"
+SYSCCTL_LOG="$WORK/systemctl.log"
+export SYSCCTL_LOG LAUNCHCTL_LOG
+
+sys_reset() { rm -rf /etc/stubd /var/lib/stubd /usr/local/bin/stubd /etc/systemd/system/satnet-stubd.service; }
+# 注意用 rm -rf + mkdir，不用 rm -rf "$HOME"/*：dotfile（.config/.local）不被 * 匹配，
+# 会把上一个用例的残留带进下一个用例。
+home_reset() { rm -rf "$WORK/home"; mkdir -p "$WORK/home"; }
+
+run_user() {
+  : > "$SYSCCTL_LOG"
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" "$@" 2>&1)
+  CODE=$?
+  CFG_READ=$(cat "$CFG_USER" 2>/dev/null)   # 断言「值还在不在」用原始文件内容，不依赖某一种引号读法
+}
+cfg_get() {
+  LC_ALL=C awk -v k="$1" 'match($0,"^[[:space:]]*"k"[[:space:]]*=[[:space:]]*\""){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$2"
+}
+
+echo "== 1. 缺 account：中英双语 + 中心地址 + 非 0 退出 + 零副作用"
+t "缺 account（用户级）"
+run_user
+code_is 1
+has "缺 account"
+has "Missing account"
+has "https://x.ei.ac.cn"
+hasnt "已现场生成 link_secret"
+absent "$BIN_USER" "用户级可执行文件"
+absent "$WORK/home/.local" "用户级 bin 目录"
+absent "$CFG_USER" "用户级配置文件"
+absent "$WORK/home/.local/share/stubd" "状态目录"
+[ ! -s "$SYSCCTL_LOG" ] && ok "没调用过 systemctl" || bad "缺 account 时不该调用 systemctl：$(cat "$SYSCCTL_LOG")"
+t "缺 account（--system，校验在建目录/建用户/装单元之前）"
+if [ "$(id -u)" = "0" ]; then
+  sys_reset
+  : > "$SYSCCTL_LOG"
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system 2>&1); CODE=$?
+  code_is 1
+  has "Missing account"
+  has "https://x.ei.ac.cn"
+  absent "/usr/local/bin/stubd" "系统级可执行文件"
+  absent "/etc/stubd" "/etc/stubd"
+  absent "/var/lib/stubd" "/var/lib/stubd"
+  absent "/etc/systemd/system/satnet-stubd.service" "systemd 单元"
+  [ ! -s "$SYSCCTL_LOG" ] && ok "没调用过 systemctl（未注册/未 enable/未启动）" || bad "缺 account 时不该调用 systemctl：$(cat "$SYSCCTL_LOG")"
+else
+  skip "--system 缺 account 副作用检查" "需要 root"
+fi
+
+echo "== 2. 缺 secret：现场生成 64 位十六进制、不打印明文、把语义讲清楚"
+t "首次安装（只给 --account）"
+home_reset
+run_user --account alice
+code_is 0
+has "已现场生成 link_secret"
+has "brand-new node"
+has "新节点"
+has "rotate"
+SEC1="$(cfg_get link_secret "$CFG_USER")"
+ACC1="$(cfg_get account "$CFG_USER")"
+[ "$ACC1" = "alice" ] && ok "account=alice 落盘" || bad "account 应为 alice，实际 $ACC1"
+if [ "${#SEC1}" -eq 64 ] && ! LC_ALL=C printf '%s' "$SEC1" | LC_ALL=C grep -q '[^0-9a-f]'; then
+  ok "生成的是 64 个十六进制字符"
+else
+  bad "生成的 secret 不合规：len=${#SEC1} $SEC1"
+fi
+[ "$SEC1" != "请替换成中心发给你的节点令牌" ] && ok "没有把示例占位值留在配置里" || bad "占位令牌没被替换掉"
+hasnt "$SEC1" "输出里没有明文 secret"
+CFG_MODE="$(stat -c '%a' "$CFG_USER")"
+[ "$CFG_MODE" = "600" ] && ok "用户级配置权限 600" || bad "用户级配置权限应 600，实际 $CFG_MODE"
+t "没有 python3 时退回 /dev/urandom（仍是密码学随机源）"
+mkdir -p "$WORK/noopy" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noopy/python3" && chmod 755 "$WORK/noopy/python3"
+home_reset
+: > "$SYSCCTL_LOG"
+HOME="$WORK/home" PATH="$WORK/fakebin:$WORK/noopy:$PATH" OUT=$(sh "$PKG/install.sh" --account bob 2>&1); CODE=$?
+code_is 0
+SEC2="$(cfg_get link_secret "$CFG_USER")"
+if [ "${#SEC2}" -eq 64 ] && ! LC_ALL=C printf '%s' "$SEC2" | LC_ALL=C grep -q '[^0-9a-f]'; then
+  ok "/dev/urandom 兜底也生成 64 位十六进制"
+else
+  bad "/dev/urandom 兜底结果不合规：len=${#SEC2}"
+fi
+t "两次安装各自生成的 secret 不重复（随机源没退化）"
+[ "$SEC1" != "$SEC2" ] && ok "两个 secret 不同" || bad "两次生成了同一个 secret"
+
+echo "== 3. 已有 secret 保留 / 占位值精确识别 / CLI 覆盖持久化"
+t "重跑不改动已有合法 secret（重装）"
+home_reset
+run_user --account alice
+code_is 0
+SEC_KEEP="$(cfg_get link_secret "$CFG_USER")"
+[ "${#SEC_KEEP}" -eq 64 ] && ok "第一次装出了合规 secret" || bad "第一次装的 secret 不合规 len=${#SEC_KEEP}"
+run_user --account alice
+code_is 0
+[ "$(cfg_get link_secret "$CFG_USER")" = "$SEC_KEEP" ] && ok "secret 保持不变" || bad "已有 secret 被换掉了"
+hasnt "已现场生成 link_secret" "没再生成一次"
+t "已有配置里的 account 有效（不静默套默认账号）"
+run_user
+code_is 0
+[ "$(cfg_get account "$CFG_USER")" = "alice" ] && ok "沿用配置里的 alice" || bad "配置里的 account 没被沿用：$(cfg_get account "$CFG_USER")"
+t "同一个 --account 再传一次：幂等，不产生副作用"
+run_user --account alice
+code_is 0
+[ "$(cfg_get account "$CFG_USER")" = "alice" ] && ok "account 还是 alice" || bad "account 变了：$(cfg_get account "$CFG_USER")"
+[ "$(cfg_get link_secret "$CFG_USER")" = "$SEC_KEEP" ] && ok "secret 还是那条" || bad "重复传同一账号把 secret 改了"
+t "CLI --account 和已有 account 不一致：直接停手（换账号留旧 token 中心会拒，不算重新归属）"
+CFG_BEFORE="$(cat "$CFG_USER")"
+run_user --account carol
+code_is 2
+has "换账号但保留旧 link_secret"
+has "没装、没改任何文件"
+[ "$(cat "$CFG_USER")" = "$CFG_BEFORE" ] && ok "配置文件一字未动" || bad "拒绝换归属却改了配置文件"
+t "换账号 + 中心新签的 token：这才是合法的新身份，落盘要成"
+run_user --account carol --secret "$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 64)"
+code_is 0
+[ "$(cfg_get account "$CFG_USER")" = "carol" ] && ok "新账号落盘" || bad "新账号没落盘：$(cfg_get account "$CFG_USER")"
+t "示例配置里的中文占位令牌：等于没填，现场生成"
+printf 'center = "wss://x.ei.ac.cn/ws/provider-stub"\nlink_secret = "请替换成中心发给你的节点令牌"\naccount = "alice"\n' > "$CFG_USER"
+run_user
+code_is 0
+SEC3="$(cfg_get link_secret "$CFG_USER")"
+[ "$SEC3" != "请替换成中心发给你的节点令牌" ] && ok "占位令牌被换成新生成的" || bad "占位令牌留在配置里"
+[ "${#SEC3}" -eq 64 ] && ok "新 secret 合规" || bad "新 secret 长度 ${#SEC3}"
+t "占位判定只按整串：含 replace / 请替换 子串的合法值必须原样保留"
+LEGIT='replace-me-not-placeholder-请替换-9f3a'
+printf 'center = "wss://x.ei.ac.cn/ws/provider-stub"\nlink_secret = "%s"\naccount = "replace-user-请替换"\n' "$LEGIT" > "$CFG_USER"
+run_user
+code_is 0
+[ "$(cfg_get link_secret "$CFG_USER")" = "$LEGIT" ] && ok "含 replace 的 secret 保留" || bad "含 replace 的合法 secret 被误判换掉了：$(cfg_get link_secret "$CFG_USER")"
+[ "$(cfg_get account "$CFG_USER")" = "replace-user-请替换" ] && ok "含 replace 的 account 保留" || bad "含 replace 的 account 被误判：$(cfg_get account "$CFG_USER")"
+t "显式给过短 secret：报错退出，不悄悄换身份"
+home_reset
+mkdir -p "$(dirname "$CFG_USER")"
+printf 'center = "wss://x.ei.ac.cn/ws/provider-stub"\nlink_secret = "%s"\naccount = "alice"\n' "$LEGIT" > "$CFG_USER"
+run_user --account alice --secret short
+code_is 2
+has "太短"
+[ "$(cfg_get link_secret "$CFG_USER")" = "$LEGIT" ] && ok "配置文件没被动过（身份保住了）" || bad "过短 secret 反而改掉了原 secret"
+absent "$BIN_USER" "过短 secret 时没装可执行文件"
+t "显式带引号 / 反斜杠 / 控制字符：拒绝，不写坏 toml"
+run_user --account 'alice"; center = "ws://evil'
+code_is 2
+has "不能含双引号"
+run_user --secret 'bad"quote-1234567890'
+code_is 2
+run_user --secret 'back\slash-1234567890'
+code_is 2
+t "未知参数（比如把 --account 打成 --acount）：退出码 2，一个文件都不落"
+home_reset
+run_user --acount typo
+code_is 2
+absent "$BIN_USER" "未知参数时没装可执行文件"
+absent "$CFG_USER" "未知参数时没写配置"
+t "配置文件被中断成缺 key 时不瞎补：set_toml 走的是同一份文件，key 缺失就追加"
+printf 'center = "wss://x.ei.ac.cn/ws/provider-stub"\naccount = "alice"\n' > "$CFG_USER"
+run_user --account alice
+code_is 0
+SEC4="$(cfg_get link_secret "$CFG_USER")"
+[ "${#SEC4}" -eq 64 ] && ok "缺 link_secret 时补上了合规值" || bad "缺 key 时没补对（len=${#SEC4}）"
+[ "$(grep -c '^link_secret' "$CFG_USER")" = "1" ] && ok "没有重复 key" || bad "追加出重复 key：$(grep -c '^link_secret' "$CFG_USER")"
+
+t "--center 写到 stubd 真正读的键 center_url（不是 center）"
+home_reset
+run_user --account alice --center wss://center.example/satnet/tunnel
+code_is 0
+[ "$(cfg_get center_url "$CFG_USER")" = "wss://center.example/satnet/tunnel" ] && ok "center_url 落盘" || bad "center_url 没写对：$(cfg_get center_url "$CFG_USER")"
+[ "$(grep -c '^center *=' "$CFG_USER")" = "0" ] && ok "没写出没人读的 center 键" || bad "写出了 stubd 不认的 center 键"
+t "XDG_CONFIG_HOME / XDG_STATE_HOME：脚本的口径要和 stubd 一致（否则备份只备了一半）"
+home_reset
+: > "$SYSCCTL_LOG"
+OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/xdgconf" XDG_STATE_HOME="$WORK/xdgstate" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --account alice 2>&1); CODE=$?
+code_is 0
+exists "$WORK/xdgconf/stubd/config.toml" "XDG_CONFIG_HOME 下的配置"
+exists "$WORK/xdgstate/stubd" "XDG_STATE_HOME 下的状态目录"
+[ "$(stat -c '%a' "$WORK/xdgstate/stubd")" = "700" ] && ok "状态目录 700" || bad "状态目录应 700，实际 $(stat -c '%a' "$WORK/xdgstate/stubd")"
+absent "$WORK/home/.config/stubd/config.toml" "HOME/.config 下的配置（XDG 优先）"
+
+echo "== 3b. 取值写法：旧包双引号 / 新包单引号 / 行首空白 / 读不出 / 重复 key —— 都不许误判成「没有 secret」"
+# 现场写过的机器用的是包里的 config.example.toml（0.2.x 起是单引号 + 行首空白）。
+# 只认双引号的读法会把这种机器判成「没填」，当场生成新 secret：节点在中心变成新节点，
+# 旧渠道、历史结算、健康记录再也接不上这台机器。所以单引号 / 空白都要认，
+# 认不出来的（裸值、引号没闭合、同一个键两条）一律停手，不猜、不覆盖。
+HEX_A="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 64)"   # 旧包：双引号
+HEX_B="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 64)"   # 新包：单引号
+HEX_C="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 64)"   # 新包：单引号 + 行首空白
+t "旧包写法：link_secret 双引号顶格 —— 复用，不生成"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf 'center_url = "wss://x.ei.ac.cn/satnet/tunnel"\naccount = "alice"\nlink_secret = "%s"\n' "$HEX_A" > "$CFG_USER"
+run_user
+code_is 0; hasnt "已现场生成 link_secret" "旧包配置没被当成没填"
+case "$CFG_READ" in *"$HEX_A"*) ok "双引号 secret 原样保留" ;; *) bad "双引号 secret 被换掉了" ;; esac
+t "新包写法：link_secret 单引号顶格 —— 复用，不生成"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf "center_url = 'wss://x.ei.ac.cn/satnet/tunnel'\naccount = 'alice'\nlink_secret = '%s'\n" "$HEX_B" > "$CFG_USER"
+run_user
+code_is 0; hasnt "已现场生成 link_secret" "单引号配置没被当成没填"
+case "$CFG_READ" in *"$HEX_B"*) ok "单引号 secret 原样保留" ;; *) bad "单引号 secret 被换掉了（只认双引号的读法会误判）" ;; esac
+t "新包写法：单引号 + 行首空白（4 空格 / Tab）—— 复用，不生成"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf "    account = 'alice'\n\tlink_secret = '%s'\n" "$HEX_C" > "$CFG_USER"
+run_user --center wss://x.ei.ac.cn/satnet/tunnel
+code_is 0; hasnt "已现场生成 link_secret" "带行首空白的配置没被当成没填"
+case "$CFG_READ" in *"$HEX_C"*) ok "带空白的单引号 secret 原样保留" ;; *) bad "带空白的 secret 被换掉了" ;; esac
+case "$CFG_READ" in *"account = \"alice\""*) ok "带空白的 account 也被认出来了（没另塞默认账号）" ;; *) bad "带空白的 account 没认出来：$(cat "$CFG_USER")" ;; esac
+t "读不出的取值（裸值 / 引号没闭合 / 引号后跟垃圾）：退出 2，配置文件一字未动，且什么都不装"
+for BADCFG in "link_secret = $HEX_A" "link_secret = \"$HEX_A" "link_secret = \"$HEX_A\" 顺手改了别的"; do
+  home_reset; mkdir -p "$(dirname "$CFG_USER")"
+  printf 'account = "alice"\n%s\n' "$BADCFG" > "$CFG_USER"
+  CFG_SNAPSHOT="$(cat "$CFG_USER")"
+  run_user
+  code_is 2
+  has "读不出"
+  has "不会覆盖它"
+  [ "$(cat "$CFG_USER")" = "$CFG_SNAPSHOT" ] && ok "读不出时配置文件没被动过（$BADCFG）" || bad "读不出反而改了配置文件（$BADCFG）"
+  absent "$BIN_USER" "读不出时没装可执行文件"
+  absent "$CFG_USER.bak" "读不出时连备份都没留（不制造第二份可疑文件）"
+done
+t "同一个键出现两条（判定不了哪条生效）：退出 2，两条都留着，不挑一条写回去"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf 'account = "alice"\nlink_secret = "%s"\nlink_secret = "%s"\n' "$HEX_A" "$HEX_B" > "$CFG_USER"
+CFG_SNAPSHOT="$(cat "$CFG_USER")"
+run_user
+code_is 2; has "出现了不止一次"
+[ "$(cat "$CFG_USER")" = "$CFG_SNAPSHOT" ] && ok "重复 key 时配置文件一字未动" || bad "重复 key 时把配置改写了"
+[ "$(grep -c "^link_secret" "$CFG_USER")" = "2" ] && ok "两条 link_secret 都还在" || bad "重复 key 时被删掉了一条"
+t "只有注释掉的 link_secret（示例配置那种）：确实没有 —— 生成一条，且只有一条"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf '# link_secret = "%s"\naccount = "alice"\n' "$HEX_A" > "$CFG_USER"
+run_user
+code_is 0; has "已现场生成 link_secret"
+[ "$(LC_ALL=C grep -c '^[[:space:]]*link_secret' "$CFG_USER")" = "1" ] && ok "非注释的 link_secret 只有一条" || bad "非注释的 link_secret 不止一条"
+case "$(LC_ALL=C grep '^[[:space:]]*link_secret' "$CFG_USER")" in
+  *"$HEX_A"*) bad "把注释里的旧值当成生效值复用了" ;;
+  *) ok "注释里的键没被当成生效值（生成的是新值）" ;;
+esac
+
+echo "== 4. --system：参数齐了才真的注册 + enable + 启动，权限收窄"
+if [ "$(id -u)" = "0" ]; then
+  if ! id stubd >/dev/null 2>&1; then
+    STUBD_USER_CREATED=1   # 之前不存在 → 这轮安装/测试建的 → 退出时删
+    useradd --system --no-create-home --shell /usr/sbin/nologin --user-group stubd >/dev/null 2>&1 || true
+  fi
+  # 假 systemd 靠的是 PATH 里的假 systemctl（真 systemctl 被盖住，不会碰真服务）。
+  # 这台机器本来没有 /run/systemd/system 时才补这个判据目录；本来有的不去动它。
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then mkdir -p /run/systemd/system; fi
+  t "--system + 假 systemd：enable 与 restart 都被调用"
+  sys_reset
+  : > "$SYSCCTL_LOG"
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysalice 2>&1); CODE=$?
+  code_is 0
+  exists "/usr/local/bin/stubd" "系统级可执行文件"
+  exists "/etc/systemd/system/satnet-stubd.service" "systemd 单元"
+  exists "/etc/stubd/config.toml" "/etc/stubd/config.toml"
+  exists "/var/lib/stubd" "状态目录"
+  case "$(cat "$SYSCCTL_LOG")" in *enable\ satnet-stubd*) ok "调用了 systemctl enable" ;; *) bad "没 enable：$(tr '\n' '|' < "$SYSCCTL_LOG")" ;; esac
+  case "$(cat "$SYSCCTL_LOG")" in *restart\ satnet-stubd*) ok "调用了 systemctl restart" ;; *) bad "没 restart：$(tr '\n' '|' < "$SYSCCTL_LOG")" ;; esac
+  MODE="$(stat -c '%a' /etc/stubd/config.toml)"; OWNER="$(stat -c '%U:%G' /etc/stubd/config.toml)"
+  [ "$MODE" = "640" ] && ok "配置权限 640" || bad "配置权限应 640，实际 $MODE"
+  [ "$OWNER" = "root:stubd" ] && ok "配置属主 root:stubd" || bad "配置属主应 root:stubd，实际 $OWNER"
+  SYSCFG_SEC="$(cfg_get link_secret /etc/stubd/config.toml)"
+  [ "${#SYSCFG_SEC}" -eq 64 ] && ok "系统级也自动生成了 secret" || bad "系统级 secret 不合规 len=${#SYSCFG_SEC}"
+  case "$(cat "$WORK/systemctl.log")" in *status*) bad "安装脚本不该把服务状态查询当成安装步骤" ;; *) ok "没多余的状态调用" ;; esac
+  t "重装不带 --account：secret 与 account 都原样保留"
+  : > "$SYSCCTL_LOG"
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system 2>&1); CODE=$?
+  code_is 0
+  [ "$(cfg_get link_secret /etc/stubd/config.toml)" = "$SYSCFG_SEC" ] && ok "重装没换 secret" || bad "重装换掉了 secret"
+  [ "$(cfg_get account /etc/stubd/config.toml)" = "sysalice" ] && ok "重装沿用配置文件里的 account" || bad "重装没沿用 account：$(cfg_get account /etc/stubd/config.toml)"
+  t "重装传了别的 --account：停手，不换归属、不动配置"
+  : > "$SYSCCTL_LOG"
+  SYSCFG_BEFORE="$(cat /etc/stubd/config.toml)"
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysbob 2>&1); CODE=$?
+  code_is 2
+  has "换账号但保留旧 link_secret"
+  [ "$(cat /etc/stubd/config.toml)" = "$SYSCFG_BEFORE" ] && ok "系统级配置文件一字未动" || bad "拒绝换归属却改了 /etc/stubd/config.toml"
+  t "配置读不通（假 stubd 失败）→ 不装单元、不 enable"
+  sys_reset
+  : > "$SYSCCTL_LOG"
+  OUT=$(FAKE_STUBD_FAIL=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysalice 2>&1); CODE=$?
+  code_ne 0
+  has "没有注册"
+  absent "/etc/systemd/system/satnet-stubd.service" "systemd 单元（校验失败时）"
+  [ ! -s "$SYSCCTL_LOG" ] && ok "没调用 systemctl（未注册/未 enable/未启动）" || bad "校验失败仍调用了 systemctl：$(tr '\n' '|' < "$SYSCCTL_LOG")"
+  t "enable 失败：撤掉刚装的单元、退出非零（不留半配成的自启）"
+  sys_reset
+  : > "$SYSCCTL_LOG"
+  OUT=$(FAIL_ENABLE=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysalice 2>&1); CODE=$?
+  code_ne 0
+  has "systemctl enable 失败"
+  absent "/etc/systemd/system/satnet-stubd.service" "systemd 单元（enable 失败后要撤掉）"
+  exists "/usr/local/bin/stubd" "二进制留着（断的是服务注册，不是落盘）"
+  exists "/etc/stubd/config.toml" "配置留着（身份没被动过，secret 还在）"
+  t "服务起不来：先 disable 再撤单元，退出非零（不进 RestartSec 循环）"
+  sys_reset
+  : > "$SYSCCTL_LOG"
+  OUT=$(FAIL_START=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysalice 2>&1); CODE=$?
+  code_ne 0
+  has "已 disable 并撤掉单元"
+  absent "/etc/systemd/system/satnet-stubd.service" "systemd 单元（起不来后要撤掉）"
+  exists "/etc/stubd/config.toml" "配置留着（备份没丢）"
+  case "$(cat "$SYSCCTL_LOG")" in *disable\ satnet-stubd*) ok "调用了 systemctl disable" ;; *) bad "没 disable：$(tr '\n' '|' < "$SYSCCTL_LOG")" ;; esac
+  t "没有跑着的 systemd：单元就位但不 enable，并给出可执行的前台命令"
+  sys_reset
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then
+    # have_systemd 的判据就是 /run/systemd/system；只有我们自己建的那个才敢撤掉，
+    # 真跑着 systemd 的机器上不动它（宁可 SKIP，不去动别人的运行时目录）。
+    rmdir /run/systemd/system
+    : > "$SYSCCTL_LOG"
+    OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --account sysalice 2>&1); CODE=$?
+    code_ne 0
+    has "没有跑着的 systemd"
+    has "/usr/local/bin/stubd --config /etc/stubd/config.toml"
+    [ ! -s "$SYSCCTL_LOG" ] && ok "没有 systemd 时不硬调 systemctl（避免装到一半卡死）" || bad "不该调用 systemctl：$(tr '\n' '|' < "$SYSCCTL_LOG")"
+    mkdir -p /run/systemd/system   # 复原给后面的用例；退出时由 cleanup_end 撤掉
+  else
+    skip "没有 systemd 的分支" "这台机器真跑着 systemd，不能撤 /run/systemd/system"
+  fi
+  sys_reset
+else
+  skip "--system 全组（enable/restart、权限 640、重装保留、校验失败不注册）" "需要 root"
+fi
+
+echo "== 5. 用户级不塞后台进程；--help 覆盖整段头部"
+t "用户级安装：不注册服务，只给可执行的启动命令"
+home_reset
+run_user --account alice
+code_is 0
+has "没有注册任何服务"
+has "$BIN_USER --config $CFG_USER"
+has "也没有偷偷起后台进程"
+hasnt "already running" "输出里没有「已在运行」这类误导"
+[ ! -s "$SYSCCTL_LOG" ] && ok "用户级没调用 systemctl" || bad "用户级不该调 systemctl"
+t "--help：整段头部注释都在，且不把代码行漏出来"
+OUT=$(sh "$PKG/install.sh" --help 2>&1); CODE=$?
+code_is 0
+has "两个参数的来源"
+has "/etc/stubd/config.toml"
+has "LaunchDaemon"
+has "退出码"  # 帮助里就把 1/2 两个码讲清楚，脚本外的人不必读源码
+has "未知参数"
+hasnt "set -eu" "帮助没有截到代码行"
+t "同一个包用 bash 跑也能过（脚本只声明 #!/bin/sh）"
+home_reset
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" bash "$PKG/install.sh" --account alice 2>&1); CODE=$?
+code_is 0
+exists "$CFG_USER" "bash 下也写出了配置"
+
+echo "== 6. 静态审阅：macOS 与 Windows 这两条路径本机跑不了，只能读代码核对"
+# 诚实边界：这台 Linux 机器上没有 launchd，也没有 pwsh。所以下面这两组是 grep 级别的
+# 核对（规则有没有写、顺序对不对），不是实机跑过，也不是 PowerShell AST 解析。
+# 有 pwsh 的机器上会顺手做一次语法解析；没有就明确 SKIP，不假称跑过。
+PS1="$ROOT/packaging/windows/install-service.ps1"
+line_of() { grep -nF -m1 -- "$1" "$2" | cut -d: -f1; }
+before() {
+  _a="$(line_of "$1" "$3")"; _b="$(line_of "$2" "$3")"
+  if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -lt "$_b" ]; then ok "$4（行 $_a 在行 $_b 之前）"
+  else bad "$4（找不到或顺序不对：'$1'=$_a '$2'=$_b）"; fi
+}
+has_in() { grep -qF -- "$2" "$1" && ok "$3 含「$2」" || bad "$3 应含「$2」"; }
+hasnt_in() { grep -qF -- "$2" "$1" && bad "$3 不该含「$2」" || ok "$3 不含「$2」"; }
+
+t "install-service.ps1：身份规则与 install.sh 同口径"
+has_in "$PS1" '$PlaceholderAccounts -contains $Account' "ps1"
+has_in "$PS1" '$PlaceholderSecrets -contains $Secret' "ps1"
+hasnt_in "$PS1" "your |replace" "ps1（旧的子串误判已去掉）"
+has_in "$PS1" "Missing account" "ps1"
+has_in "$PS1" "缺 account" "ps1"
+has_in "$PS1" "https://x.ei.ac.cn" "ps1"
+has_in "$PS1" "RandomNumberGenerator" "ps1"
+hasnt_in "$PS1" "New-Guid" "ps1（不用 GUID/时间戳当随机源）"
+# Windows PowerShell 5.1（.NET Framework）上必须有可用的强随机源：Fill 是 .NET Core /
+# PS7 才有的 API，5.1 上调它会直接报错 —— 缺 -Secret 的用户就会装不上。
+has_in "$PS1" "RandomNumberGenerator]::Create(" "ps1（5.1 也有的 API）"
+has_in "$PS1" ".GetBytes(" "ps1（配合 Create 取字节）"
+has_in "$PS1" ".Dispose()" "ps1（RNG 要释放）"
+hasnt_in "$PS1" "RandomNumberGenerator]::Fill" "ps1（Fill 在 5.1 上不存在）"
+has_in "$PS1" 'Move-Item -Force -Path $tmp' "ps1（配置原子写）"
+has_in "$PS1" "function FailValue"   "值不合法走独立的一条路（不是笼统 Fail）"
+has_in "$PS1" "exit 2"                "退出码 2 写死在脚本里：Write-Error 在 -File 调用下不保证退出码"
+has_in "$PS1" "exit 1"                "身份没凑齐走 exit 1，和 install.sh 对齐"
+has_in "$SRC_INSTALL" "launchctl print system/com.satnet.stubd" "macOS：问 launchd 到底装载了没有（bootstrap / load 的返回码不可信）"
+before "launchctl print system/com.satnet.stubd" "已让 launchd 常驻" "$SRC_INSTALL" "macOS：先确认装载再说成功（本机是 Linux，这条只能静态核对）"
+has_in "$SRC_INSTALL" "systemctl disable satnet-stubd" "Linux：起不来先 disable，不进 RestartSec 循环"
+has_in "$PS1" "link_secret 太短" "ps1（过短不静默换）"
+has_in "$PS1" "brand-new node" "ps1（生成后把语义讲清楚）"
+has_in "$PS1" 'Set-TomlValue "center_url"' "ps1（键名跟 config.rs 一致）"
+t "install-service.ps1：校验在写文件 / 注册任务 / 启动之前"
+before "Missing account" 'New-Item -ItemType Directory -Force -Path $InstallDir' "$PS1" "缺 account 的退出在动安装目录之前"
+before 'link_secret 太短' 'icacls $InstallDir' "$PS1" "secret 校验在改 ACL 之前"
+before '--print-paths' "Register-ScheduledTask" "$PS1" "配置校验在注册计划任务之前"
+before "Register-ScheduledTask" "Start-ScheduledTask" "$PS1" "注册之后才起跑"
+if command -v pwsh >/dev/null 2>&1; then
+  if pwsh -NoProfile -Command '$t=[System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$e); if($e){$e|ForEach-Object{$_.ToString()};exit 1}' "$PS1" 2>/dev/null; then
+    ok "pwsh 语法解析通过"
+  else
+    bad "pwsh 语法解析失败"
+  fi
+else
+  skip "install-service.ps1 的 PowerShell 语法解析" "这台机器没有 pwsh；只做了上面的 grep 级核对，没执行过脚本"
+fi
+
+t "install.sh 的 macOS 分支：launchd 常驻 + quarantine 处理都还在"
+# 用的就是前面那一路一直在测的同一份脚本：Linux 与 macOS 共用 packaging/linux/install.sh
+has_in "$SRC_INSTALL" 'com.apple.quarantine' "install.sh（清隔离位的处理没被删）"
+[ "$(grep -c 'xattr -d com.apple.quarantine' "$SRC_INSTALL")" -ge 2 ] && ok "解包后的与装到 /usr/local/bin 的都被清隔离位" || bad "只清了一处隔离位（launchd 起的那份没清）"
+has_in "$SRC_INSTALL" "launchctl bootstrap system" "install.sh"
+has_in "$SRC_INSTALL" "launchctl kickstart -k" "install.sh（改完配置立刻起，不用等重启）"
+has_in "$SRC_INSTALL" "launchctl bootout system/com.satnet.stubd" "install.sh（--uninstall 走新键）"
+has_in "$SRC_INSTALL" 'elif [ "$SYSTEM" = "1" ] && [ -f "$UNIT" ]' "install.sh（Darwin 分支在前且互斥：macOS 不会去装 systemd 单元）"
+before "launchctl bootstrap system" "systemctl enable satnet-stubd" "$SRC_INSTALL" "起常驻时 macOS 走 launchd，Linux 才走 systemctl"
+has_in "$SRC_INSTALL" "前台试跑" "install.sh（非 system 模式给出可执行的前台命令，不塞后台进程）"
+t "没有真机 macOS：只核对脚本，不声称跑过 launchd"
+skip "macOS 实机（launchctl bootstrap / Gatekeeper 拦截 / ad-hoc 签名事实）" "这台 Linux 上没有 launchd，也没有 Mach-O 可跑"
+
+printf '\n通过 %d，失败 %d，跳过 %d\n' "$PASS" "$FAIL" "$SKIP"
+[ "$FAIL" = "0" ] || exit 1

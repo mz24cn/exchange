@@ -1,12 +1,20 @@
 # stubd 本地供给桩 —— 配置示例
 #
-# 放置位置（任选其一，或用 --config / STUB_CONFIG 指定）：
-#   Linux / macOS : ~/.config/stubd/config.toml
-#   deb 包安装后   : /etc/stubd/config.toml
-#   Windows       : %APPDATA%\stubd\config.toml
+# 配置文件放哪儿（别猜，跑一下 `stubd --print-paths`：第一行把真正生效的那条连来源打出来）
+#   指路径   : --config <文件>，或环境变量 STUB_CONFIG
+#   不指路径 : $STUB_CONFIG_DIR（没设看 $XDG_CONFIG_HOME，再退到 ~/.config）下的 stubd/config.toml，
+#              同目录再试 config.json；Windows 再试 %USERPROFILE%\.satnet\config.json；
+#              都没有才落到当前目录的 config.json
+#   装成服务时路径是钉死的：systemd 单元与 macOS LaunchDaemon → /etc/stubd/config.toml
+#              （root:stubd 0640：服务用户读得到，别人读不到）；
+#              Windows 计划任务 → %ProgramData%\satnet\config.toml
+#   状态目录 : $STUB_STATE_DIR → $XDG_STATE_HOME（或 ~/.local/share）下的 stubd；
+#              Windows 走 %LOCALAPPDATA%\stubd 或 %APPDATA%\stubd。装成服务时同样被钉死，
+#              换运行账号（比如把计划任务改成 SYSTEM 跑）不会把这台机器的身份搬走
 #
 # 优先级：命令行参数 > 环境变量 > 本文件 > 默认值
-# 改完配置要重启进程（systemctl restart satnet-stubd）才生效。
+# 改完配置要重启进程才生效：systemctl restart satnet-stubd；
+# macOS 用 launchctl kickstart -k system/com.satnet.stubd；Windows 重启那个计划任务。
 
 # ---- 连到哪个中心 ---------------------------------------------------------
 # 不填就用这个包里烘好的出厂默认中心（公开版 = wss://x.ei.ac.cn/satnet/tunnel）。
@@ -24,11 +32,23 @@
 # 注意：这不是你调用模型时用的那个 key。那是中心的令牌（sk-xxx），只在「消费」
 #       别人算力时用；link_secret 是「供给」方向的凭证，两者别混。
 # 至少 16 字符；轮换后旧令牌立刻失效（中心会关闭该节点的隧道）。
+# 用安装器的话这行不用填：install.sh / install-service.ps1 看到它是空的、或整串正好等于上面那句占位原文，
+# 就用系统的密码学随机源生成一个 64 位十六进制写进配置，并且不打印明文（要确认自己 cat 这个文件）。
+# 已经有合法值的不会被换掉：重装、改 account、改 center 都不会动它 —— 换 secret 等于换一台节点，
+# 旧渠道、历史结算、健康记录虽然还在中心，但不再和这台机器关联（中心不删，只是接不上）。
+# 占位只按「整串精确相等」判定：你自己填的 secret 里出现 replace / 请替换 完全合法，不会被误判换掉。
+# 反过来，显式传进来但太短（<16 字符）或带引号、控制字符的值，安装器直接报错退出，不会「顺手换一个」。
+# 管理员在中心侧对同一个节点 rotate（POST /api/provider/nodes/<id>/rotate）是另一回事：
+# 节点本身保留、只是换令牌 —— 那种情况把新令牌用 --secret <新令牌> 传进来就行。
 link_secret = "请替换成中心发给你的节点令牌"
 
 # ---- 这台机器属于谁 -------------------------------------------------------
 # 供应者账号名 = 中心里的用户名。这台机器服务产生的收益进这个账号。
 # 该填：不填时中心会把机器记到默认户头（管理员配的 node_owner），收益进错账号。
+# 用安装器的话不用改这个文件：install.sh --account <名字> / install-service.ps1 -Account <名字> 会写进来。
+# 两边都不替你填默认账号：命令行没给、配置里也没有（或者还是上面那句占位原文）就报错退出，
+# 而且是在写配置、注册服务、enable、启动之前退出 —— 半套身份装上去，中心只会在日志里回一串 401，很难查。
+# 已经配好的机器上这行本身就是有效值：重跑安装器不会改它，CLI 传新的则以 CLI 为准并写回文件。
 account = "你的中心用户名"
 
 # 展示名（可选）：中心侧的渠道名/节点名会带上它，多台机器好区分。

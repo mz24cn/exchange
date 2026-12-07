@@ -1,68 +1,203 @@
 # 把 stubd 装成 Windows 开机常驻（计划任务实现，不依赖第三方服务包装器）。
 #
-#   .\install-service.ps1 -Secret <节点令牌> -Account <供应者账号名>
-#   中心地址默认从 stubd.exe 里烘的值取（公开版 wss://x.ei.ac.cn/satnet/tunnel）。
-#   可选：-Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
-#         -InstallDir C:\ProgramData\satnet
-#         -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
+#   .\install-service.ps1 -Account <your center username>
+#   最常用就这一个参数。-Secret 省略时现场生成一个 link_secret 写进配置（不打印明文）；
+#   已经有合法值的不会被动过。中心地址默认取 stubd.exe 里烘的值（公开版 wss://x.ei.ac.cn/satnet/tunnel）。
+#   可选：-Secret <管理员 rotate 后给你的新令牌>
+#         -Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
+#         -InstallDir C:\ProgramData\satnet  -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
 #
-# 两个坑直接写进实现里：
+# 装到哪里、配置读哪里：
+#   可执行文件  $InstallDir\stubd.exe（默认 C:\ProgramData\satnet）
+#   配置        $InstallDir\config.toml（计划任务用 --config 写死这个路径，
+#               并设 STUB_CONFIG_DIR / STUB_STATE_DIR，换 RunAsUser 也不会把身份搬走）
+#   状态 / 日志 $InstallDir\state、$InstallDir\logs\stubd.log
+#   不带参数再跑一次是安全的：只换二进制、把参数写回原配置，已有 link_secret 保留。
+#
+# 三个坑直接写进实现里：
 #   1) 计划任务必须设 WorkingDirectory，否则配置（含 link_secret）与账本落到别处，
 #      重启后中心把它当新节点，渠道与历史结算断链；
-#   2) 配置里含节点令牌，ACL 收紧到当前用户 + SYSTEM。
+#   2) 配置里含节点令牌，ACL 收紧到当前用户 + SYSTEM；
+#   3) account / link_secret 没凑齐之前，不写文件、不改 ACL、不注册任务、不启动 ——
+#      半套参数装上去，中心只会在日志里回一串 401，很难查。
 param(
     # 中心地址。留空 = 用 stubd.exe 里烘的出厂默认中心；自建中心/测试环境才传。
     [string]$Center = "",
-    [Parameter(Mandatory = $true)][string]$Secret,
-    # 供应者账号名：中心按它认定这台机器的收益归属，留空会被记到默认户头
-    [Parameter(Mandatory = $true)][string]$Account,
-    [string]$EngineBase = "http://127.0.0.1:11434",
+    [string]$Secret = "",
+    # 供应商账号名 = 中心里的用户名：中心按它认定这台机器的收益归属。留空且不传 = 报错，
+    # 不静默填默认账号（填错/不填的收益会进管理员配的 node_owner 户头）。
+    [string]$Account = "",
+    [string]$EngineBase = "",
     [string]$InstallDir = "$env:ProgramData\satnet",
     [string]$RunAsUser = "$env:USERDOMAIN\$env:USERNAME",
     [string]$TaskName = "satnet-stubd"
 )
 $ErrorActionPreference = "Stop"
 
+# 中心站点：缺参数时把人指到这儿，别让他在终端里猜下一步。
+$CenterWeb = "https://x.ei.ac.cn"
+# 示例配置 / 文档里出现过的占位串，只按「整串精确相等」判定。
+# 绝不能用「含 请替换 / your / replace 之类子串」这种模糊判断：account 可以是任意用户名，
+# 用户手填的随机 secret 里出现 replace 完全合法 —— 误判会把好好的一台机器换成新节点。
+$PlaceholderAccounts = @("你的中心用户名", "<your center username>", "your center username", "<中心账号名>", "中心账号名")
+$PlaceholderSecrets  = @("请替换成中心发给你的节点令牌", "<link_secret>", "<你的 link_secret>", "<从中心拿 link_secret>", "link_secret")
+# link_secret 最短 16 字节（中心发的是 32 字节 = 十六进制 64 字符）。这个下限同时是
+# 「密钥太短会拖低握手性能」那条产品约束，不是随手取的。
+$SecretMinChars = 16
+
+# 退出码和 install.sh 对齐，调用方（和 CI）拿到的是确定的非零码，不靠 Write-Error 的默认行为：
+#   1  身份没凑齐（缺 account，或随机源生成不出 secret）：什么都没写、没注册、没启动；
+#   2  传进来的值本身不可用（太短、带双引号/反斜杠/控制字符、未知参数）：同样什么都没动。
+function Fail([string]$Message) {
+    [Console]::Error.WriteLine("[err] $Message")
+    exit 1
+}
+
+function FailValue([string]$Message) {
+    [Console]::Error.WriteLine("[err] $Message")
+    exit 2
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal] `
     [Security.Principal.WindowsIdentity]::GetCurrent()
     ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Error "需要管理员权限（计划任务在开机时以其他用户身份运行）。请用管理员 PowerShell 重跑。"
+    Fail "需要管理员权限（计划任务在开机时以其他用户身份运行）。请用管理员 PowerShell 重跑。"
 }
 
 $exe = Join-Path $PSScriptRoot "bin\stubd.exe"
 if (-not (Test-Path $exe)) { $exe = Join-Path $PSScriptRoot "stubd.exe" }
-if (-not (Test-Path $exe)) { Write-Error "找不到 stubd.exe（在解压目录里运行本脚本）" }
-
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item $exe (Join-Path $InstallDir "stubd.exe") -Force
+if (-not (Test-Path $exe)) { Fail "找不到 stubd.exe（在解压目录里运行本脚本）" }
 
 $cfg = Join-Path $InstallDir "config.toml"
-if (-not (Test-Path $cfg)) {
-    $cfgLines = [System.Collections.Generic.List[string]]::new()
-    # 不写 center_url 就用 stubd.exe 里烘的出厂默认中心；想改就取消注释。
-    if ($Center) {
-        $cfgLines.Add('center_url = "' + $Center + '"')
-    }
-    else {
-        $cfgLines.Add('#center_url = "wss://x.ei.ac.cn/satnet/tunnel"')
-    }
-    $cfgLines.Add('link_secret = "' + $Secret + '"')
-    $cfgLines.Add('account = "' + $Account + '"')
-    $cfgLines.Add('engine = "auto"')
-    $cfgLines.Add('engine_base = "' + $EngineBase + '"')
-    $cfgLines.Add('max_concurrency = 2')
-    # Windows PowerShell 的 Set-Content -Encoding UTF8 会写 BOM，而 TOML 解析器会把
-    # BOM 当成键名的一部分，桩直接起不来。这里显式写无 BOM 的 UTF-8。
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($cfg, (($cfgLines -join "`r`n") + "`r`n"), $utf8NoBom)
-    Write-Host "已生成配置 $cfg（请核对 engine_base）"
-    if (-not $Center) { Write-Host "  中心：用 stubd.exe 内烘的默认值；要换就在 config.toml 加 center_url" }
-} else {
-    Write-Host "已存在配置 $cfg，未覆盖"
+$example = Join-Path $PSScriptRoot "etc\stubd\config.example.toml"
+$cfgText = ""
+$SeededFromExample = $false
+if (Test-Path $cfg) {
+    $cfgText = [System.IO.File]::ReadAllText($cfg)
+} elseif (Test-Path $example) {
+    # 第一次装：从随包的示例配置起步，用户手里就有一份带注释的完整模板
+    # （engine / engine_base / max_concurrency 都在），而不是只被塞进两个身份键。
+    # 注意只是读进内存，落盘在下面的原子写里，一次完成。
+    $cfgText = [System.IO.File]::ReadAllText($example)
+    $SeededFromExample = $true
 }
-# 令牌只给当前用户和 SYSTEM
-icacls $cfg /inheritance:r /grant "SYSTEM:F" "$RunAsUser:F" | Out-Null
+function Read-TomlValue([string]$Key) {
+    $match = [regex]::Match($cfgText, ('(?m)^\s*' + $Key + '\s*=\s*["' + "'" + ']([^"' + "'" + ']*)["' + "'" + ']'))
+    if ($match.Success) { return $match.Groups[1].Value }
+    return ""
+}
+
+# ---------- 1) 先把身份凑齐：account + link_secret（此时还没写任何文件）----------
+$AccountSource = "命令行"
+if (-not $Account) {
+    $Account = Read-TomlValue "account"
+    if ($Account) { $AccountSource = "已有配置" }
+}
+if ($PlaceholderAccounts -contains $Account) {
+    # 示例配置里那句「你的中心用户名」不是账号；照它装上去中心只会 401。
+    $Account = ""
+}
+if ([string]::IsNullOrWhiteSpace($Account)) {
+    [Console]::Error.WriteLine("[err] 缺 account —— 这是你在中心 $CenterWeb 的账号名，安装器不会替你填一个默认账号。")
+    [Console]::Error.WriteLine("      先在 $CenterWeb 登录或注册一个中心用户，再重跑（参数齐了才会注册任务）：")
+    [Console]::Error.WriteLine("          .\install-service.ps1 -Account <your center username>")
+    [Console]::Error.WriteLine("      已经配好的机器不用担心：配置文件里已有的 account 直接算有效。")
+    [Console]::Error.WriteLine("[err] Missing account: it is your account name on the center ($CenterWeb). This installer will")
+    [Console]::Error.WriteLine("      not fall back to a default account. Sign in or register at $CenterWeb, then re-run with")
+    [Console]::Error.WriteLine("      -Account <your center username>.")
+    [Console]::Error.WriteLine("      Nothing was written, registered or started (exit code is non-zero).")
+    exit 1
+}
+if ($Account -match '["\\\x00-\x1f\x7f]') { FailValue "account 不能含双引号、反斜杠或控制字符（当前值会写坏 $cfg）" }
+
+$SecretSource = "命令行"
+$Generated = $false
+if (-not $Secret) {
+    $Secret = Read-TomlValue "link_secret"
+    if ($PlaceholderSecrets -contains $Secret) {
+        $Secret = ""       # 示例配置里的占位令牌 = 等于没填，下面现场生成
+    } elseif ($Secret) {
+        $SecretSource = "已有配置"
+    }
+}
+if (-not $Secret) {
+    # 密码学随机源：RNGCryptoServiceProvider（操作系统 CSPRNG），不取时间戳 / GUID 前缀。
+    # 刻意用 Create() + GetBytes() + Dispose()，不用 RandomNumberGenerator.Fill：
+    # Fill 只有 .NET Core / PowerShell 7 才有，Windows PowerShell 5.1（.NET Framework）
+    # 上根本没有这个方法 —— 而 5.1 恰恰是多数 Windows 机器默认装着的那一个。
+    # 兼容范围：Windows PowerShell 5.1 / .NET Framework 4.x 起，PowerShell 7 同样可用。
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $Secret = ([BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
+    $SecretSource = "本机生成"
+    $Generated = $true
+}
+# 显式给过短 / 带引号 / 带控制字符的值：报错退出，绝不「顺手换一个」。
+# 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
+if ($Secret.Length -lt $SecretMinChars) {
+    FailValue "link_secret 太短（当前 $($Secret.Length) 个字符，至少 $SecretMinChars；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 -Secret <新令牌> 传进来。"
+}
+foreach ($value in @($Account, $Secret, $Center, $EngineBase)) {
+    if ($value -match '["\\\x00-\x1f\x7f]') { FailValue "配置值不能含双引号、反斜杠或控制字符（会写坏 $cfg）" }
+}
+if ($Secret -notmatch '^[0-9a-fA-F]+$') {
+    Write-Warning "link_secret 不是纯十六进制：中心发的是 32 字节的十六进制串。带其它字符多半是粘贴时串了字符 —— 能装，但中心可能不认。"
+}
+
+function Set-TomlValue([string]$Key, [string]$Value) {
+    $line = $Key + ' = "' + $Value + '"'
+    $pattern = '(?m)^\s*#?\s*' + $Key + '\s*=.*$'
+    if ([regex]::IsMatch($script:cfgText, $pattern)) {
+        $script:cfgText = [regex]::Replace($script:cfgText, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $line })
+    } else { $script:cfgText += "`r`n" + $line + "`r`n" }
+}
+Set-TomlValue "account" $Account
+Set-TomlValue "link_secret" $Secret
+if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
+if ($EngineBase) { Set-TomlValue "engine_base" $EngineBase }
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+# 先收紧目录 ACL，再写凭据或开机启动文件。
+icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "${RunAsUser}:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "无法保护安装目录（icacls 失败）。" }
+Copy-Item $exe (Join-Path $InstallDir "stubd.exe") -Force
+# 原子写：先落同目录 .tmp 再 Move（同卷 rename）。中途被杀不会留下半截配置，
+# 而半截配置等于丢令牌 = 丢这台机器在中心的身份。
+$tmp = "$cfg.tmp"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+try {
+    [System.IO.File]::WriteAllText($tmp, $cfgText, $utf8NoBom)
+    Move-Item -Force -Path $tmp -Destination $cfg
+} catch {
+    Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+    Fail "写配置失败：$($_.Exception.Message)（原配置未改动）"
+}
+icacls $cfg /inheritance:r /grant:r "SYSTEM:F" "${RunAsUser}:F" "BUILTIN\Administrators:F" | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "无法保护配置文件（icacls 失败）。" }
+$ConfigOrigin = if ($SeededFromExample) { "配置由随包示例生成" } else { "沿用已有配置" }
+Write-Host "身份参数已写入 $cfg（account 来源：$AccountSource；link_secret 来源：$SecretSource；$ConfigOrigin）"
+
+# 用刚装的二进制验一遍配置：两边共用同一份解析器，脚本自己猜一遍校验迟早和真代码分叉。
+# 这里失败就退出：仍然没有注册计划任务、没有启动。
+& (Join-Path $InstallDir "stubd.exe") --config $cfg --print-paths | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "配置写完了但 stubd.exe 读不通它（见上面它自己的报错）。没有注册计划任务、没有启动。检查 $cfg。" }
+
+if ($Generated) {
+    # 不打印明文：终端回滚缓冲、截图、CI 日志都留得住明文，而这就是一台机器的身份。
+    Write-Host "已现场生成 link_secret 并写入 $cfg（不打印明文；要自己确认就用 notepad $cfg）"
+    Write-Host "link_secret 代表「一个推理引擎」这一个节点的身份，不是这台机器的硬件指纹："
+    Write-Host "  * 本机再生成一个新的 secret，中心就把它当成新节点接入、要重新开渠道；"
+    Write-Host "    旧渠道、历史结算、健康记录不再和这台机器关联（中心不会删它们，只是接不上）。"
+    Write-Host "  * 管理员在中心侧对同一个节点做 rotate 是另一回事：节点本身保留，只是换令牌 ——"
+    Write-Host "    那种情况把新令牌用 -Secret <新令牌> 传进来就行。"
+    Write-Host "A link_secret identifies one inference engine (one node), not this machine's hardware: generating a"
+    Write-Host "different secret locally makes the center see a brand-new node with a brand-new channel, and the old"
+    Write-Host "channel, settlement history and health records are kept on the center but are no longer linked to this"
+    Write-Host "machine (they are not deleted). An admin rotating the token of the same node keeps the node itself."
+    Write-Host "备份 = 备份 $InstallDir（配置里含令牌），别弄丢。"
+}
 
 $state = Join-Path $InstallDir "state"
 $logDir = Join-Path $InstallDir "logs"
@@ -72,7 +207,7 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 # 计划任务既不能直接设环境变量，也不会把 stdout 留给用户看。用一个启动小脚本：
 #   1) 把身份目录钉死在 $InstallDir —— 换 RunAsUser（当前用户 → SYSTEM）时
 #      配置（含 link_secret）与账本不会跟着账号搬到另一个 AppData，中心侧不会把这台机器当成新的；
-#   2) 日志落到 logs\stubd.log，出问题时有东西可看。
+#   2) 日志落到 logs\stubd.log，出问题时有的看。
 $runner = Join-Path $InstallDir "run-stubd.cmd"
 @(
     '@echo off',
@@ -97,7 +232,7 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
 Start-ScheduledTask -TaskName $TaskName
 
 Write-Host ""
-Write-Host "已注册计划任务 $TaskName（开机自启、失败 1 分钟后重试）"
+Write-Host "已注册计划任务 $TaskName（开机自启、失败 1 分钟后重试），并已立刻起跑一次"
 Write-Host "检查： Get-ScheduledTaskInfo -TaskName $TaskName"
 Write-Host "停止： .\uninstall-service.ps1"
 Write-Host "注意： 状态目录已钉死为 $InstallDir\state（本地留底账本），日志在 $logDir\stubd.log"

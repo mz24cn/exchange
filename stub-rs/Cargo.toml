@@ -17,6 +17,10 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+# rustls 必须显式带一个加密后端：tokio-tungstenite 的 rustls-tls-webpki-roots 只开了 std，
+# 一个 provider 都没有时 ClientConfig::builder() 直接 panic（0.1.0 的包连 wss 就是这个现象）。
+# 选 ring 不选 aws-lc-rs：后者要 cmake/nasm，交叉编译 arm64 / windows 时是额外的麻烦。
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
 url = "2"
 
 [profile.release]

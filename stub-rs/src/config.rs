@@ -6,7 +6,24 @@ use std::path::PathBuf;
 /// stubd 的全部可配置项。优先级：CLI 参数 > 环境变量 > 配置文件 > 默认值。
 ///
 /// 配置文件：`--config` 或 `STUB_CONFIG`；按扩展名/内容嗅探支持 TOML 与 JSON。
-/// 默认路径 `~/.config/stubd/config.json`（不存在则忽略）。
+/// 没指路径时按这个顺序找（`--print-paths` 会把真正生效的那条连来源一起打出来）：
+/// 1) `$STUB_CONFIG_DIR`（没设就看 `$XDG_CONFIG_HOME`，再退回 `~/.config`）下的 `stubd/config.toml`，
+///    同目录再试 `stubd/config.json`；
+/// 2) Windows 上再试 `%USERPROFILE%\.satnet\config.json`；
+/// 3) 都没有则用当前目录的 `config.json`。
+/// 状态目录同理：`$STUB_STATE_DIR` → `$XDG_STATE_HOME`（或 `~/.local/share`）→ Windows 的
+/// `%LOCALAPPDATA%`/`%APPDATA%`。装成服务时都不走这套默认：systemd 单元把配置钉在
+/// `/etc/stubd/config.toml`，Windows 计划任务钉在 `%ProgramData%\satnet\config.toml`，
+/// 两边都同时钉死状态目录 —— 换运行账号也不会把节点身份搬走。
+///
+/// 环境变量（与配置文件同走上面那条优先级链）：`STUB_CENTER_URL`、`STUB_LINK_SECRET`、
+/// `STUB_ACCOUNT`、`STUB_NODE_ID`、`STUB_NAME`、`STUB_ENGINE`、`STUB_ENGINE_BASE_URL`、
+/// `STUB_MAX_CONCURRENCY`、`STUB_ENGINE_TIMEOUT_MS`、`STUB_MODEL_ALLOW`/`STUB_MODEL_DENY`/
+/// `STUB_MODEL_ALIAS`、`STUB_GROUP`/`STUB_WEIGHT`/`STUB_PRIORITY`/`STUB_TAGS`/`STUB_DEVICE`/
+/// `STUB_VRAM_MB`、`STUB_COLD_START_MS`、`STUB_SLA_TTFT_MS`、`STUB_LEDGER_PATH`、
+/// `STUB_ADVERTISE_INTERVAL`、`STUB_BODY_CHUNK_BYTES`；中心那三项还认旧名
+/// `SATNET_CENTER_URL`/`SATNET_LINK_SECRET`/`SATNET_ACCOUNT`。装包与排障只用得上
+/// `--config`、`STUB_CONFIG`、`STUB_CONFIG_DIR`、`STUB_STATE_DIR` 和 `--print-paths`。
 #[derive(Parser, Debug)]
 #[command(
     name = "stubd",
@@ -32,10 +49,15 @@ pub struct Cli {
     /// 自建中心/测试环境才需要传，例如 ws://127.0.0.1:3002/satnet/tunnel
     #[arg(long)]
     pub center: Option<String>,
-    /// 与中心约定的 link_secret（>=16 字符；轮换用 POST /api/provider/nodes/:id/rotate）
+    /// 与中心约定的 link_secret（>=16 字符；不传则安装器用系统随机源生成并写进配置，不在终端回显）。
+    /// 一个值代表一个推理引擎：在本机自己换一个新值，中心把它当成全新节点 —— 旧渠道、历史结算、
+    /// 健康记录不再与它关联（并非删除），渠道要重建。给同一台机器上的同一节点换钥匙是另一回事：
+    /// 用中心后台的轮换 POST /api/provider/nodes/:id/rotate，节点、渠道、历史都保留。
     #[arg(long)]
     pub secret: Option<String>,
     /// 供应者账号名（中心里的用户名）：这台机器的收益归它。例 --account prov1
+    /// 这个参数、已有配置文件、环境变量 STUB_ACCOUNT 三处任一处给了就行；三处都没有时
+    /// 安装器报错退出并给出中心网址，不会替你编一个默认账号，也不会先把服务装起来。
     #[arg(long)]
     pub account: Option<String>,
     /// 兼容项（不建议）：中心侧已有的 node_id。新流程只填 account，编号由中心生成
@@ -752,8 +774,32 @@ mod tests {
 
     #[test]
     fn blank_env_values_do_not_count_as_set() {
-        let (_, _, src, fb) = base_dirs_from("windows", &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]));
+        let (_, _, src, fb) =
+            base_dirs_from("windows", &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]));
         assert_eq!(src, "cwd");
         assert!(fb);
+    }
+
+    /// 装包/排障的人只会去读 --help。帮助里必须自己讲清楚：配置文件按什么顺序找、
+    /// 装成服务时被钉在哪、环境变量叫什么名 —— 别让这些只存在于源码注释里。
+    #[test]
+    fn long_help_把配置查找顺序与环境变量名讲全() {
+        use super::Cli;
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        for needle in [
+            "STUB_CONFIG",
+            "STUB_CONFIG_DIR",
+            "STUB_STATE_DIR",
+            "STUB_LINK_SECRET",
+            "STUB_ACCOUNT",
+            "STUB_ENGINE_BASE_URL",
+            "SATNET_LINK_SECRET",
+            "/etc/stubd/config.toml",
+            "%ProgramData%\\satnet\\config.toml",
+            "--print-paths",
+        ] {
+            assert!(help.contains(needle), "帮助里缺 {needle}：\n{help}");
+        }
     }
 }
