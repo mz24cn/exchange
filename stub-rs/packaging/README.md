@@ -35,6 +35,27 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 # 绝不写一份点了才 404 的清单。
 ```
 
+### 发布这一步的四个卡点（0.1.1 这天全踩了一遍）
+
+1. **push 到 main 只出 artifact，不出 release**。要 release 必须打 tag：
+   `git tag v0.1.1 && git push origin v0.1.1`。本地 `build.sh` 出的 `dist/` 不是发布物，
+   只是给中心做镜像的一批字节。
+2. **release job `needs: [linux, macos]`：macos 一红（或排队到被 cancelled），五个包一个都发不出来**。
+   0.1.1 就是这样：linux 绿了，macos job 排队约 20 分钟后被 cancelled，于是 release 干脆不存在。
+   所以「中心里没有 mac 包」通常不是出不了包，而是那一版压根没发布成功。
+3. **改清单前先 `verify.sh`**。`mirror-manifest-to-center.sh` 已把它当前置门禁（优先体检
+   `dist/<ver>`，只有镜像目录时退回镜像目录本身），不过就拒绝改下载链；例外要显式
+   `STUB_SKIP_VERIFY=1`。这一版我就是跳过了它直接改清单，结果同一批包在 CI 上红了两次。
+4. **包是 `go:embed` 进中心二进制的**（`new-api/web/public/satnet-stub-dist/`，由
+   `router/web-router.go` 挂在 `/satnet-stub-dist/`）。换包 = 重编中心二进制 + 重出镜像；
+   往运行中的容器 `docker cp` 一重启就没了。
+
+失败时怎么看日志：Actions 的 runs/jobs/artifacts 三个 REST 接口对匿名请求一律 404（公开仓库
+也一样），开发机上通常只有 SSH key。所以除了 `gh issue` 那条通道，`ci-diag.sh` 会把日志按 job
+推到 `ci-diagnostics-<job>` 分支，`git fetch origin 'refs/heads/ci-diagnostics-*:refs/remotes/origin/*'`
+就能读；再不行就用匿名可读的 `commits/<sha>/check-runs` 与 `/annotations`，至少拿到退出码和行号，
+然后照着在干净 clone 里把 CI 的步骤顺序复跑一遍 —— 0.1.1 那次就是这么定位到 verify.sh 的。
+
 清单里还带一份**出厂默认中心地址**（`default_center_url = wss://x.ei.ac.cn/satnet/tunnel`），
 首页的安装命令就是用它拼的；**清单缺失时首页也回落到同一个地址**，不会给出
 `<wss://your-center/satnet/tunnel>` 这种贴上去必然失败的占位符（自建中心仍自己传
