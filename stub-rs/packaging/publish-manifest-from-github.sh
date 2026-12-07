@@ -7,6 +7,7 @@
 #   STUB_GH_TAG=v0.2.0 ./packaging/publish-manifest-from-github.sh  # 指定 tag
 #   STUB_GH_REPO=you/fork STUB_GH_TAG=v0.2.0 ./packaging/publish-manifest-from-github.sh
 #   STUB_GH_VERIFY_DOWNLOAD=1 ./packaging/publish-manifest-from-github.sh   # 每个包整份下载回来重算 SHA
+#   STUB_GH_FETCH=1 ./packaging/publish-manifest-from-github.sh             # 顺手把 release 的包拉进中心离线镜像
 #
 # 为什么坚持「先有 release 再生成清单」：清单里写一个不存在的链接，比清单缺失更糟
 # —— 首页会渲染出一排点了才 404 的按钮。所以这里对每个 URL 做真实可达性检查，
@@ -29,10 +30,10 @@ DEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
 # 故意不写「<wss://your-center/...>」这种占位符：照抄就连不上，看起来却像能跑。
 CENTER_URL="${STUB_CENTER_URL-wss://x.ei.ac.cn/satnet/tunnel}"
 
-python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" "$CENTER_URL" "$WEB_PUBLIC" <<'PY'
-import hashlib, json, os, re, sys, tempfile, time, urllib.error, urllib.request
+python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" "$CENTER_URL" "$WEB_PUBLIC" "${STUB_GH_FETCH:-0}" <<'PY'
+import hashlib, json, os, re, shutil, sys, tempfile, time, urllib.error, urllib.request
 
-repo, tag, version, dest, verify, center, web_public = sys.argv[1:8]
+repo, tag, version, dest, verify, center, web_public, fetch = sys.argv[1:9]
 base = f"https://github.com/{repo}/releases/download/{tag}/"
 ua = {"User-Agent": "satnet-publish-manifest"}
 
@@ -59,11 +60,24 @@ def total_size(url):
 
 # 校验和文件是这次 release 的权威清单：文件名列表 + 哈希都从它来
 sums_url = base + f"stubd-{version}-SHA256SUMS.txt"
-try:
-    _, raw = get(sums_url)
-except urllib.error.HTTPError as e:
-    sys.exit(f"拿不到校验和文件 {sums_url}（HTTP {e.code}）。"
-             f"要么这个 tag 还没出包，要么文件名不是约定样式，清单不生成。")
+# STUB_GH_OFFLINE_DIR：不联网，清单与哈希都从本地目录读（那里得有 release 的那批包 +
+# stubd-<ver>-SHA256SUMS.txt）。为什么要有这条：GitHub 的下载在某些网络里 curl 能过、
+# python 的 urllib 过不去（代理环境不一样），或者整条路只有 curl 手动重试才拿得动。
+# 这时候用 curl 把包先拉下来，再用这个开关生成清单，比手改 JSON 安全得多。
+offline = os.environ.get("STUB_GH_OFFLINE_DIR", "").strip()
+if offline:
+    sp = os.path.join(offline, f"stubd-{version}-SHA256SUMS.txt")
+    if not os.path.isfile(sp):
+        sys.exit(f"STUB_GH_OFFLINE_DIR={offline} 里没有 stubd-{version}-SHA256SUMS.txt")
+    with open(sp, "rb") as fh:
+        raw = fh.read()
+    print(f"离线模式：清单与哈希来自 {offline}（全程不联网）")
+else:
+    try:
+        _, raw = get(sums_url)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"拿不到校验和文件 {sums_url}（HTTP {e.code}）。"
+                 f"要么这个 tag 还没出包，要么文件名不是约定样式，清单不生成。")
 
 sums = {}
 for line in raw.decode("utf-8").splitlines():
@@ -82,17 +96,31 @@ for f, sha in sorted(sums.items()):
             target = target[: -len(ext)]
             break
     url = base + f
-    size = total_size(url)
-    if size < 0:
-        unreachable.append(f"{f}（HTTP {'不存在' if size == -1 else '不可达'}）")
-        continue
-    if verify == "1":
+    if offline:
+        src = os.path.join(offline, f)
+        if not os.path.isfile(src):
+            unreachable.append(f"{f}（离线目录里没有：{src}）")
+            continue
+        size = os.path.getsize(src)
         h = hashlib.sha256()
-        _, blob = get(url)
-        h.update(blob)
+        with open(src, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
         if h.hexdigest() != sha:
-            sys.exit(f"{f} 下载回来的 SHA-256 与清单不符：{h.hexdigest()} != {sha}")
-        print(f"  重算 SHA 一致: {f}")
+            sys.exit(f"{f} 离线目录里的字节与校验和不符：{h.hexdigest()[:16]}… != {sha[:16]}…")
+        print(f"  重算 SHA 一致（本地字节）: {f}")
+    else:
+        size = total_size(url)
+        if size < 0:
+            unreachable.append(f"{f}（HTTP {'不存在' if size == -1 else '不可达'}）")
+            continue
+        if verify == "1":
+            h = hashlib.sha256()
+            _, blob = get(url)
+            h.update(blob)
+            if h.hexdigest() != sha:
+                sys.exit(f"{f} 下载回来的 SHA-256 与清单不符：{h.hexdigest()} != {sha}")
+            print(f"  重算 SHA 一致: {f}")
     # 文件名里就能取出 target，不依赖任何额外映射表
     artifacts.append({"target": target, "file": f, "sha256": sha, "bytes": size})
 
@@ -126,6 +154,41 @@ with open(dest, "w", encoding="utf-8") as fh:
 # 只会以为「下载坏了」。所以：逐个哈希对上才写新的；对不上就把旧的删掉并报错退出，
 # 绝不留一份错的在那儿。
 mirror = os.path.join(web_public, "satnet-stub-dist")
+
+# STUB_GH_FETCH=1：顺手把 release 的包拉进离线镜像。为什么要脚本做而不是手动 cp：上一轮
+# 镜像里就是「包是手动拷来的、SHA256SUMS.txt 是上一次本地打包留下的」，用户照 README 跑
+# sha256sum -c 全线失败。这里拉一个核一个，核不过不落盘（.part 改名，不留半个文件）。
+if fetch == "1":
+    os.makedirs(mirror, exist_ok=True)
+    for f, sha in sorted(sums.items()):
+        p = os.path.join(mirror, f)
+        if os.path.isfile(p):
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() == sha:
+                print(f"  镜像里已有且哈希一致: {f}")
+                continue
+        tmp = p + ".part"
+        if offline:
+            shutil.copyfile(os.path.join(offline, f), tmp)
+        else:
+            _, blob = get(base + f)
+            with open(tmp, "wb") as fh:
+                fh.write(blob)
+        # 落盘前再核一次哈希：不管来源是 release 还是离线目录，进镜像的一定是核过的字节。
+        h = hashlib.sha256()
+        with open(tmp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha:
+            os.remove(tmp)
+            sys.exit(f"{f} 进镜像前的 SHA 与校验和不符："
+                     f"{h.hexdigest()[:16]}… != {sha[:16]}…，不写入镜像")
+        os.replace(tmp, p)
+        print(f"  已进镜像: {f}（{os.path.getsize(p)} bytes）")
+
 if os.path.isdir(mirror):
     sums_name = f"stubd-{version}-SHA256SUMS.txt"
     bad = []
@@ -148,6 +211,12 @@ if os.path.isdir(mirror):
                  + f"\n  把 release 的包重新拷进 {mirror} 再跑一次。")
     with open(os.path.join(mirror, sums_name), "w", encoding="utf-8") as fh:
         fh.write(raw.decode("utf-8"))
+    # 同一个目录里放两份校验和（旧的无版本名 SHA256SUMS.txt + 带版本名的），早晚会互相对不上；
+    # 首页/测试认的是带版本名那份，旧的删掉。
+    legacy = os.path.join(mirror, "SHA256SUMS.txt")
+    if os.path.isfile(legacy):
+        os.remove(legacy)
+        print(f"  已删除镜像里旧的无版本名 SHA256SUMS.txt（保留 {sums_name}）")
     print(f"  镜像校验和 -> {os.path.join(mirror, sums_name)}（逐字节 = release 的那份）")
 
 print(f"清单 -> {dest}")

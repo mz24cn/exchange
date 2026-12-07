@@ -30,25 +30,31 @@ BASE="${STUB_DOWNLOAD_BASE-https://x.ei.ac.cn/satnet-stub-dist/}"
 # 结果同一批包在 CI 上红了两次（红的原因是门禁自己写错，不是包坏了 —— 但「本地发布不体检」
 # 这个洞是真的：真坏了也一样会静悄悄发出去）。要跳过只能显式 STUB_SKIP_VERIFY=1。
 if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
-  vlog=/tmp/stubd-mirror-verify.log
-  # 体检对象优先是本地 dist/<ver>（那里有 build.sh 写的 MANIFEST.json）；只有镜像目录、
-  # 没有 dist 时退回镜像目录本身 —— verify.sh 要 MANIFEST.json 才能对「清单里的包」和
-  # 「目录里躺着的包」，镜像目录里没有 MANIFEST.json 就如实报错，不静默放过去。
-  vdist="$ROOT/dist/$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)"
-  if [ -f "$vdist/MANIFEST.json" ]; then vtarget="$vdist"; else vtarget="$MIRROR"; fi
-  if [ -f "$HERE/verify.sh" ] && [ -f "$vtarget/SHA256SUMS.txt" ]; then
-    if bash "$HERE/verify.sh" "$vtarget" >"$vlog" 2>&1; then
-      echo "产物体检通过（verify.sh $vtarget）：$(grep -c '^  OK' "$vlog") 项，继续改下载链"
-    else
-      echo "体检对象：$vtarget" >&2
-      echo "verify.sh 没过，不改清单（详情 $vlog）" >&2
-      tail -15 "$vlog" >&2
-      exit 1
-    fi
-  else
+  if [ ! -f "$HERE/verify.sh" ]; then
     echo "找不到 $HERE/verify.sh —— 不体检就发布是允许的例外，但要显式 STUB_SKIP_VERIFY=1" >&2
     exit 1
   fi
+  vdist="$ROOT/dist/$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)"
+  # 两处都体检：dist/<ver> 是本地刚打出来的那批（有 MANIFEST.json，能顺便对「清单↔目录」），
+  # 中心镜像是**真正发出去**的那批字节（清单里的哈希就是对着它）。只体检 dist 而发镜像，
+  # 等于对着一份不会发给任何人的字节做体检。
+  targets=""
+  [ -f "$vdist/SHA256SUMS.txt" ] && targets="$vdist"
+  ls "$MIRROR"/stubd-*-SHA256SUMS.txt >/dev/null 2>&1 && targets="$targets $MIRROR"
+  if [ -z "$targets" ]; then
+    echo "没有可体检的对象：既没有 $vdist/SHA256SUMS.txt，也没有 $MIRROR/stubd-*-SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  for t in $targets; do
+    vlog="/tmp/stubd-mirror-verify-$(basename "$t").log"
+    if bash "$HERE/verify.sh" "$t" >"$vlog" 2>&1; then
+      echo "  产物体检通过（$t）：$(grep -c '^  OK' "$vlog") 项"
+    else
+      echo "verify.sh 没过，不改清单：$t（详情 $vlog）" >&2
+      tail -15 "$vlog" >&2
+      exit 1
+    fi
+  done
 fi
 
 if [ -n "$BASE" ] && ! printf '%s' "$BASE" | grep -Eq '^https?://'; then

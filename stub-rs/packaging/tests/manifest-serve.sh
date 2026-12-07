@@ -35,27 +35,35 @@ else
   say_no "清单内容校验: $(head -2 "$TMPD/m.err" | tr '\n' ' ')"
 fi
 
-grep -E '^[a-z]+[-_a-z0-9]+ ' "$TMPD/urls.txt" > "$TMPD/pairs.txt"
-while read -r tgt f; do
-  # GitHub 的匿名下载跳转偶发限流/抖动（curl 会给出 000），重试三次再判定：
-  # 实测同一条 URL 会 200 / 000 / 200 交替出现，一次重试不够稳定。
-  g=000
-  for try in 1 2 3; do
-    g=$(curl -sL -m 30 -o /dev/null -w '%{http_code}' -r 0-0 "https://github.com/mz24cn/exchange/releases/download/v0.1.0/$f")
-    case "$g" in 200|206) break;; esac
-    [ "$try" != 3 ] && sleep 5
-  done
-  l=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -r 0-0 "$BASE/satnet-stub-dist/$f")
-  case "$g" in 200|206) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
-  case "$l" in 200|206) say_ok "中心镜像可达 $tgt ($l)";; *) say_no "中心镜像 $tgt -> $l";; esac
-done < "$TMPD/pairs.txt"
-
-# 离线镜像那份校验和文件：必须取得到，且逐条与清单一致（内网那条路全靠它验包）
+# 版本先取出来：下面既用它拼 GitHub release 的 URL，也用它找镜像里的校验和文件
 ver=$(python3 - <<'PY'
 import json, os
 print(json.load(open(os.path.join(os.environ["TMPD"], "m.json")))["version"])
 PY
 )
+grep -E '^[a-z]+[-_a-z0-9]+ ' "$TMPD/urls.txt" > "$TMPD/pairs.txt"
+while read -r tgt f; do
+  # GitHub 的匿名下载跳转偶发限流/抖动（curl 会给出 000），重试三次再判定：
+  # 实测同一条 URL 会 200 / 000 / 200 交替出现，一次重试不够稳定。
+  g=000
+  # 版本跟着清单走，不写死 v0.1.0：写死之后每发一版，这里都会稳定报「release 资产 404」，
+  # 那看起来像发布坏了，其实是测试自己指着旧版。仓库可用 STUB_GH_REPO 覆盖；
+  # 离线或 GitHub 抖动时用 STUB_SKIP_GH=1 只检中心镜像。
+  if [ "${STUB_SKIP_GH:-0}" = "1" ]; then
+    g=skip
+  else
+    for try in 1 2 3; do
+      g=$(curl -sL -m 30 -o /dev/null -w '%{http_code}' -r 0-0 "https://github.com/${STUB_GH_REPO:-mz24cn/exchange}/releases/download/v${ver}/$f")
+      case "$g" in 200|206) break;; esac
+      [ "$try" != 3 ] && sleep 5
+    done
+  fi
+  l=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -r 0-0 "$BASE/satnet-stub-dist/$f")
+  case "$g" in skip) say_ok "release 资产 $tgt（STUB_SKIP_GH=1 跳过）";; 200|206) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
+  case "$l" in 200|206) say_ok "中心镜像可达 $tgt ($l)";; *) say_no "中心镜像 $tgt -> $l";; esac
+done < "$TMPD/pairs.txt"
+
+# 离线镜像那份校验和文件：必须取得到，且逐条与清单一致（内网那条路全靠它验包）
 scode=$(curl -s -o "$TMPD/sums.txt" -w '%{http_code}' "$BASE/satnet-stub-dist/stubd-$ver-SHA256SUMS.txt")
 if [ "$scode" = 200 ] && python3 - <<'PY'
 import json, os, re

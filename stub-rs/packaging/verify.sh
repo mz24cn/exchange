@@ -19,11 +19,21 @@ note() { printf '  ..   %s\n' "$1"; }
 cd "$OUT"
 
 command -v sha256sum >/dev/null || { echo "缺 sha256sum"; exit 2; }
-if sha256sum -c SHA256SUMS.txt >/dev/null 2>&1; then ok "SHA256SUMS 全部匹配（$(wc -l < SHA256SUMS.txt) 个文件)"; else bad "SHA256SUMS 校验失败"; fi
+# 校验和文件有两个名字：build.sh 在 dist/ 下写 SHA256SUMS.txt；release 与中心镜像里那份带版本号
+# （stubd-<ver>-SHA256SUMS.txt，首页和 packaging/tests/manifest-serve.sh 认的是这个）。体检要能
+# 对着任一份跑，否则「体检一下中心真正发出去的那批包」这件事就做不了。
+SUMS="SHA256SUMS.txt"
+[ -f "$SUMS" ] || SUMS="$(ls stubd-*-SHA256SUMS.txt 2>/dev/null | head -1)"
+if [ -z "$SUMS" ] || [ ! -f "$SUMS" ]; then
+  echo "找不到校验和文件（SHA256SUMS.txt 或 stubd-<ver>-SHA256SUMS.txt）：$OUT"
+  exit 2
+fi
+if sha256sum -c "$SUMS" >/dev/null 2>&1; then ok "$SUMS 全部匹配（$(wc -l < "$SUMS") 个文件)"; else bad "$SUMS 校验失败"; fi
 
 # MANIFEST 与目录里实际躺着的包必须一一对应：否则「首页列出的包」和「能下载的包」
 # 会分叉（上一轮下掉的目标最容易在这露馅）。
-python3 - SHA256SUMS.txt MANIFEST.json > /tmp/manifest-check-$$ <<'PY'
+if [ -f MANIFEST.json ]; then
+python3 - "$SUMS" MANIFEST.json > /tmp/manifest-check-$$ <<'PY'
 import json, sys
 sums = {l.split()[-1] for l in open(sys.argv[1], encoding='utf-8') if l.strip()}
 m = json.load(open(sys.argv[2], encoding='utf-8'))
@@ -39,6 +49,10 @@ else
   bad "MANIFEST 与 SHA256SUMS 不一致: $(grep -v '^MATCH' /tmp/manifest-check-$$ | tr '\n' ' ')"
 fi
 rm -f /tmp/manifest-check-$$
+else
+  note "没有 MANIFEST.json（这是中心镜像目录而不是 dist/）：跳过清单↔目录对账，"
+  note "这一层由 publish-manifest-from-github.sh 的逐包哈希核对兜着（对不上它不写清单）"
+fi
 
 magic() { python3 - "$1" <<'PY'
 import sys
