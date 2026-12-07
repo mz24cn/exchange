@@ -41,13 +41,23 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
    `git tag v0.1.1 && git push origin v0.1.1`。本地 `build.sh` 出的 `dist/` 不是发布物，
    只是给中心做镜像的一批字节。
 2. **release job `needs: [linux, macos]`：macos 一红（或排队到被 cancelled），五个包一个都发不出来**。
-   0.1.1 就是这样：linux 绿了，macos job 排队约 20 分钟后被 cancelled，于是 release 干脆不存在。
+   0.1.1、0.1.2 都是这样：linux 绿了，macos 在 mac runner 队列里排十几分钟后被 GitHub 直接
+   `cancelled`，release 于是 skipped（needs 里有个被 cancel，下游就是 skipped，不是红）。
+   处理办法就一条：**删 tag 重推**（`git push origin :refs/tags/vX && git push origin vX`）——
+   0.1.2 重推后 macos 6 分钟就跑完、release success。排队拥塞是时段问题，不是配置问题。
+   看状态时注意 `commits/<sha>/check-runs` 会把 push-to-main 那次 run 和 tag 那次 run 混在一起：
+   按 run 号分开看，别把 branch run 的 skipped release 当成 tag run 的。
    所以「中心里没有 mac 包」通常不是出不了包，而是那一版压根没发布成功。
-3. **改清单前先 `verify.sh`**。`mirror-manifest-to-center.sh` 已把它当前置门禁（优先体检
-   `dist/<ver>`，只有镜像目录时退回镜像目录本身），不过就拒绝改下载链；例外要显式
-   `STUB_SKIP_VERIFY=1`。这一版我就是跳过了它直接改清单，结果同一批包在 CI 上红了两次。
+3. **改清单前先 `verify.sh`**。`mirror-manifest-to-center.sh` 已把它当前置门禁（体检对象按
+   **清单自己声明的版本**找 `dist/<ver>`，加镜像目录本身），不过就拒绝改下载链；例外要显式
+   `STUB_SKIP_VERIFY=1`。0.1.1 那天我跳过了它直接改清单，同一批包在 CI 上红了两次；
+   0.1.2 反过来被它挡了一次——脚本按 `dist/VERSION` 去体检上次本地构建的 0.1.1，
+   那份不会发出去的旧字节在新闸门下如实报错，把正常的下载链翻转挡在门外。现在按清单版本找。
 4. **包是 `go:embed` 进中心二进制的**（`new-api/web/public/satnet-stub-dist/`，由
-   `router/web-router.go` 挂在 `/satnet-stub-dist/`）。换包 = 重编中心二进制 + 重出镜像；
+   `router/web-router.go` 挂在 `/satnet-stub-dist/`）。但 embed 的是 **`web/dist`**：包是 Vite
+   从 `web/public/` 抄进去的。所以换包 = `cd web && npm run build` → `go build` → 重出镜像，
+   少第一步就会出现「清单是新版、二进制里嵌的还是旧包」（0.1.2 踩过：新二进制里 0.1.2 出现 0 次、
+   0.1.1 还有 22 处）。自检：`grep -c 'stubd-<新ver>-macos-arm64' 二进制` 非 0、旧版本号 0 次。
    往运行中的容器 `docker cp` 一重启就没了。
 
 失败时怎么看日志：Actions 的 runs/jobs/artifacts 三个 REST 接口对匿名请求一律 404（公开仓库
