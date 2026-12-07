@@ -23,8 +23,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     # issues: write 是给「失败时把日志开成 issue」那步用的；step 级 permissions 不合法。
+    # contents: write 是给 ci-diag.sh 用的：日志推到 ci-diagnostics-<job> 分支（见下面的步骤注释）。
+    # 只用于那条分支，构建产物本身仍走 artifact。
     permissions:
-      contents: read
+      contents: write
       issues: write
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +109,11 @@ jobs:
           title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
           ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
           if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
+          # 第二条通道：日志进 git 分支。Actions 的 runs/jobs/artifacts 三个接口对匿名请求
+          # 一律 404（连公开仓库也是），开发机上只有 SSH key —— 上次「CI 红了看不到日志」
+          # 就是这么卡住的，所以 issue 之外再把日志按 job 各推一条分支。
+          STUB_DIAG_JOB="${JOBSLUG}" bash stub-rs/packaging/ci-diag.sh \
+            || echo "推 ci-diagnostics-${JOBSLUG} 失败（多半是 token 没有 contents:write）" >&2
 
       - name: 自检产物（全静态 / SHA256SUMS 一致 / install.sh 行为）
         working-directory: stub-rs
@@ -127,8 +134,9 @@ jobs:
   macos:
     # macos-latest 现在是 arm64 runner：本机出 arm64，同一份 SDK 顺手交叉出 x86_64。
     runs-on: macos-latest
+    # 同 linux：contents: write 只为了把失败日志推到 ci-diagnostics-macos 分支。
     permissions:
-      contents: read
+      contents: write
       issues: write
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +172,8 @@ jobs:
           title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
           ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
           if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
+          STUB_DIAG_JOB="${JOBSLUG}" bash stub-rs/packaging/ci-diag.sh \
+            || echo "推 ci-diagnostics-${JOBSLUG} 失败（多半是 token 没有 contents:write）" >&2
 
       - name: 看包里的 launchd 定义与签名状态
         working-directory: stub-rs
