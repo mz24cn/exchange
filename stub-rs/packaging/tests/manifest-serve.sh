@@ -2,7 +2,7 @@
 # 本地清单闭环校验：
 #  1) 中心服务上的 /satnet-stub-manifest.json 返回 200 且是有效 JSON、含 5 个平台
 #  2) 清单引用的每个包 URL 可达（GitHub release 资产 + 中心自带的离线镜像两条路）
-#  3) 页面上的安装命令用的是出厂中心地址 wss://x.ei.ac.cn/satnet/tunnel，而不是占位符
+#  3) 出厂中心烘在桩包里（首页命令不带 --center 的前提），前端不写死中心地址，也不出现占位符
 TMPD=$(mktemp -d -t manifest-serve.XXXXXX)
 export TMPD
 trap 'rm -rf "$TMPD"' EXIT
@@ -98,12 +98,26 @@ else
   say_no "从中心下载的包重算 SHA-256 与清单不符（$first）"
 fi
 
-rel=$(cd "$WEB" && grep -rl 'x\.ei\.ac\.cn/satnet/tunnel' dist/static/js 2>/dev/null | head -1 | sed 's|^dist||')
-[ -n "$rel" ] && say_ok "本地产物中含出厂中心地址的 chunk: $rel" || say_no "本地产物里找不到出厂中心地址"
-chunk=$(curl -s "$BASE$rel")
-printf '%s' "$chunk" | grep -q 'x\.ei\.ac\.cn/satnet/tunnel' \
-  && say_ok "服务器上同一 chunk 也带 wss://x.ei.ac.cn/satnet/tunnel" || say_no "服务端 chunk 缺中心地址"
-printf '%s' "$chunk" | grep -q '<wss://your-center' && say_no "页面里还有占位中心地址" || say_ok "页面/产物里没有 <wss://your-center 占位符"
+# 中心地址现在只有一个来源：出厂默认烘在桩二进制里（config.rs 的 DEFAULT_CENTER_URL），
+# 清单里的 default_center_url 是给人看的声明，首页命令不带 --center。于是这两条检查换了方向：
+#   1) 刚从中心下载的那个包里，确实烘着出厂中心地址 —— 页面省略 --center 的前提；
+#   2) 前端产物里不再自己写死中心地址 —— 两处各写一遍迟早对不上。
+# （以前这里查的是「首页那个 chunk 带 wss://x.ei.ac.cn/satnet/tunnel」，那是命令块里
+#   每次都拼 --center 的副产品；命令块简化后那条断言就不再是需求了。）
+rm -rf "$TMPD/pkgx"; mkdir -p "$TMPD/pkgx"
+case "$first" in *.zip) unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;; *) tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;; esac
+if grep -arl 'x\.ei\.ac\.cn/satnet/tunnel' "$TMPD/pkgx" >/dev/null 2>&1; then
+  say_ok "下载的包里烘着出厂中心地址（$first），首页可以不带 --center"
+else
+  say_no "下载的包里找不到出厂中心地址（$first）：页面省略 --center 就不成立"
+fi
+hard=$(cd "$WEB" && grep -rl 'x\.ei\.ac\.cn/satnet/tunnel' dist/static/js 2>/dev/null | head -1)
+[ -z "$hard" ] && say_ok "前端产物不写死中心地址（单一来源在桩二进制/清单里）" \
+  || say_no "前端产物里还写死着中心地址：$hard"
+entry=$(curl -s -m 60 "$BASE/" | grep -oE 'static/js/index\.[a-f0-9]+\.js' | head -1)
+echunk=$(curl -s -m 90 "$BASE/$entry")
+printf '%s' "$echunk" | grep -q '<wss://your-center' && say_no "服务端产物里还有占位中心地址" \
+  || say_ok "服务端产物（$entry）里没有 <wss://your-center 占位符"
 
 n=$(wc -l < "$fails" | tr -d ' ')
 printf '\n检查失败: %s\n' "$n"
