@@ -34,7 +34,17 @@ if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
     echo "找不到 $HERE/verify.sh —— 不体检就发布是允许的例外，但要显式 STUB_SKIP_VERIFY=1" >&2
     exit 1
   fi
-  vdist="$ROOT/dist/$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)"
+  # 体检对象按**清单自己声明的版本**找，不是按 dist/VERSION：0.1.2 这次就是被这条坑到的 ——
+  # 清单已是 0.1.2，本地还留着上次构建的 dist/0.1.1，于是脚本去体检 0.1.1（那批包在新闸门下
+  # 如实报错），把一次正常的发布挡在门外。验一份不会发出去的旧字节，本身就没意义。
+  mver=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$MANIFEST")
+  vdist="$ROOT/dist/$mver"
+  if [ ! -f "$vdist/SHA256SUMS.txt" ]; then
+    localv=$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)
+    if [ -n "${localv:-}" ] && [ "$localv" != "$mver" ]; then
+      echo "  ..   本地 dist/$localv 与清单版本 $mver 不一致：那是一次本地构建的遗留，不参与体检"
+    fi
+  fi
   # 两处都体检：dist/<ver> 是本地刚打出来的那批（有 MANIFEST.json，能顺便对「清单↔目录」），
   # 中心镜像是**真正发出去**的那批字节（清单里的哈希就是对着它）。只体检 dist 而发镜像，
   # 等于对着一份不会发给任何人的字节做体检。
@@ -42,7 +52,7 @@ if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
   [ -f "$vdist/SHA256SUMS.txt" ] && targets="$vdist"
   ls "$MIRROR"/stubd-*-SHA256SUMS.txt >/dev/null 2>&1 && targets="$targets $MIRROR"
   if [ -z "$targets" ]; then
-    echo "没有可体检的对象：既没有 $vdist/SHA256SUMS.txt，也没有 $MIRROR/stubd-*-SHA256SUMS.txt" >&2
+    echo "没有可体检的对象：既没有 $vdist/SHA256SUMS.txt，也没有 $MIRROR/stubd-*-SHA256SUMS.txt（清单版本 $mver）" >&2
     exit 1
   fi
   for t in $targets; do
