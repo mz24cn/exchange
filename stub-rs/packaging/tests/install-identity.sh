@@ -513,7 +513,19 @@ fi
 t "install.sh 的 macOS 分支：launchd 常驻 + quarantine 处理都还在"
 # 用的就是前面那一路一直在测的同一份脚本：Linux 与 macOS 共用 packaging/linux/install.sh
 has_in "$SRC_INSTALL" 'com.apple.quarantine' "install.sh（清隔离位的处理没被删）"
-[ "$(grep -c 'xattr -d com.apple.quarantine' "$SRC_INSTALL")" -ge 2 ] && ok "解包后的与装到 /usr/local/bin 的都被清隔离位" || bad "只清了一处隔离位（launchd 起的那份没清）"
+# 光数「清了几处」不够：0.1.1 清了两处，但两处都排在「执行包里的二进制」之后 ——
+# 浏览器下载的包上第一个撞上 Gatekeeper 的是 --print-paths 自检，脚本报的是「读不通配置」，
+# 用户去查 config 什么都查不到。真正的闸门是顺序，不是次数。
+strip=$(grep -n 'xattr.*com\.apple\.quarantine' "$SRC_INSTALL" | head -1 | cut -d: -f1)
+first=$(grep -n '"\$BIN" --' "$SRC_INSTALL" | head -1 | cut -d: -f1)
+if [ -n "${strip:-}" ] && [ -n "${first:-}" ] && [ "$strip" -lt "$first" ]; then
+  ok "清隔离位（第 $strip 行）早于第一次执行包内二进制（第 $first 行）"
+else
+  bad "清隔离位（第 ${strip:-无} 行）没排在第一次执行包内二进制（第 ${first:-无} 行）之前：浏览器下载的包会误报成配置读不通"
+fi
+grep -q 'xattr -d com.apple.quarantine "\$DEST_BIN"' "$SRC_INSTALL" \
+  && ok "装到 DEST_BIN 的那份也清隔离位（launchd 常驻起的是它）" \
+  || bad "装到 DEST_BIN 的那份没清隔离位：launchd 起的进程会被 Gatekeeper 拦"
 has_in "$SRC_INSTALL" "launchctl bootstrap system" "install.sh"
 has_in "$SRC_INSTALL" "launchctl kickstart -k" "install.sh（改完配置立刻起，不用等重启）"
 has_in "$SRC_INSTALL" "launchctl bootout system/com.satnet.stubd" "install.sh（--uninstall 走新键）"

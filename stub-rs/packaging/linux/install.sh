@@ -34,6 +34,9 @@
 #              不算「重新归属」，中心按 token 归属认收益，会直接拒掉。
 #   --secret   中心发的 link_secret（32 字节 = 十六进制 64 个字符）。省略就现场用
 #              密码学随机源生成一个写进配置文件，不打印明文；已有合法值绝不会被换掉。
+#   macOS 怎么拿包：curl -LO <包地址> && tar xzf <包名>，然后 ./install.sh —— 跟 Linux 一样。
+#       命令行下载不带隔离位（com.apple.quarantine），Gatekeeper 不管它；浏览器下载才带。
+#       我们 ad-hoc 签名、不做 Developer ID 签名与公证，这是定下的取舍，不是漏做。
 #   --center   中心隧道地址（wss://…/satnet/tunnel）；公开版就是 wss://x.ei.ac.cn/satnet/tunnel。
 #   --engine-base 推理引擎基址：vllm / ollama / llama_cpp / trtllm / custom，或 http://127.0.0.1:8000。
 set -eu
@@ -47,6 +50,19 @@ EXAMPLE="$HERE/etc/stubd/config.example.toml"
 [ -f "$UNIT" ] || UNIT="$HERE/../systemd/satnet-stubd.service"
 [ -f "$PLIST" ] || PLIST="$HERE/../macos/com.satnet.stubd.plist"
 [ -f "$EXAMPLE" ] || EXAMPLE="$HERE/../config.example.toml"
+
+# macOS：清隔离位必须早于「执行包里的二进制」。0.1.1 里这一步排在后面，于是浏览器下载
+# 那条路上第一个撞上 Gatekeeper 的是下面的 --print-paths 自检，脚本报出来的是「$BIN 读不通
+# 这份配置」—— 用户照着去查 config，查什么都查不出来。隔离位是「下载这个文件的程序」打的：
+# curl / wget / scp 不打，浏览器下载才打（Finder 双击解压还会把它传染给解出来的文件）。
+# 命令行下载这条路上这段什么都不做。
+if [ "$(uname -s)" = "Darwin" ] && [ -f "$BIN" ] && command -v xattr >/dev/null 2>&1; then
+  if xattr -l "$BIN" 2>/dev/null | grep -q '^com\.apple\.quarantine'; then
+    xattr -dr com.apple.quarantine "$HERE" 2>/dev/null || true
+    echo "[i ] 这个包是浏览器下载来的，带 com.apple.quarantine，已清掉（不清 Gatekeeper 会拦住第一次运行）。"
+    echo "[i ] 命令行下载不会有这个位：curl -LO <包地址> && tar xzf <包名>。"
+  fi
+fi
 
 # 中心站点：缺参数时把人指到这儿，别让他在终端里猜下一步。
 CENTER_WEB="https://x.ei.ac.cn"
@@ -425,13 +441,7 @@ if [ -x "$BIN" ]; then
 fi
 
 # ---------------- 5) 装可执行文件与开机常驻 ----------------
-if [ "$(uname -s)" = "Darwin" ]; then
-  # Gatekeeper 只拦「浏览器下载来的、带 com.apple.quarantine 属性的文件」。中心目前
-  # ad-hoc 签名、没走 99 美元的 notarize —— 这是事实，别在脚本或文档里说成已公证：
-  # 首次运行确实会被拦一下，所以这里把隔离位清掉，别让人对着弹窗摸不着头脑。
-  # （只对「从中心下载解包」这条路径有效；自己 cp 一份出去还会被打上隔离位。）
-  command -v xattr >/dev/null 2>&1 && xattr -d com.apple.quarantine "$BIN" 2>/dev/null || true
-fi
+# 包内二进制的隔离位在最开头就清了（那时才轮得到执行它），这里不再重复。
 # 先删再装：直接覆盖正在运行的文件会 ETXTBSY（装一半失败），而重装本来就该是安全的。
 rm -f "$DEST_BIN" 2>/dev/null || true
 if ! install -m 755 "$BIN" "$DEST_BIN"; then

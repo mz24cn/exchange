@@ -148,7 +148,9 @@ runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（
 不是源码问题 —— 源码 `cargo check --target aarch64-apple-darwin` 早就过。
 
 ```sh
-tar xzf stubd-0.1.0-macos-arm64.tar.gz && cd stubd-0.1.0-macos-arm64   # Intel 换 x86_64
+# 跟 Linux 一模一样的三步：下载 → 解包 → 跑同一个 install.sh
+curl -LO https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-macos-arm64.tar.gz   # Intel 换 x86_64
+tar xzf stubd-<ver>-macos-arm64.tar.gz && cd stubd-<ver>-macos-arm64
 sudo ./install.sh --system --account <your center username>
 # --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
@@ -160,11 +162,21 @@ sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制
 签名这一层要说清楚，否则装不上时找不到原因：
 
 - CI 出的是 **ad-hoc 签名**（arm64 由 Apple 的 ld 自动签，x86_64 由 build.sh 补 `codesign --sign -`）。
-  ad-hoc 只保证「在这台机器上能跑」；从浏览器下载会带 quarantine 属性，Gatekeeper 仍可能拦。
-  正式对外分发要 Developer ID 签名 + `notarize`，那一步只能在有 Apple 开发者账号的机器/CI 上做。
-- 遇到 `killed`/`cannot be opened`：`install.sh --system` 已经顺手清了装上那个二进制的
-  quarantine 标记；若是手动跑包里的 `bin/stubd`，先 `xattr -d com.apple.quarantine bin/stubd`，
-  再 `codesign -dv bin/stubd` 确认签名段在不在。
+  签名这一层只解决一件事：这台机器允不允许执行——arm64 macOS 连完全没签名的二进制都不给跑，
+  ad-hoc 就够。`verify.sh` 每次发布都实测 Mach-O 里有没有 `LC_CODE_SIGNATURE`
+  （Linux 上重新打包这类操作能把签名洗掉，光看 CI 日志不算数）。
+- **不做 Developer ID 签名、不做 notarize**：这是定下的取舍，不是漏做，也别在文档里说成已公证。
+  代价只有一条：Gatekeeper 只认「下载这个文件的那个程序」打上的 `com.apple.quarantine` 隔离位——
+  浏览器下载才打，`curl` / `wget` / `scp` 不打；Finder 双击解压还会把它传染给解出来的文件。
+  所以上面那三步用 `curl` 走，Gatekeeper 全程不参与：没有弹窗，没有「无法验证开发者」。
+- 浏览器下载来的包也照样能装：install.sh 在最开头（**执行包里的二进制之前**）就把整棵解包目录的
+  隔离位清掉，并打印一行说明。0.1.1 不是这个顺序——它清在两处、但都排在 `--print-paths` 自检之后，
+  于是第一个撞上 Gatekeeper 的是自检那一步，脚本报的是「`$BIN` 读不通这份配置」，
+  用户照着去查 config 永远查不出东西。0.1.2 起顺序反过来了，`verify.sh` 与
+  `install-identity.sh` 都盯着这个顺序（看行号，不看「清了几处」）。
+  要手动清：`xattr -dr com.apple.quarantine stubd-<ver>-macos-arm64`。
+- 仍想确认签名：`codesign -dv bin/stubd`（会写 `Signature=...`，`Authority` 为空是正常的，
+  ad-hoc 本来没有发行者）。
 - launchd 下环境变量与登录 shell 不同，plist 里已显式设 `HOME` 与 `STUB_STATE_DIR=/var/lib/stubd`；
   不显式设，重启后配置与本地账本会落到工作目录，中心会把它当成另一台节点。
 

@@ -70,6 +70,43 @@ print(mode)
 PY
 }
 
+# Mach-O 架构与代码签名（macOS 上 arm64 二进制没签名根本不给执行；tar 打包也不该把签名洗掉）
+machinfo() { python3 - "$1" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()   # 整份读：签名尾巴在文件末尾，读前 4MB 会把有签名的判成没签名
+magic = struct.unpack_from('<I', d, 0)[0]
+if magic != 0xfeedfacf:
+    print("not-thin-macho:%#x" % magic); raise SystemExit
+cpu, ncmds = struct.unpack_from('<I', d, 4)[0], struct.unpack_from('<I', d, 16)[0]
+# LC_CODE_SIGNATURE 是 0x1d（0x20 是 LC_LAZY_LOAD_DYLIB，写错就把有签名的包判成没签名），
+# 签名 blob 的 magic 按大端存：0xfade0cc0 = CSMAGIC_CODEDIRECTORY（ld 直接给的 ad-hoc 就是它），
+# 0xfaded7cd = CSSUPERBLOB（codesign -s - 之后常见）。别照抄 CSSLOT_* 的槽位号。
+off, sig, kind = 32, False, ""
+for _ in range(ncmds):
+    cmd, size = struct.unpack_from('<II', d, off)
+    if cmd == 0x1d:                                   # LC_CODE_SIGNATURE
+        dataoff, datasize = struct.unpack_from('<II', d, off + 8)
+        if datasize >= 16 and dataoff + 16 <= len(d):
+            magic = struct.unpack_from('>I', d, dataoff)[0]
+            if magic in (0xfade0cc0, 0xfaded7cd):
+                sig = True
+                flags = struct.unpack_from('>I', d, dataoff + 12)[0]
+                if magic == 0xfaded7cd:               # superblob 里再找 code directory
+                    p = dataoff + 8
+                    while p < dataoff + datasize - 8:
+                        m2, l2 = struct.unpack_from('>II', d, p)
+                        if m2 == 0xfade0cc0:
+                            flags = struct.unpack_from('>I', d, p + 12)[0]
+                            break
+                        if l2 < 8: break
+                        p += l2
+                kind = "linker-signed" if flags & 0x08 else ("adhoc" if flags & 0x02 else "signed")
+    if size < 8: break
+    off += size
+print("%#x %s%s" % (cpu, sig and kind or "UNSIGNED", ""))
+PY
+}
+
 # ELF 架构与链接方式（不依赖 binutils：readelf 在最小化构建机上常常没有）
 elfinfo() { python3 - "$1" <<'PY'
 import struct, sys
@@ -113,6 +150,21 @@ for f in stubd-*; do
             || bad "$f 带 PT_INTERP：这种包会挑目标机的 libc 版本"
           ;;
         *windows*) python3 -c "import sys;d=open(sys.argv[1],'rb').read(2);sys.exit(0 if d==b'MZ' else 1)" "$bin/bin/stubd.exe" && ok "$f 是 PE(exe)" || bad "$f 不是 PE" ;;
+        *macos-arm64*|*macos-x86_64*)
+          minfo=$(machinfo "$bin/bin/stubd")
+          want=0x100000c; label=arm64
+          case "$f" in *macos-x86_64*) want=0x1000007; label=x86-64 ;; esac
+          [ "${minfo%% *}" = "$want" ] && ok "$f 架构=$label（Mach-O thin）" || bad "$f 架构不是 $label（macho=$minfo）"
+          # ad-hoc 签名就够本机跑（不签名的 arm64 直接不给执行）。签名在 Mach-O 里，
+          # 但「Linux 上重新打包 mac 产物」这类操作能把它洗掉，所以每次发布都实测一遍。
+          case "${minfo##* }" in
+            linker-signed|adhoc|signed) ok "$f 带代码签名（${minfo##* }，未公证：本机可跑、浏览器下载要清隔离位）" ;;
+            *) bad "$f 没有代码签名：macOS 上执行会被系统杀掉" ;;
+          esac
+          echo "$list" | grep -q 'share/satnet/com.satnet.stubd.plist' \
+            && ok "$f 带 LaunchDaemon plist（--system 能常驻）" \
+            || bad "$f 缺 plist：mac 上 --system 装不成常驻"
+          ;;
       esac
       # 生命周期脚本自己也要体检：Linux 只发 tar.gz + install.sh，装/启/卸都得靠它
       sh_file=$(tar tzf "$f" | grep -m1 'install.sh$')
@@ -128,6 +180,16 @@ for f in stubd-*; do
           && ok "$f install.sh 给配置设 0640（服务用户可读）" \
           || bad "$f install.sh 没给 config 设 0640：User=stubd 会读不到配置"
         bash -n "$s" && ok "$f install.sh 语法过（bash -n）" || bad "$f install.sh 语法不过"
+        # 顺序闸门（mac）：清隔离位必须早于「执行包里的二进制」。0.1.1 是反的 —— 浏览器
+        # 下载的包带 com.apple.quarantine，第一个撞上 Gatekeeper 的是 --print-paths 自检，
+        # 脚本报的是「$BIN 读不通这份配置」，用户去查 config 什么都查不到，原因其实是隔离位。
+        strip=$(grep -n 'xattr.*com\.apple\.quarantine' "$s" | head -1 | cut -d: -f1)   # 只认动手清的那行，注释里提一句不算
+        first=$(grep -n '"\$BIN" --' "$s" | head -1 | cut -d: -f1)
+        if [ -n "${strip:-}" ] && [ -n "${first:-}" ] && [ "$strip" -lt "$first" ]; then
+          ok "$f install.sh 第 $strip 行清隔离位 < 第 $first 行执行包内二进制"
+        else
+          bad "$f install.sh 清隔离位没有排在执行包内二进制之前（${strip:-无} / ${first:-无}）：浏览器下载的包会误报成配置读不通"
+        fi
         grep -q 'useradd\|adduser' "$s" && ok "$f install.sh 自建 stubd 用户" || bad "$f install.sh 不建服务用户"
       fi
       rm -rf "$tmp"
