@@ -276,6 +276,43 @@ run_user --account alice --center wss://center.example/satnet/tunnel
 code_is 0
 [ "$(cfg_get center_url "$CFG_USER")" = "wss://center.example/satnet/tunnel" ] && ok "center_url 落盘" || bad "center_url 没写对：$(cfg_get center_url "$CFG_USER")"
 [ "$(grep -c '^center *=' "$CFG_USER")" = "0" ] && ok "没写出没人读的 center 键" || bad "写出了 stubd 不认的 center 键"
+
+# 引擎密钥：一条命令就能把「引擎地址 + 引擎密钥」装好，代价是它变成第三个会落盘的凭据，
+# 所以规则和前两个一样——原样落盘、重跑不许抹掉、值不进终端/日志。
+t "--api-key 写到 stubd 真正读的键 api_key，且值原样落盘"
+home_reset
+run_user --account alice --engine-base http://127.0.0.1:11434 --api-key 'sk-ENGINE-0123456789'
+code_is 0
+[ "$(cfg_get api_key "$CFG_USER")" = "sk-ENGINE-0123456789" ] && ok "api_key 落盘" || bad "api_key 没写对：$(cfg_get api_key "$CFG_USER")"
+[ "$(grep -c '^api_key *=' "$CFG_USER")" = "1" ] && ok "只有一条 api_key" || bad "api_key 重复：$(grep -c '^api_key *=' "$CFG_USER")"
+hasnt "sk-ENGINE-0123456789" "终端/日志里没有密钥明文"
+t "重跑不带 --api-key：保留既有引擎密钥（和 account / link_secret 同一条「重跑不抹配置」规则）"
+run_user --account alice
+code_is 0
+[ "$(cfg_get api_key "$CFG_USER")" = "sk-ENGINE-0123456789" ] && ok "旧 api_key 还在" || bad "重跑把 api_key 抹掉了"
+t "重跑带新 --api-key：覆盖（换了引擎密钥就该生效）"
+run_user --account alice --api-key 'sk-NEWHOST-abcdefgh'
+code_is 0
+[ "$(cfg_get api_key "$CFG_USER")" = "sk-NEWHOST-abcdefgh" ] && ok "api_key 被覆盖" || bad "新的 api_key 没生效：$(cfg_get api_key "$CFG_USER")"
+t "带引号 / 换行的密钥：退 2，配置一字未动，且报错不打明文"
+BEFORE=$(cat "$CFG_USER")
+run_user --account alice --api-key 'bad"key'
+code_is 2
+[ "$(cat "$CFG_USER")" = "$BEFORE" ] && ok "含双引号时没改配置" || bad "含双引号的值还是写进去了"
+hasnt 'bad"key' "报错里不回显密钥"
+run_user --account alice --api-key "$(printf 'a\nb')"
+code_is 2
+[ "$(cat "$CFG_USER")" = "$BEFORE" ] && ok "含换行时没改配置" || bad "含换行的值写进了 toml"
+# 光标在中间粘贴会把 \\r 带进来；grep 是按行匹配的，只看 \\n 会整条漏过去。
+run_user --account alice --api-key "$(printf 'a\rb')"
+code_is 2
+[ "$(cat "$CFG_USER")" = "$BEFORE" ] && ok "含回车时没改配置" || bad "含 \\r 的值写进了 toml"
+hasnt 'sk-ONLY' "回车报错里不回显既有密钥"
+t "只给 --api-key 不给 --engine-base：也写进去（引擎地址用已有配置 / 默认值）"
+home_reset
+run_user --account alice --api-key 'sk-ONLY-KEY-999999'
+code_is 0
+[ "$(cfg_get api_key "$CFG_USER")" = "sk-ONLY-KEY-999999" ] && ok "api_key 落盘" || bad "只给密钥时没写：$(cfg_get api_key "$CFG_USER")"
 t "XDG_CONFIG_HOME / XDG_STATE_HOME：脚本的口径要和 stubd 一致（否则备份只备了一半）"
 home_reset
 : > "$SYSCCTL_LOG"
@@ -444,7 +481,7 @@ hasnt "already running" "输出里没有「已在运行」这类误导"
 t "--help：整段头部注释都在，且不把代码行漏出来"
 OUT=$(sh "$PKG/install.sh" --help 2>&1); CODE=$?
 code_is 0
-has "两个参数的来源"
+has "参数从哪来"
 has "/etc/stubd/config.toml"
 has "LaunchDaemon"
 has "退出码"  # 帮助里就把 1/2 两个码讲清楚，脚本外的人不必读源码
@@ -495,6 +532,9 @@ has_in "$SRC_INSTALL" "systemctl disable satnet-stubd" "Linux：起不来先 dis
 has_in "$PS1" "link_secret 太短" "ps1（过短不静默换）"
 has_in "$PS1" "brand-new node" "ps1（生成后把语义讲清楚）"
 has_in "$PS1" 'Set-TomlValue "center_url"' "ps1（键名跟 config.rs 一致）"
+has_in "$PS1" '[string]$ApiKey'            "ps1（-ApiKey 参数存在：Windows 也要一条命令装完）"
+has_in "$PS1" 'Set-TomlValue "api_key"'    "ps1（引擎密钥写的是 config.rs 认的 api_key）"
+has_in "$PS1" '$Account, $Secret, $Center, $EngineBase, $ApiKey' "ps1（密钥和其余值走同一道校验门）"
 t "install-service.ps1：校验在写文件 / 注册任务 / 启动之前"
 before "Missing account" 'New-Item -ItemType Directory -Force -Path $InstallDir' "$PS1" "缺 account 的退出在动安装目录之前"
 before 'link_secret 太短' 'icacls $InstallDir' "$PS1" "secret 校验在改 ACL 之前"

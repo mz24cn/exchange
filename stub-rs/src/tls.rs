@@ -45,12 +45,20 @@ mod tests {
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
-    /// 幂等：装两次不该失败或换掉后端。
+    /// 幂等：装过之后不该失败，也不该换掉已经生效的后端。
+    ///
+    /// 「这一次是不是我装上的」不是不变量，别拿去断言：同进程里另外两个测试也各装一次，
+    /// 默认并行时可能是它们先抢到（进程级 provider 只能装一次），本线程两次都拿到 false
+    /// —— 之前 `assert!(first || second)` 就是这么随机红的，跟 TLS 对不对没关系。
+    /// 要钉住的是：装过之后默认 provider 一定在位，且后续再装必须返回 false（不覆盖）。
     #[test]
     fn install_is_idempotent() {
-        let first = install_crypto_provider();
+        let _first = install_crypto_provider();
         let second = install_crypto_provider();
-        assert!(first || second, "provider 至少要装上一次");
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "装过一次之后默认 provider 必须在位"
+        );
+        assert!(!second, "默认 provider 已在位时第二次不该再换掉它");
     }
 }

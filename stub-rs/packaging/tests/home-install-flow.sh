@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# 首页那三块安装命令的回归测试（Linux 上跑）。
+#
+#   ./packaging/tests/home-install-flow.sh
+#
+# 两条线：
+#   1) 逐字跑：命令从 new-api 的 stub.tsx 源码里取（home_install_commands.js），不在测试里重抄。
+#      造假包：真 install.sh + 假 stubd，按 build.sh 的布局打成 dist/stubd-V-linux-x86_64.tar.gz，
+#      再把页面里的 curl / tar xzf / cd / sudo ./install.sh --system 原样喂给 bash 执行，
+#      看 /etc/stubd/config.toml 里到底剩下什么。这一组像真安装一样写 /etc 与 /usr/local/bin，
+#      退出时按「跑之前存不存在」恢复原状。
+#   2) 只静态核对：macOS 与 Windows 那两块在这台 Linux 上跑不了（没有 launchd、没有 pwsh），
+#      只核对页面里写的参数名和 install.sh / install-service.ps1 真认的参数名一不一致。
+#
+# 为什么值得单测：首页是给人复制的那一份，安装器是真正执行的那一份。两边一旦说不一样的话，
+# 症状是「照首页装的装不起来」或者「密钥写到了没人读的地方」——都发生在别人机器上，我们这边看不境不见。
+# 上一版首页把身份判断段（awk + PowerShell）搬回安装器时，本仓库的旧测试因为锚点
+# const shIdentityLines 消失而当场报错，就是这种漂移被抓住了；这个文件是它的新版本。
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)                      # stub-rs/
+SRC_INSTALL=$ROOT/packaging/linux/install.sh
+UNIT_SRC=$ROOT/packaging/systemd/satnet-stubd.service
+EXAMPLE_SRC=$ROOT/packaging/config.example.toml
+JS=$HERE/home_install_commands.js
+STUB_TSX=$ROOT/../new-api/web/src/features/home/components/sections/stub.tsx
+PS1_SRC=$ROOT/packaging/windows/install-service.ps1
+for f in "$SRC_INSTALL" "$UNIT_SRC" "$EXAMPLE_SRC" "$JS" "$STUB_TSX" "$PS1_SRC"; do
+  [ -f "$f" ] || { echo "找不到 $f" >&2; exit 2; }
+done
+
+VERSION="9.9.9-hometest"
+ACCOUNT="demo"
+ENGINE_KEY='sk-HOMETEST-0123456789'
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/stubd-home-flow.XXXXXX")
+DIST=$TMP/dist
+WORK=$TMP/work
+BIN=$TMP/fakebin
+CFG=/etc/stubd/config.toml
+
+PASS=0
+FAIL=0
+SKIP=0
+ok()   { PASS=$((PASS + 1)); }
+no()   { FAIL=$((FAIL + 1)); echo "  [FAIL] $1" >&2; }
+sk()   { SKIP=$((SKIP + 1)); echo "  [skip] $1" >&2; }
+ck1()  { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok; else no "$d"; fi; }
+grepF() { grep -qF -- "$2" "$1"; }
+notgrepF() { ! grep -qF -- "$2" "$1"; }
+
+# ---------- 主机现场：跑之前存不存在，退出时按原样收回 ----------
+PRE_ETC=0; [ -e /etc/stubd ] && PRE_ETC=1
+PRE_BIN=0; [ -e /usr/local/bin/stubd ] && PRE_BIN=1
+PRE_UNIT=0; [ -e /etc/systemd/system/satnet-stubd.service ] && PRE_UNIT=1
+PRE_USER=0; id stubd >/dev/null 2>&1 && PRE_USER=1
+SYSTEMD_PREEXISTED=1
+[ -d /run/systemd/system ] || { SYSTEMD_PREEXISTED=0; mkdir -p /run/systemd/system; }
+cleanup() {
+  rm -rf "$TMP"
+  [ "$PRE_ETC" = 0 ] && rm -rf /etc/stubd /var/lib/stubd
+  [ "$PRE_BIN" = 0 ] && rm -f /usr/local/bin/stubd
+  [ "$PRE_UNIT" = 0 ] && rm -f /etc/systemd/system/satnet-stubd.service
+  rm -rf /etc/systemd/system/satnet-stubd.service.d
+  [ "$PRE_USER" = 0 ] && id stubd >/dev/null 2>&1 && userdel stubd 2>/dev/null
+  [ "$SYSTEMD_PREEXISTED" = 0 ] && rmdir /run/systemd/system /run/systemd 2>/dev/null
+  return 0
+}
+trap cleanup EXIT HUP INT TERM
+
+# ---------- 取首页命令（取不到就非 0 退出，绝不退回去测抄件）----------
+DUMP_LINUX=$TMP/dump.linux.sh
+DUMP_MACOS=$TMP/dump.macos.sh
+DUMP_WINDOWS=$TMP/dump.ps1
+node "$JS" --dump "$DUMP_LINUX" --platform linux   || { echo "首页 linux 块取不出来" >&2; exit 1; }
+node "$JS" --dump "$DUMP_MACOS" --platform macos   || { echo "首页 macos 块取不出来" >&2; exit 1; }
+node "$JS" --dump "$DUMP_WINDOWS" --platform windows || { echo "首页 windows 块取不出来" >&2; exit 1; }
+RUN_BASE=$TMP/run.sh
+RUN_ENGINE=$TMP/run.engine.sh
+node "$JS" --run "$RUN_BASE"   --platform linux --version "$VERSION" --base "file://$DIST" --account "$ACCOUNT" || exit 1
+node "$JS" --run "$RUN_ENGINE" --platform linux --version "$VERSION" --base "file://$DIST" --account "$ACCOUNT" --engine --key "$ENGINE_KEY" || exit 1
+ck1 '页面命令语法过得去' bash -n "$RUN_BASE"
+ck1 '页面命令（带引擎参数那版）语法过得去' bash -n "$RUN_ENGINE"
+
+# ---------- 假包：布局照 build.sh 的 stage 树 ----------
+mkdir -p "$DIST" "$BIN" "$WORK"
+STAGE=$TMP/stage
+ROOTDIR="stubd-$VERSION-linux-x86_64"
+mkdir -p "$STAGE/$ROOTDIR/bin" "$STAGE/$ROOTDIR/etc/stubd" "$STAGE/$ROOTDIR/share/satnet"
+cp "$SRC_INSTALL" "$STAGE/$ROOTDIR/install.sh"; chmod 755 "$STAGE/$ROOTDIR/install.sh"
+cp "$UNIT_SRC"    "$STAGE/$ROOTDIR/share/satnet/satnet-stubd.service"; chmod 644 "$STAGE/$ROOTDIR/share/satnet/satnet-stubd.service"
+cp "$EXAMPLE_SRC" "$STAGE/$ROOTDIR/etc/stubd/config.example.toml"; chmod 644 "$STAGE/$ROOTDIR/etc/stubd/config.example.toml"
+# 假 stubd：只验「配置读不读得通」，口径跟真 stubd 一样（link_secret ≥16、account 非空非占位；
+# center_url 只在写了的时候验）。真二进制能不能连上中心由 packaging/verify.sh 与 harness 覆盖。
+cat >"$STAGE/$ROOTDIR/bin/stubd" <<'FAKESTUBD'
+#!/usr/bin/env bash
+CFG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) CFG="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -f "$CFG" ] || { echo "fake-stubd: 缺配置文件" >&2; exit 2; }
+get() {
+  LC_ALL=C awk -v k="$1" '
+    { l=$0; sub(/^[ \t\r]+/,"",l); sub(/[ \t\r]+$/,"",l) }
+    l ~ /^#/ { next }
+    l !~ "^" k "[ \t]*=" { next }
+    { v=substr(l,index(l,"=")+1); sub(/^[ \t\r]+/,"",v)
+      q=substr(v,1,1); sq=sprintf("%c",39)
+      if(q=="\""||q==sq){ p=index(substr(v,2),q); if(p>0) print substr(v,2,p-1) }
+      else print v
+      exit }' "$CFG" 2>/dev/null
+}
+sec=$(get link_secret); acc=$(get account); cen=$(get center_url)
+[ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 不对（少于 16 或没写）" >&2; exit 3; }
+[ -n "$acc" ] && [ "$acc" != "你的中心用户名" ] || { echo "fake-stubd: account 为空或还是占位" >&2; exit 4; }
+if [ -n "$cen" ]; then
+  case "$cen" in ws://*|wss://*) : ;; *) echo "fake-stubd: center_url 不像 ws(s):// （$cen）" >&2; exit 5 ;; esac
+fi
+printf 'stubd test\n  配置: %s\n  account: %s\n' "$CFG" "$acc"
+FAKESTUBD
+chmod 755 "$STAGE/$ROOTDIR/bin/stubd"
+( cd "$STAGE" && tar czf "$DIST/$ROOTDIR.tar.gz" "$ROOTDIR" )
+cat >"$BIN/sudo" <<'SUDO'
+#!/bin/sh
+exec "$@"
+SUDO
+cat >"$BIN/systemctl" <<'SYSC'
+#!/bin/sh
+printf '%s\n' "$*" >>"${SYSTEMCTL_LOG:-/dev/null}"
+exit 0
+SYSC
+chmod 755 "$BIN/sudo" "$BIN/systemctl"
+command -v curl >/dev/null 2>&1 || { echo "这一组要用 curl 执行页面里的下载命令；这台机器没有 curl" >&2; exit 1; }
+
+# ---------- 执行工具 ----------
+run_page() {                      # $1 = 收集 out/err/rc 的目录；$2 = 要跑的脚本
+  local wd=$1 scr=$2
+  mkdir -p "$wd"
+  (
+    cd "$WORK" && rm -f "$ROOTDIR.tar.gz" && rm -rf "$ROOTDIR"
+    PATH="$BIN:$PATH" SYSTEMCTL_LOG="$wd/systemctl.log" bash "$scr"
+  ) >"$wd/out" 2>"$wd/err"
+  echo $? >"$wd/rc"
+}
+get_cfg() {
+  LC_ALL=C awk -v k="$1" '
+    { l=$0; sub(/^[ \t\r]+/,"",l); sub(/[ \t\r]+$/,"",l) }
+    l ~ /^#/ { next }
+    l !~ "^" k "[ \t]*=" { next }
+    { v=substr(l,index(l,"=")+1); sub(/^[ \t\r]+/,"",v)
+      q=substr(v,1,1); sq=sprintf("%c",39)
+      if(q=="\""||q==sq){ p=index(substr(v,2),q); if(p>0) print substr(v,2,p-1) }
+      else print v
+      exit }' "$CFG" 2>/dev/null
+}
+# grep -c 没匹配时也打印 0 并以 1 退出，直接 `|| echo 0` 会输出两个 0，比较就永远不成立
+count_key() {
+  local n
+  n=$(LC_ALL=C grep -cE "^[[:space:]]*$1[[:space:]]*=" "$CFG" 2>/dev/null) || n=0
+  printf '%s' "${n:-0}"
+}
+TOK='9f3c1a77bb0e42c98d5f0a1e6b7c8d90'
+
+# ============ 1) 全新机器：页面那几行原样跑通 ============
+rm -rf /etc/stubd
+d=$TMP/c1
+run_page "$d" "$RUN_BASE"
+ck1 '全新机器跑页面命令退出码 0' test "$(cat "$d/rc")" = 0
+ck1 '装完有配置文件' test -f "$CFG"
+S1=$(get_cfg link_secret)
+ck1 '安装器自己生成了 link_secret' test -n "$S1"
+ck1 '生成的 link_secret 够长（32 字节 = 64 个十六进制）' test "${#S1}" -ge 64
+ck1 '账号落进配置' test "$(get_cfg account)" = "$ACCOUNT"
+ck1 '没让人手填 token：配置里只有一条 link_secret' test "$(count_key link_secret)" = 1
+ck1 '默认命令不写 center_url（出厂中心在包里）' test "$(count_key center_url)" = 0
+ck1 '装了 systemd 单元' test -f /etc/systemd/system/satnet-stubd.service
+ck1 '跑的是 --system：装了常驻（systemctl enable 被调过）' grep -q 'enable' "$d/systemctl.log"
+ck1 '终端输出里没有 link_secret 明文' notgrepF -- "$S1" "$d/out"
+
+# ============ 2) 同一条命令再跑一遍：身份不变 ============
+run_page "$d" "$RUN_BASE"
+ck1 '第二次跑退出码 0' test "$(cat "$d/rc")" = 0
+ck1 '第二次跑 link_secret 不变' test "$(get_cfg link_secret)" = "$S1"
+ck1 '第二次跑账号不变' test "$(get_cfg account)" = "$ACCOUNT"
+ck1 '第二次跑也没凭空写 api_key' test "$(count_key api_key)" = 0
+
+# ============ 3) 已有身份与引擎设置：重跑不许抹掉 ============
+mkdir -p /etc/stubd
+printf 'center_url = "wss://center.example/satnet/tunnel"\naccount = "demo"\nlink_secret = "%s"\nengine_base = "http://127.0.0.1:8080/v1"\napi_key = "sk-OLDBUTVALID-12345"\n' "$TOK" >"$CFG"
+chmod 640 "$CFG"
+run_page "$d" "$RUN_BASE"
+ck1 '复用现场退出码 0' test "$(cat "$d/rc")" = 0
+ck1 '既有 link_secret 原封不动' test "$(get_cfg link_secret)" = "$TOK"
+ck1 '既有 engine_base 还在' test "$(get_cfg engine_base)" = "http://127.0.0.1:8080/v1"
+ck1 '既有 api_key 还在' test "$(get_cfg api_key)" = "sk-OLDBUTVALID-12345"
+ck1 '既有 center_url 没被默认值盖掉' test "$(get_cfg center_url)" = "wss://center.example/satnet/tunnel"
+
+# ============ 4) 页面注释里的引擎参数：取消注释后真能被安装器吃下 ============
+# 这一段是这条测试的目的本身：首页把 --engine-base / --api-key 写在注释里（默认那条命令要短），
+# 注释里的参数名一改，这里就红。
+rm -rf /etc/stubd
+run_page "$d" "$RUN_ENGINE"
+ck1 '带引擎参数退出码 0' test "$(cat "$d/rc")" = 0
+ck1 'engine_base 落到 stubd 读的键' test "$(get_cfg engine_base)" = "http://127.0.0.1:8080"
+ck1 'api_key 落到 stubd 读的键' test "$(get_cfg api_key)" = "$ENGINE_KEY"
+ck1 '只有一条 api_key' test "$(count_key api_key)" = 1
+ck1 '密钥没进服务命令行（unit 里不该出现）' notgrepF -- "$ENGINE_KEY" /etc/systemd/system/satnet-stubd.service
+ck1 '终端输出不回显密钥' notgrepF -- "$ENGINE_KEY" "$d/out"
+ck1 '终端输出不回显密钥（stderr 也不）' notgrepF -- "$ENGINE_KEY" "$d/err"
+ck1 '配置权限收紧到 0640' test "$(stat -c '%a' "$CFG")" = "640"
+ck1 '引擎密钥那条只说长度、不说值' grep -qF '个字符，值不回显' "$d/out"
+# 重跑不带引擎参数：既有密钥留着（和 account / link_secret 同一条规则）
+run_page "$d" "$RUN_BASE"
+ck1 '重跑不带 --api-key：旧密钥还在' test "$(get_cfg api_key)" = "$ENGINE_KEY"
+
+# ============ 5) 静态核对：三块命令与安装器口径一致 ============
+ck1 'linux 块用 install.sh --system' grepF "$DUMP_LINUX" 'install.sh --system'
+ck1 'linux 块的账号占位符带引号（裸 < 会被 shell 当重定向）' grepF "$DUMP_LINUX" "--account '<your center username>'"
+ck1 'linux 块写了引擎地址参数' grepF "$DUMP_LINUX" '--engine-base http://127.0.0.1:8080'
+ck1 'linux 块写了引擎密钥参数' grepF "$DUMP_LINUX" "--api-key '<engine key>'"
+ck1 'macos 块同样一条 install.sh' grepF "$DUMP_MACOS" "sudo ./install.sh --system --account '<your center username>'"
+ck1 'macos 块也写了引擎参数' grepF "$DUMP_MACOS" "--api-key '<engine key>'"
+ck1 'windows 块写了 -EngineBase' grepF "$DUMP_WINDOWS" '-EngineBase http://127.0.0.1:8080'
+ck1 'windows 块写了 -ApiKey' grepF "$DUMP_WINDOWS" "-ApiKey '<engine key>'"
+ck1 'windows 块只让填账号' grepF "$DUMP_WINDOWS" "-Account '<your center username>'"
+# 页面写的参数名必须在安装器里真存在（改名 = 首页命令装不上）
+ck1 'install.sh 认 --engine-base' grepF "$SRC_INSTALL" '--engine-base)'
+ck1 'install.sh 认 --api-key' grepF "$SRC_INSTALL" '--api-key)'
+ck1 'install.sh 把密钥写成 stubd 认的 api_key' grepF "$SRC_INSTALL" 'set_toml api_key'
+ck1 'ps1 有 -ApiKey 参数' grepF "$PS1_SRC" '[string]$ApiKey'
+ck1 'ps1 把密钥写成 stubd 认的 api_key' grepF "$PS1_SRC" 'Set-TomlValue "api_key"'
+ck1 'ps1 有 -EngineBase 参数' grepF "$PS1_SRC" '[string]$EngineBase'
+# 首页不该再让人手改配置文件（身份判断在安装器里）
+ck1 '页面不叫人手改 config.toml' notgrepF -- 'config.toml' "$DUMP_LINUX"
+ck1 '页面不叫人手改 config.toml（windows 也一样）' notgrepF -- 'config.toml' "$DUMP_WINDOWS"
+ck1 '页面没有 <wss://your-center 这种占位符' notgrepF -- '<wss://your-center' "$DUMP_LINUX"
+ck1 '页面不再自带身份脚本（判断只在安装器里）' notgrepF -- 'link_secret=' "$DUMP_LINUX"
+ck1 '默认命令不带 --center（自建房才自己加）' notgrepF -- '--center' "$DUMP_LINUX"
+# 首页的下载文件名前缀必须和 build.sh 产出一致，否则 curl 404
+grepE() { grep -qE -- "$2" "$1"; }
+# 包名由 build.sh 的 stubd-$VERSION-$target 决定；首页拼错就是 curl 404。
+ck1 'linux 包名跟着版本走且 target 是 linux-x86_64' grepE "$DUMP_LINUX" "stubd-[0-9][^ ]*-linux-x86_64\.tar\.gz"
+ck1 'macos 包名跟着版本走且 target 是 macos-arm64' grepE "$DUMP_MACOS" "stubd-[0-9][^ ]*-macos-arm64\.tar\.gz"
+ck1 'windows 包名跟着版本走且 target 是 windows-x86_64' grepE "$DUMP_WINDOWS" "stubd-[0-9][^ ]*-windows-x86_64\.zip"
+ck1 '解压后那层目录名和包里的一致（页面 cd 的那一层）' test -x "$WORK/$ROOTDIR/install.sh"
+
+# 这两条只能静态核对，写清楚，别假装跑过。
+sk 'macOS 实机（launchctl bootstrap / kickstart / Gatekeeper 拦截）：这台 Linux 上没有 launchd'
+sk 'Windows 计划任务（install-service.ps1 真执行）：这台机器没有 pwsh，只做了参数名核对'
+
+echo
+echo "通过 $PASS，失败 $FAIL，跳过 $SKIP"
+[ "$FAIL" = 0 ] || exit 1

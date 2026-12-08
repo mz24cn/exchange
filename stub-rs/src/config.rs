@@ -18,6 +18,7 @@ use std::path::PathBuf;
 ///
 /// 环境变量（与配置文件同走上面那条优先级链）：`STUB_CENTER_URL`、`STUB_LINK_SECRET`、
 /// `STUB_ACCOUNT`、`STUB_NODE_ID`、`STUB_NAME`、`STUB_ENGINE`、`STUB_ENGINE_BASE_URL`、
+/// `STUB_API_KEY`（引擎自己的密钥，引擎不需要就不设）、
 /// `STUB_MAX_CONCURRENCY`、`STUB_ENGINE_TIMEOUT_MS`、`STUB_MODEL_ALLOW`/`STUB_MODEL_DENY`/
 /// `STUB_MODEL_ALIAS`、`STUB_GROUP`/`STUB_WEIGHT`/`STUB_PRIORITY`/`STUB_TAGS`/`STUB_DEVICE`/
 /// `STUB_VRAM_MB`、`STUB_COLD_START_MS`、`STUB_SLA_TTFT_MS`、`STUB_LEDGER_PATH`、
@@ -74,6 +75,13 @@ pub struct Cli {
     /// ollama: http://127.0.0.1:11434  llama-server: http://host:port/v1
     #[arg(long)]
     pub engine_base: Option<String>,
+    /// 引擎自己的 api-key（引擎开了鉴权才需要：llama-server --api-key / vLLM --api-key）。
+    /// 桩会在「桩 → 引擎」这一跳上补 `Authorization: Bearer <key>`。
+    /// 隧道请求不带这个 key —— 中心到桩用的是 link_secret，中心也不往帧里塞任何引擎密钥，
+    /// 所以引擎密钥只能在桩这边给。不想让它出现在 ps / shell history 里，
+    /// 就用 STUB_API_KEY 环境变量或配置文件里的 api_key（安装脚本写出来的配置是 0600）。
+    #[arg(long)]
+    pub api_key: Option<String>,
     #[arg(long)]
     pub max_concurrency: Option<usize>,
     /// 单次引擎调用硬上限（毫秒，默认 90000）：挂起的上游必须自己掐掉
@@ -138,6 +146,8 @@ pub struct FileConfig {
     pub name: Option<String>,
     pub engine: Option<String>,
     pub engine_base: Option<String>,
+    /// 引擎 api-key（写在配置文件里，同样只用于出站请求）
+    pub api_key: Option<String>,
     pub max_concurrency: Option<usize>,
     pub body_chunk_bytes: Option<usize>,
     pub ledger_path: Option<String>,
@@ -171,6 +181,10 @@ pub struct Config {
     pub name: String,
     pub engine: String,
     pub engine_base: String,
+    /// 引擎 api-key；空 = 不带 Authorization。只出站使用，绝不进日志、--print-paths、hello 帧。
+    pub api_key: String,
+    /// api_key 的来源（cli/env/config file/unset），供 --print-paths 诊断
+    pub api_key_source: &'static str,
     pub max_concurrency: usize,
     pub body_chunk_bytes: usize,
     pub ledger_path: String,
@@ -334,6 +348,7 @@ const KNOWN_KEYS: &[&str] = &[
     "name",
     "engine",
     "engine_base",
+    "api_key",
     "max_concurrency",
     "body_chunk_bytes",
     "ledger_path",
@@ -387,6 +402,60 @@ fn default_config_path() -> String {
     cfg_dir.join("config.json").to_string_lossy().to_string()
 }
 
+
+    /// api-key 会被拼进 `Authorization: Bearer <key>`，所以在这里就把不能进 HTTP 头的东西
+/// 拒掉：留着它，故障现场只会是「上游 401」，谁也不会想到是密钥里粘了个空格或全角字符。
+/// 顺带把误粘的 `Bearer ` 前缀摘掉（粘贴密钥最常见的错），摘了会说出来，不静默改。
+fn normalize_api_key(raw: &str) -> Result<Option<String>> {
+    let mut v = raw.trim().to_string();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.eq_ignore_ascii_case("bearer") {
+        return Err(anyhow!("api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"));
+    }
+    let mut stripped_prefix = false;
+    if let Some(head) = v.get(..7) {
+        if head.eq_ignore_ascii_case("bearer ") {
+            v = v[7..].trim().to_string();
+            stripped_prefix = true;
+        }
+    }
+    if v.is_empty() {
+        return Err(anyhow!("api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"));
+    }
+    if v.chars().any(|c| c <= ' ' || c == '\x7f') {
+        return Err(anyhow!(
+            "api-key 含空格/换行/制表符（会被放进 HTTP 头）：去掉引号、换行再传（当前 {} 字符）",
+            v.chars().count()
+        ));
+    }
+    if v.chars().any(|c| (c as u32) > 0x7e) {
+        return Err(anyhow!(
+            "api-key 含非 ASCII 字符（多半是粘贴时串进来的中文或全角符号）：当前 {} 字符",
+            v.chars().count()
+        ));
+    }
+    if stripped_prefix {
+        eprintln!("[stubd] 提示：--api-key 里粘了 \"Bearer \" 前缀，已去掉（桩自己会加这个前缀）。");
+    }
+    if v.chars().count() < 8 {
+        eprintln!(
+            "[stubd] 提示：api-key 只有 {} 个字符，比常见密钥短得多（本地测试用没问题；上游 401 时先怀疑粘贴短了）。",
+            v.chars().count()
+        );
+    }
+    Ok(Some(v))
+}
+
+/// 诊断输出里绝不能出现密钥本身：--print-paths 的输出会被原样贴进工单/聊天里。
+/// 只说「设了没、多长、从哪儿来的」—— 这三样足够定位「哪一份配置生效」。
+pub fn mask_secret(v: &str) -> String {
+    if v.is_empty() {
+        return "unset".to_string();
+    }
+    format!("set({} 字符)", v.chars().count())
+}
 
 impl Config {
     pub fn resolve(cli: &Cli) -> Result<Config> {
@@ -489,6 +558,13 @@ impl Config {
             &["STUB_ACCOUNT", "SATNET_ACCOUNT"],
             file.account,
         );
+        // 引擎密钥：命令行 > 环境变量 > 配置文件，和其余项走同一条优先级链。
+        let (api_key_raw, api_key_source) = pick_src(
+            cli.api_key.as_deref(),
+            &["STUB_API_KEY", "STUB_ENGINE_API_KEY"],
+            file.api_key,
+        );
+        let api_key = normalize_api_key(&api_key_raw)?.unwrap_or_default();
 
         let model_alias = {
             let s = pick(
@@ -525,6 +601,8 @@ impl Config {
                 .unwrap_or_default(),
             engine: pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine)
                 .unwrap_or_else(|| "auto".to_string()),
+            api_key,
+            api_key_source,
             engine_base: pick(
                 cli.engine_base.as_deref(),
                 "STUB_ENGINE_BASE_URL",
@@ -772,6 +850,61 @@ mod tests {
         assert_eq!(old.account, None);
     }
 
+    /// 引擎密钥的三处来源必须按「命令行 > 环境变量 > 配置文件」覆盖，
+    /// 且诊断输出里不能出现值本身（--print-paths 会被贴进工单）。
+    #[test]
+    fn engine_api_key_follows_the_same_precedence_chain_and_never_prints_itself() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-apikey-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\napi_key = \"sk-from-file\"\n",
+        )
+        .expect("写临时配置");
+
+        let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::Config::resolve(&cli).expect("配置文件里的 api_key 应生效");
+        assert_eq!(cfg.api_key, "sk-from-file");
+        assert_eq!(cfg.api_key_source, "config file");
+        assert_eq!(super::mask_secret(&cfg.api_key), "set(12 字符)");
+        assert!(
+            !super::mask_secret(&cfg.api_key).contains("sk-from-file"),
+            "mask_secret 泄了值本身"
+        );
+
+        let cli2 = super::Cli::parse_from([
+            "stubd",
+            "--config",
+            file.to_str().unwrap(),
+            "--api-key",
+            "sk-from-cli",
+        ]);
+        let cfg2 = super::Config::resolve(&cli2).expect("--api-key 应能解析");
+        assert_eq!(cfg2.api_key, "sk-from-cli", "命令行必须压过配置文件");
+        assert_eq!(cfg2.api_key_source, "cli");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 粘贴密钥最常见的两种错：把 "Bearer " 一起粘进来、串进空格或全角字符。
+    /// 前者纠正并说出来，后者直接启动失败 —— 留着它们，现场只会是上游 401。
+    #[test]
+    fn engine_api_key_is_normalized_or_refused_at_startup() {
+        let ok = super::normalize_api_key("Bearer  sk-abc12345 ").expect("摘前缀不该报错");
+        assert_eq!(ok.as_deref(), Some("sk-abc12345"));
+
+        for bad in ["sk abc", "sk-密钥", "sk-abc\ndef"] {
+            assert!(
+                super::normalize_api_key(bad).is_err(),
+                "这种值不该进 HTTP 头：{bad:?}"
+            );
+        }
+        assert!(super::normalize_api_key("Bearer ").is_err(), "只剩 Bearer 也算传错了");
+        assert!(super::normalize_api_key("").unwrap().is_none(), "空 = 不配");
+    }
+
     #[test]
     fn blank_env_values_do_not_count_as_set() {
         let (_, _, src, fb) =
@@ -794,6 +927,7 @@ mod tests {
             "STUB_LINK_SECRET",
             "STUB_ACCOUNT",
             "STUB_ENGINE_BASE_URL",
+            "STUB_API_KEY",
             "SATNET_LINK_SECRET",
             "/etc/stubd/config.toml",
             "%ProgramData%\\satnet\\config.toml",

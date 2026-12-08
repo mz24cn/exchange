@@ -13,11 +13,13 @@ use tokio::sync::mpsc;
 pub struct OpenAI {
     pub base: String, // 需要含 /v1
     pub disclosure: Disclosure,
+    /// 引擎密钥（llama-server / vLLM 开了 --api-key 时用）；空 = 不带鉴权头
+    pub api_key: String,
 }
 
 impl OpenAI {
     pub async fn models(&self) -> Result<Vec<EngineModel>> {
-        let mut resp = get(&self.base, "/models").await?;
+        let mut resp = get(&self.base, "/models", &self.api_key).await?;
         if resp.status != 200 {
             return Err(anyhow!("/models -> HTTP {}", resp.status));
         }
@@ -26,7 +28,13 @@ impl OpenAI {
 
         // llama-server 的 /props 会告诉我们引擎是不是在「闲时睡眠」（模型已卸载）。
         // 这类实例靠卸载换显存来最大化共享，第一次用要等加载，属需要披露的正常状态。
-        let sleeping = match crate::httpclient::get(&super::openai_root(&self.base), "/props").await {
+        let sleeping = match crate::httpclient::get(
+            &super::openai_root(&self.base),
+            "/props",
+            &self.api_key,
+        )
+        .await
+        {
             Ok(mut r) if r.status == 200 => {
                 let t = r.body.read_all_text().await.unwrap_or_default();
                 serde_json::from_str::<Value>(&t)
@@ -96,10 +104,11 @@ impl OpenAI {
 
     pub fn execute(&self, req: ExecRequest) -> mpsc::UnboundedReceiver<ExecEvent> {
         let base = self.base.clone();
+        let key = self.api_key.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let start = Instant::now();
-            if let Err(e) = run(&base, &req, &tx, start).await {
+            if let Err(e) = run(&base, &key, &req, &tx, start).await {
                 let _ = tx.send(ExecEvent::Done(ExecOutcome {
                     usage: Usage::default(),
                     usage_source: "none".into(),
@@ -148,6 +157,7 @@ fn rewrite_body(body: &Value) -> String {
 
 async fn run(
     base: &str,
+    api_key: &str,
     req: &ExecRequest,
     tx: &mpsc::UnboundedSender<ExecEvent>,
     start: Instant,
@@ -166,7 +176,7 @@ async fn run(
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
 
-    let mut resp = post_json(base, &upstream_path(&req.path), &payload).await?;
+    let mut resp = post_json(base, &upstream_path(&req.path), &payload, api_key).await?;
     if resp.status != 200 {
         let text = resp.body.read_all_text().await.unwrap_or_default();
         let _ = tx.send(ExecEvent::Head {

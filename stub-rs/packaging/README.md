@@ -109,6 +109,10 @@ sudo ./install.sh --system --account <your center username>
 #   已有合法值不会被换掉（换 secret = 换一台节点：旧渠道、历史结算、健康记录不再关联，不是删掉）
 # install.sh 已经做了：/usr/local/bin/stubd、专用用户 stubd、
 #   /etc/stubd/config.toml（root:stubd 0640）、systemd 单元、enable + 启动
+# 引擎不在默认地址、或自己开了鉴权：再补 --engine-base 与 --api-key
+#   --engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>'
+#   （密钥也可 export STUB_API_KEY 或写进配置里的 api_key，优先级 CLI > 环境变量 > 文件；
+#    值只落进 config，不进服务命令行 / 日志，--print-paths 只打 set(N 字符)）
 journalctl -u satnet-stubd -f          # 看到 registered 即接入
 sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，保留配置与账本
 ```
@@ -135,6 +139,7 @@ Unblock-File .\stubd.exe                     # 解除「来自internet」标记
 .\install-service.ps1 -Account <your center username>
 # -Secret 省略就现场生成一个写进配置（不打印明文），已有合法值不会被换掉；
 # -Center 也可省（默认连包烘好的中心），自建中心再传 -Center wss://你的中心/satnet/tunnel
+# -EngineBase http://127.0.0.1:8080 -ApiKey '<引擎密钥>'：引擎不在默认地址 / 开了鉴权才要
 Get-ScheduledTaskInfo -TaskName satnet-stubd
 ```
 
@@ -163,6 +168,7 @@ curl -LO https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-macos-arm64.tar.gz   # 
 tar xzf stubd-<ver>-macos-arm64.tar.gz && cd stubd-<ver>-macos-arm64
 sudo ./install.sh --system --account <your center username>
 # --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
+# 引擎地址与密钥同 Linux：--engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>'
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
 sudo launchctl print system/com.satnet.stubd        # 看是否已加载
 log stream --predicate 'process == "stubd"'          # 或看 /var/log/satnet-stubd.log
@@ -193,6 +199,14 @@ sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制
 ## 配置
 
 优先级：命令行 > 环境变量（`SATNET_CENTER_URL` / `STUB_*`）> 配置文件 > 默认值。
+
+`api_key` 是**引擎自己的密钥**（`llama-server --api-key` / vLLM `--api-key`），三种给法同走上面这条链：
+`--api-key <k>`、`STUB_API_KEY`、配置里的 `api_key`。桩只把它加在「桩 → 引擎」这一跳的
+`Authorization: Bearer <k>` 上：中心到桩用的是 `link_secret`，中心也不会把消费端的 `Authorization`
+透传进隧道，所以这个密钥只能在桩这一侧给，不能指望从隧道里带进来。粘贴错的常见方向要拦：把整行认证头
+粘成 `Bearer sk-xxx` 会被剥掉前缀并提示一句；含空格 / 换行 / 控制字符 / 非 ASCII（中文、全角）的值直接
+拒收——这个值会被放进 HTTP 头，宁可报错也不写坏 toml。日志、`--print-paths`、安装器输出都只打
+`set(N 字符)`，不打明文；`--api-key` 传错值的报错也只说长度、不说值。
 配置位置（别凭印象找，跑 `stubd --print-paths` 它把真正生效的那条连来源打出来）：不指路径时看
 `$STUB_CONFIG_DIR`（没设看 `$XDG_CONFIG_HOME`，再退 `~/.config`）下的 `stubd/config.toml`，同目录
 再试 `config.json`；Windows 再试 `%USERPROFILE%\.satnet\config.json`。装成服务时路径是钉死的：
@@ -221,6 +235,7 @@ STUB_STATE_DIR=/var/lib/stubd       # 本地留底账本写在这里（身份不
 ```sh
 stubd --print-paths --config <配置>     # 版本、构建目标、读到的配置、状态目录、account/node_id
 stubd --self-check  --config <配置>     # 引擎可达 + 将广播哪些模型
+stubd --self-check --engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>'   # 引擎开了鉴权时
 # 启动后日志里看到:  [stubd] registered models=[...]  即已接入
 # 中心：系统设置 → 运维 → 供给结算（Satnet） → 节点，该行应 online
 ```
@@ -238,3 +253,19 @@ sudo ./install.sh --system
 ```
 
 `stubd --version` 会打印构建目标与构建时间，能确认「装的到底是哪个包」。
+
+## 回归测试（这台 Linux 上能跑的部分）
+
+```sh
+sh   packaging/tests/install-identity.sh    # 安装器的身份规则：缺 account、生成/保留 token、引号矩阵、权限、回滚
+bash packaging/tests/home-install-flow.sh   # 首页那几行命令逐字跑：假包 + curl/tar/cd/install --system 全走一遍
+sh   packaging/tests/manifest-serve.sh      # 中心清单与镜像可达（要在跑起来的中心上）
+bash packaging/verify.sh                    # 真发布物：五平台包、sha256、qemu 跑通 --version
+```
+
+`home-install-flow.sh` 的命令不是手抄的，是 `tests/home_install_commands.js` 从
+`new-api/web/.../home/components/sections/stub.tsx` 里切出 `installCommands` 求值后原样执行的；
+锚点找不到就非 0 退出。它专门跑一遍「把首页注释里的引擎参数取消注释」那条命令，所以首页写的
+`--engine-base` / `--api-key`（Windows 是 `-EngineBase` / `-ApiKey`）只要和安装器对不上号就会红。
+这台机器上没有 launchd、没有 pwsh：macOS 的 bootstrap/kickstart 与 Windows 计划任务只做了
+参数名的静态核对，两项目在结尾计为 skip，不算跑过。

@@ -71,6 +71,14 @@ impl Engine {
         }
     }
 
+    /// 出站用的引擎密钥（空 = 不带 Authorization）
+    pub fn api_key(&self) -> &str {
+        match self {
+            Engine::Ollama(e) => &e.api_key,
+            Engine::OpenAI(e) => &e.api_key,
+        }
+    }
+
     pub async fn models(&self) -> Result<Vec<EngineModel>> {
         match self {
             Engine::Ollama(e) => e.models().await,
@@ -85,19 +93,23 @@ impl Engine {
         }
     }
 
-    /// auto 探测：先看 Ollama 原生 /api/tags，再看 OpenAI /models
-    pub async fn detect(base: &str, d: Disclosure) -> Engine {
-        if let Ok(resp) = crate::httpclient::get(base, "/api/tags").await {
+    /// auto 探测：先看 Ollama 原生 /api/tags，再看 OpenAI /models。
+    /// 探测请求也带上密钥 —— 引擎开了 --api-key 时，不带密钥的 /api/tags 会 401，
+    /// 于是「引擎明明活着却被认成 OpenAI」，渠道类型跟着配错。
+    pub async fn detect(base: &str, d: Disclosure, api_key: &str) -> Engine {
+        if let Ok(resp) = crate::httpclient::get(base, "/api/tags", api_key).await {
             if resp.status == 200 {
                 return Engine::Ollama(ollama::Ollama {
                     base: base.to_string(),
                     disclosure: d,
+                    api_key: api_key.to_string(),
                 });
             }
         }
         Engine::OpenAI(openai::OpenAI {
             base: normalize_openai_base(base),
             disclosure: d,
+            api_key: api_key.to_string(),
         })
     }
 
@@ -106,7 +118,7 @@ impl Engine {
         match self {
             Engine::Ollama(e) => match path {
                 "/api/version" | "/api/ps" | "/api/tags" => {
-                    let mut r = crate::httpclient::get(&e.base, path).await?;
+                    let mut r = crate::httpclient::get(&e.base, path, &e.api_key).await?;
                     Ok((r.status, r.content_type, r.body.read_all_text().await.unwrap_or_default()))
                 }
                 _ => Err(anyhow::anyhow!("ollama engine: no such probe {path}")),
@@ -115,7 +127,7 @@ impl Engine {
                 let root = openai_root(&e.base);
                 let p = path.trim_start_matches("/v1");
                 let p = if p.is_empty() { "/health" } else { p };
-                let mut r = crate::httpclient::get(&root, p).await?;
+                let mut r = crate::httpclient::get(&root, p, &e.api_key).await?;
                 Ok((r.status, r.content_type, r.body.read_all_text().await.unwrap_or_default()))
             }
         }

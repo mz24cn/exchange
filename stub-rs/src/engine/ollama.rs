@@ -14,11 +14,14 @@ use tokio::sync::mpsc;
 pub struct Ollama {
     pub base: String,
     pub disclosure: Disclosure,
+    /// 引擎密钥：Ollama 自己不收密钥，但 provider 常把它挂在 Ollama 前面的反代/网关上，
+    /// 所以这一跳照样带上（空 = 不带鉴权头）。
+    pub api_key: String,
 }
 
 impl Ollama {
     pub async fn models(&self) -> Result<Vec<EngineModel>> {
-        let mut resp = get(&self.base, "/api/tags").await?;
+        let mut resp = get(&self.base, "/api/tags", &self.api_key).await?;
         if resp.status != 200 {
             return Err(anyhow!("/api/tags -> HTTP {}", resp.status));
         }
@@ -69,7 +72,7 @@ impl Ollama {
 
     async fn running_models(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if let Ok(mut resp) = get(&self.base, "/api/ps").await {
+        if let Ok(mut resp) = get(&self.base, "/api/ps", &self.api_key).await {
             if resp.status == 200 {
                 if let Ok(text) = resp.body.read_all_text().await {
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -89,10 +92,11 @@ impl Ollama {
 
     pub fn execute(&self, req: ExecRequest) -> mpsc::UnboundedReceiver<ExecEvent> {
         let base = self.base.clone();
+        let key = self.api_key.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let start = Instant::now();
-            if let Err(e) = run(&base, &req, &tx, start).await {
+            if let Err(e) = run(&base, &key, &req, &tx, start).await {
                 let _ = tx.send(ExecEvent::Done(ExecOutcome {
                     usage: Usage::default(),
                     usage_source: "none".into(),
@@ -152,6 +156,7 @@ fn ollama_payload(body: &Value) -> Value {
 
 async fn run(
     base: &str,
+    api_key: &str,
     req: &ExecRequest,
     tx: &mpsc::UnboundedSender<ExecEvent>,
     start: Instant,
@@ -170,7 +175,7 @@ async fn run(
         .unwrap_or("")
         .to_string();
     if req.native {
-        return run_native(base, req, tx, start).await;
+        return run_native(base, api_key, req, tx, start).await;
     }
     let payload = ollama_payload(&req.body);
     let body_str = if stream_mode {
@@ -181,7 +186,7 @@ async fn run(
         serde_json::to_string(&p)?
     };
 
-    let mut resp = post_json(base, "/api/chat", &body_str).await?;
+    let mut resp = post_json(base, "/api/chat", &body_str, api_key).await?;
     let ct = if stream_mode {
         "text/event-stream".to_string()
     } else {
@@ -324,6 +329,7 @@ async fn run(
 /// 请求与响应都是 Ollama 原生格式（NDJSON / JSON），中心按 prompt_eval_count/eval_count 计费。
 async fn run_native(
     base: &str,
+    api_key: &str,
     req: &ExecRequest,
     tx: &mpsc::UnboundedSender<ExecEvent>,
     start: Instant,
@@ -340,7 +346,7 @@ async fn run_native(
             obj.insert("model".into(), json!(map_model(&m)));
         }
     }
-    let mut resp = post_json(base, path, &payload.to_string()).await?;
+    let mut resp = post_json(base, path, &payload.to_string(), api_key).await?;
     if resp.status != 200 {
         let text = resp.body.read_all_text().await.unwrap_or_default();
         let _ = tx.send(ExecEvent::Head {

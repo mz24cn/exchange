@@ -67,6 +67,16 @@ engine = "auto"
 # vLLM:   http://127.0.0.1:8000/v1
 engine_base = "http://127.0.0.1:11434"
 
+# 引擎开了鉴权才填（llama-server --api-key <k> / vLLM --api-key <k>）。桩只会在
+# 「桩 → 引擎」这一跳上带 `Authorization: Bearer <k>`；不填就一个鉴权头都不发。
+# 注意别和另外两个 key 混：link_secret 是这台节点连中心的凭证，中心发的 sk-xxx 是你
+# 调用别人算力时的消费端凭证 —— 桩都用不到，也不收引擎之外的地址。
+# 三种给法同一优先级（命令行 > 环境变量 > 本文件）：--api-key <k> / STUB_API_KEY / 这行。
+# 写在这里比写在命令行上安全：命令行上的值在 ps 和 shell history 里都看得见。
+# 带着鉴权的引擎，探测也要密钥：不填时 /api/tags 会 401，auto 会把 Ollama 认成 OpenAI，
+# 中心侧渠道类型跟着配错（这是实测过的，不是猜的）。
+#api_key = ""
+
 # 同时处理几个请求。给小了排队，给大了显存挤爆/超时。建议 = 你能并发的路数。
 max_concurrency = 2
 

@@ -27,6 +27,50 @@ use tokio_tungstenite::tungstenite::Message;
 /// 平台不区分「本地权重」与「引擎代跑上游（云端/闭源/订阅转 API）」：
 /// 那是定价、SLA、质量信号要去处理的事，不是接入层的准入条件。
 /// provider 自己想收窄目录时用 --model-allow / --model-deny。
+/// 引擎地址是否指向本机。只用来决定「明文 http 带密钥」要不要警告，
+/// 不参与任何鉴权判断，所以认不准也不会有安全后果（认漏了才会）。
+fn is_loopback_base(base: &str) -> bool {
+    match url::Url::parse(base) {
+        Ok(u) => match u.host_str() {
+            Some(h) => {
+                h == "localhost"
+                    || h == "127.0.0.1"
+                    || h.starts_with("127.")
+                    || h == "::1"
+                    || h == "[::1]"
+                    || h == "0:0:0:0:0:0:0:1"
+            }
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_base;
+
+    #[test]
+    fn loopback_hosts_are_recognized() {
+        for b in [
+            "http://127.0.0.1:11434",
+            "http://localhost:8080/v1",
+            "http://127.0.0.1",
+            "http://[::1]:11434",
+        ] {
+            assert!(is_loopback_base(b), "{b} 应该算本机");
+        }
+        for b in [
+            "http://192.168.1.20:11434",
+            "http://host.docker.internal:8000/v1",
+            "https://api.example.com/v1",
+            "不是个 url",
+        ] {
+            assert!(!is_loopback_base(b), "{b} 不该算本机");
+        }
+    }
+}
+
 fn pat_match(pat: &str, s: &str) -> bool {
     if pat == "*" || pat == s {
         return true;
@@ -107,6 +151,12 @@ async fn main() -> Result<()> {
             if cfg.node_id.is_empty() { "默认：桩不带 id，中心编号" } else { "兼容 override" }
         );
         println!("center={} engine={} base={}", cfg.center_url, cfg.engine, cfg.engine_base);
+        // 密钥只报「设了没 / 多长 / 从哪来」，值本身不进这行 —— 这个输出会被贴进工单。
+        println!(
+            "api_key={} (source={})",
+            config::mask_secret(&cfg.api_key),
+            cfg.api_key_source
+        );
         return Ok(());
     }
     let disclosure = Disclosure {
@@ -114,25 +164,39 @@ async fn main() -> Result<()> {
         sla_ttft_ms: cfg.sla_ttft_ms,
     };
 
+    // 引擎密钥：只用于「桩 → 引擎」这一跳（httpclient 里拼 Authorization）。
+    // 探测也带上：引擎开了 --api-key 时，不带密钥的 /api/tags 返回 401，
+    // auto 就会把 Ollama 误判成 OpenAI 引擎，中心侧渠道类型跟着配错。
     let engine = match cfg.engine.as_str() {
         "ollama" => Engine::Ollama(engine::ollama::Ollama {
             base: cfg.engine_base.clone(),
             disclosure,
+            api_key: cfg.api_key.clone(),
         }),
         "openai" => Engine::OpenAI(engine::openai::OpenAI {
             base: normalize_openai_base(&cfg.engine_base),
             disclosure,
+            api_key: cfg.api_key.clone(),
         }),
-        _ => Engine::detect(&cfg.engine_base, disclosure).await,
+        _ => Engine::detect(&cfg.engine_base, disclosure, &cfg.api_key).await,
     };
+    if !cfg.api_key.is_empty() && !is_loopback_base(&cfg.engine_base) {
+        // 出站到引擎这一段目前只有明文 http（见 httpclient.rs）。密钥不在本机 loopback
+        // 上跑，就等于在网络上裸奔一次；这事必须说出来，不能等 provider 自己被偷了才想起。
+        eprintln!(
+            "[stubd] 警告：已配置 api-key，但引擎地址 {} 不在 loopback —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。引擎侧请只监听可信网络，或在本机放一个明文反代由它做 TLS。",
+            cfg.engine_base
+        );
+    }
     // 引擎与渠道类型必须一致：Ollama 引擎 → 中心用内置 Ollama 类型（原生 /api/chat），
     // 只有真的会讲 OpenAI 语义的引擎才配 OpenAI 类型。
     println!(
-        "[stubd] account={} node_id={} engine={} base={} center={} group={} weight={} priority={} cold_start_ms={} sla_ttft_ms={}",
+        "[stubd] account={} node_id={} engine={} base={} api_key={} center={} group={} weight={} priority={} cold_start_ms={} sla_ttft_ms={}",
         cfg.account,
         cfg.node_id,
         engine.name(),
         cfg.engine_base,
+        config::mask_secret(&cfg.api_key),
         cfg.center_url,
         cfg.group,
         cfg.weight,

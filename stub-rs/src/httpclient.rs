@@ -134,21 +134,42 @@ impl Body {
     }
 }
 
-pub async fn get(base: &str, path: &str) -> Result<Response> {
-    request("GET", base, path, None).await
+/// 最后一个参数是引擎的 api-key（空 = 不带 `Authorization`）。
+///
+/// 为什么密钥在桩这边、而不是中心把 key 发过来：隧道那一跳的鉴权用的是 link_secret，
+/// 中心 `satnet.passthroughHeaders` 的白名单里根本没有 Authorization（有意不透传，避免
+/// 消费端凭证跑到 provider 机器上）。所以引擎密钥只能由 provider 自己在桩上配，
+/// 并且只出现在「桩 → 引擎」这一跳上。
+pub async fn get(base: &str, path: &str, api_key: &str) -> Result<Response> {
+    request("GET", base, path, None, api_key).await
 }
 
-pub async fn post_json(base: &str, path: &str, body: &str) -> Result<Response> {
-    request("POST", base, path, Some(body)).await
+pub async fn post_json(base: &str, path: &str, body: &str, api_key: &str) -> Result<Response> {
+    request("POST", base, path, Some(body), api_key).await
 }
 
-async fn request(method: &str, base: &str, path: &str, body: Option<&str>) -> Result<Response> {
+async fn request(
+    method: &str,
+    base: &str,
+    path: &str,
+    body: Option<&str>,
+    api_key: &str,
+) -> Result<Response> {
     let u = Url::parse(base).with_context(|| format!("bad engine base {base:?}"))?;
     if u.scheme() != "http" {
         return Err(anyhow!(
-            "本地引擎只支持 http://（当前 {}）；TLS 请在引擎侧处理或等 M1",
+            "引擎地址只支持 http://（当前 {}）：引擎开了 TLS 就在本机放个明文反代指过去，\n  \
+             或者等把这段换成 rustls 版本；--api-key 只影响出站头，不改变这一点",
             u.scheme()
         ));
+    }
+    // 密钥会被拼进 HTTP 请求头，CRLF 就是「请求头注入」：宁可直接拒了，也不让一行
+    // 多余的头 / 一个伪造的请求体从配置里溜出去（配置来自文件、env 或命令行）。
+    if api_key
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0'))
+    {
+        return Err(anyhow!("api-key 含 CR/LF/NUL，拒绝发给引擎（会被当成 HTTP 头分隔符）"));
     }
     let host = u
         .host_str()
@@ -168,6 +189,11 @@ async fn request(method: &str, base: &str, path: &str, body: Option<&str>) -> Re
     let mut head = format!(
         "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\nConnection: close\r\n"
     );
+    // provider 自己配的引擎密钥（--api-key / STUB_API_KEY / 配置文件 api_key）。
+    // 只加在出站请求上：中心送进来的帧里没有也不该有引擎密钥（见上面的注释）。
+    if !api_key.is_empty() {
+        head.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
+    }
     if body.is_some() {
         head.push_str("Content-Type: application/json\r\n");
         head.push_str(&format!("Content-Length: {}\r\n", payload.len()));
@@ -228,4 +254,64 @@ async fn request(method: &str, base: &str, path: &str, body: Option<&str>) -> Re
         },
         _writer: writer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 起一个只回 200 的假引擎，把桩真正发出去的请求头原样抓回来。
+    /// 「密钥有没有真的加上」只能这么验，读代码看不出来。
+    async fn capture_request(path: &str, api_key: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap_or(0);
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await;
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let base = format!("http://{addr}");
+        let mut resp = get(&base, path, api_key).await.expect("request");
+        let _ = resp.body.read_all_text().await;
+        drop(resp);
+        server.await.expect("fake engine task")
+    }
+
+    #[tokio::test]
+    async fn engine_api_key_leaves_as_bearer_header() {
+        let raw = capture_request("/v1/models", "sk-abc123").await;
+        assert!(
+            raw.contains("Authorization: Bearer sk-abc123\r\n"),
+            "出站请求里没有 Bearer 头：{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_api_key_sends_no_authorization_at_all() {
+        // 不配密钥时必须一条 Authorization 都不带：有些引擎（老版 llama-server）
+        // 见到空的/陌生的 Authorization 会直接 401。
+        let raw = capture_request("/v1/models", "").await;
+        assert!(
+            !raw.to_ascii_lowercase().contains("authorization"),
+            "没配密钥却发了鉴权头：{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn crlf_in_key_is_refused_instead_of_becoming_a_header() {
+        match get("http://127.0.0.1:1", "/x", "k\r\nX-Injected: 1").await {
+            Ok(_) => panic!("带 CRLF 的密钥必须被拒，而不是当成额外的头发出去"),
+            Err(e) => assert!(e.to_string().contains("CR/LF/NUL"), "报错内容不对：{e}"),
+        }
+    }
 }

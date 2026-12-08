@@ -1,0 +1,150 @@
+// 把首页源码里的安装命令原样取出来：要么 dump 给人 grep，要么代入占位符后交给 bash 逐字跑。
+//
+//   node home_install_commands.js --dump <out.sh> --platform linux
+//   node home_install_commands.js --run  <out.sh> --platform linux [--engine]
+//                                      [--version V] [--base B] [--account A] [--key K]
+//
+// 为什么要在 stub-rs 这边去解析 new-api 的前端源码：首页那几行命令是给人复制粘贴的，
+// 测试里再手抄一份就成了第二份实现——改了首页、测试还在测旧命令，绿得最没用的那种。
+// 上次首页退回「四步」时，页面里的身份判断段被删掉，旧锚点 const shIdentityLines 当场找不到，
+// 就是这个仓库里的测试先喊出来的。所以现在只按锚点切出真数组、求值后原样执行。
+//
+// --engine：把页面注释里那行「可追加的引擎参数」取消注释，接到安装命令尾巴上。
+// 这样首页注释里写的 --engine-base / --api-key（Windows 是 -EngineBase / -ApiKey）一改成
+// 安装器不认的名字，这里就红，而不是等人装到一半才发现。
+'use strict'
+const fs = require('fs')
+const path = require('path')
+
+const WEB = path.join(__dirname, '..', '..', '..', 'new-api', 'web', 'src', 'features', 'home')
+const STUB_TSX = path.join(WEB, 'components', 'sections', 'stub.tsx')
+const RELEASE_TS = path.join(WEB, 'lib', 'stub-release.ts')
+
+// 切一个顶层声明：从锚点起到第一个「顶格的 }」为止。锚点找不到就非 0 退出，
+// 绝不退回去测一段旧代码。
+function slice(src, anchor, file) {
+  const i = src.indexOf(anchor)
+  if (i < 0) {
+    console.error(`anchor not found in ${file}: ${anchor}`)
+    process.exit(2)
+  }
+  const j = src.indexOf('\n}\n', i)
+  if (j < 0) {
+    console.error(`end of body after anchor not found in ${file}: ${anchor}`)
+    process.exit(2)
+  }
+  return src.slice(i, j + 3)
+}
+
+// 只去掉类型标注；出现别的 TS 语法就让 new Function 抛出来，宁可报错也不悄悄跑旧逻辑。
+function detypes(code) {
+  const stripped = code
+    .replace(/:\s*(string|number|boolean)\b/g, '')
+    .replace(/\bas\s+[A-Z]\w*/g, '')
+  if (/[<>]\s*\w+\[\]/.test(stripped) || /\binterface\b|\btype\s+\w+\s*=/.test(stripped)) {
+    console.error('unexpected TypeScript syntax in the extracted block; refusing to eval it')
+    process.exit(2)
+  }
+  return stripped
+}
+
+const tsx = fs.readFileSync(STUB_TSX, 'utf8')
+const rel = fs.readFileSync(RELEASE_TS, 'utf8')
+const bodyJoin = detypes(
+  slice(rel, 'export function joinDownload(', RELEASE_TS).replace(/^export /, '')
+)
+const bodyCmds = detypes(slice(tsx, 'const installCommands =', STUB_TSX))
+
+// joinDownload 是首页真在用的拼接函数（也单独有单测），这里连着求值，免得两边拼法走偏。
+const blocks = new Function(
+  `${bodyJoin}\n${bodyCmds}\nreturn installCommands`
+)()
+
+const argv = process.argv.slice(2)
+const FLAGS = { engine: true } // 不带值的开关，其余都吃掉下一个参数作值
+const opts = {}
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i]
+  if (!a.startsWith('--')) {
+    console.error(`unexpected argument: ${a}`)
+    process.exit(2)
+  }
+  const key = a.slice(2)
+  if (FLAGS[key]) {
+    opts[key] = true
+    continue
+  }
+  const next = argv[i + 1]
+  if (next === undefined || (next.startsWith('--') && key !== 'base')) {
+    console.error(`${a} needs a value`)
+    process.exit(2)
+  }
+  opts[key] = next
+  i++
+}
+const platform = opts.platform || 'linux'
+const version = opts.version || '0.0.0-test'
+const base = opts.base === undefined ? '' : opts.base
+const account = opts.account || 'demo'
+const engineKey = opts.key || 'sk-TESTKEY-0123456789'
+
+const found = blocks(version, base).find((b) => b.id === platform)
+if (!found) {
+  console.error(`no install block for platform '${platform}' on the homepage`)
+  process.exit(2)
+}
+
+let lines = found.lines.slice()
+if (opts.dump) {
+  fs.writeFileSync(opts.dump, lines.join('\n') + '\n')
+  process.exit(0)
+}
+if (!opts.run) {
+  console.error('usage: --dump <out> --platform p | --run <out.sh> [--platform p] [--engine]')
+  process.exit(2)
+}
+
+// 引擎参数：页面把它写在注释里（默认那条命令要保持短）。取注释里真正带 flag 的那几行，
+// 去掉 '# ' 再接到安装命令后面。
+let engineFlags = []
+if (opts.engine) {
+  engineFlags = lines
+    .filter((l) => /^\s*#\s+(-{1,2})(engine-base|api-key|EngineBase|ApiKey)\b/.test(l))
+    .map((l) => l.replace(/^\s*#\s*/, '').trim())
+  if (engineFlags.length < 1) {
+    console.error('no engine flags found in the page comments; the --engine case has nothing to run')
+    process.exit(2)
+  }
+  engineFlags = engineFlags
+    .map((f) =>
+      f.replace(/<your center username>/g, account).replace(/<engine key>/g, engineKey)
+    )
+}
+
+const out = opts.run
+if (out === true) {
+  console.error('--run needs an output file')
+  process.exit(2)
+}
+// 安装命令之后的那一行是「看日志」（journalctl / launchctl print / Get-Content），不是安装动作，
+// 逐字跑会挂在 tail -f 上，所以 --run 到安装器那一行为止；--dump 里它还在，给 grep 用。
+const stop = lines.findIndex(
+  (l) => /install\.sh|install-service\.ps1/.test(l) && !/^\s*#/.test(l)
+)
+if (stop < 0) {
+  console.error(`no installer invocation line found for platform '${platform}'`)
+  process.exit(2)
+}
+lines = lines.slice(0, stop + 1)
+const shell = lines
+  .map((l) => {
+    let s = l
+      .replace(/<your center username>/g, account)
+      .replace(/<engine key>/g, engineKey)
+    if (opts.engine && /install\.sh|install-service\.ps1/.test(s) && !/^\s*#/.test(s)) {
+      s = s + ' ' + engineFlags.join(' ')
+    }
+    return s
+  })
+  .join('\n')
+fs.writeFileSync(out, '#!/usr/bin/env bash\nset -euo pipefail\n' + shell + '\n')

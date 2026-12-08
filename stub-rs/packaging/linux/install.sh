@@ -27,7 +27,8 @@
 #      都认，行首空白也认；裸值、引号没闭合、同一个键重复都不算「有值」—— 既不敢猜，
 #      也不会当成没令牌去现场生成一个新的（换 token = 换一台节点），退 2 要求人工看这个文件。
 #
-# 两个参数的来源（参数没凑齐之前，本脚本不会安装、注册、enable 或启动任何东西）：
+# 参数从哪来（必填只有 --account；--secret 省略就现场生成。参数没凑齐之前，本脚本不会
+# 安装、注册、enable 或启动任何东西）：
 #   --account  你在中心（https://x.ei.ac.cn）的账号名。没有就先去登录 / 注册一个；
 #              安装器绝不替你填默认账号，缺了就明确报错并非 0 退出。
 #              配置里已有的 account 会被复用；传了个不一样的会退 2：换账号但沿用旧 token
@@ -39,6 +40,12 @@
 #       我们 ad-hoc 签名、不做 Developer ID 签名与公证，这是定下的取舍，不是漏做。
 #   --center   中心隧道地址（wss://…/satnet/tunnel）；公开版就是 wss://x.ei.ac.cn/satnet/tunnel。
 #   --engine-base 推理引擎基址：vllm / ollama / llama_cpp / trtllm / custom，或 http://127.0.0.1:8000。
+#   --api-key  引擎自己的密钥（引擎开了鉴权才需要：llama-server --api-key / vLLM --api-key）。
+#              桩在「桩 → 引擎」这一跳上带 Authorization: Bearer <key>；隧道请求里没有它，
+#              中心到桩用的是 link_secret，所以引擎密钥只能在桩这边给。
+#              值会写进配置文件（用户态 0600；--system 是 root:stubd 0640），不回显。
+#              不想让它出现在 ps / shell history 里就别用这个参数，改环境变量 STUB_API_KEY
+#              或直接写配置文件里的 api_key —— 三处同一优先级：命令行 > 环境变量 > 配置文件。
 set -eu
 umask 077
 
@@ -70,7 +77,7 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; UNINSTALL=0
+SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; API_KEY=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
@@ -78,8 +85,11 @@ while [ $# -gt 0 ]; do
     --account) [ $# -ge 2 ] || { echo "[err] --account 后面要跟值" >&2; exit 2; }; ACCOUNT="$2"; shift ;;
     --center) [ $# -ge 2 ] || { echo "[err] --center 后面要跟值" >&2; exit 2; }; CENTER="$2"; shift ;;
     # 引擎基址（vllm / ollama / llama_cpp / trtllm / custom 或 http://127.0.0.1:8000）。
-    # 首页推荐命令一定会带上这个参数，缺了它 = 未知参数 exit 2，等于首页命令装不上。
+    # 首页默认那条不带它（引擎在默认的 127.0.0.1:11434 就不用说），只在注释里给出可追加的写法；
+    # 参数名要是从首页注释里改掉，首页那块就装不上 —— packaging/tests/home-install-flow.sh 盯的就是这个。
     --engine-base) [ $# -ge 2 ] || { echo "[err] --engine-base 后面要跟值" >&2; exit 2; }; ENGINE="$2"; shift ;;
+    # 引擎密钥。装了服务之后它就活在配置文件里，不在服务命令行上（ps 看不到）。
+    --api-key) [ $# -ge 2 ] || { echo "[err] --api-key 后面要跟值" >&2; exit 2; }; API_KEY="$2"; shift ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
@@ -165,9 +175,24 @@ toml_get() { # $1=key $2=file
 
 # 要写进 toml 引号串里的值不该出现的字符：双引号会提前闭合字符串（能把后面的 key
 # 改掉），反斜杠是转义符，控制字符会直接把这一行打断（之前 --account 带引号能装坏）。
+# 换行 / 回车必须单独判：grep 是按行喂的，换行本身永远不会落在某一行里，所以
+# '[[:cntrl:]]' 那道门看不见它——实测 --api-key "$(printf 'a\nb')" 会一路通过，最后在
+# 配置里写出 `api_key = "a` + `b"` 这种断行 toml（多行粘贴就是这么进来的）。
+# dash 不支持 $'\n'，只能把真换行放进变量再匹配。
+NL='
+'
+CR="$(printf '\r')"
+has_line_break() {
+  case "$1" in
+    *"$NL"* | *"$CR"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 is_safe_value() {
   LC_ALL=C printf '%s' "$1" | LC_ALL=C grep -q '[^[:space:]]' || return 1
   case "$1" in *'"'* | *'\'*) return 1 ;; esac
+  has_line_break "$1" && return 1
   if LC_ALL=C printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
   return 0
 }
@@ -185,16 +210,25 @@ die_value() { printf '[err] %s\n' "$1" >&2; exit 2; }
 
 validate_value() {
   # 只校验「命令行传进来的值」：它们要被写进 toml，带引号/反斜杠/控制字符会写出坏文件。
+  # 报错时不回显 --api-key 的明文：错误信息会留在终端回滚缓冲和 CI 日志里，而那是某台机器的
+  # 引擎密钥。只说长度和毛病，不重复值本身（account / center 那类值照旧打印，排查时要用）。
+  SHOWN="$2"
+  case "$1" in api-key) SHOWN="（值不回显，${#2} 个字符）" ;; esac
   case "$2" in
     *[\"\\]*)
-      echo "[err] --$1 不能含双引号或反斜杠（会破坏 toml 字符串）：$2" >&2; exit 2 ;;
+      echo "[err] --$1 不能含双引号或反斜杠（会破坏 toml 字符串）：$SHOWN" >&2; exit 2 ;;
   esac
+  if has_line_break "$2"; then
+    echo "[err] --$1 里有换行 / 回车（多半是多行粘贴带进来的）：值必须是单独一行。$SHOWN" >&2; exit 2
+  fi
   if printf '%s' "$2" | LC_ALL=C grep -q '[[:cntrl:]]'; then
-    echo "[err] --$1 含控制字符（换行 / 制表符等），拒了：$2" >&2; exit 2
+    echo "[err] --$1 含控制字符（换行 / 制表符等），拒了：$SHOWN" >&2; exit 2
   fi
 }
-# 命令行给的值先验（--center / --engine-base 可能还没套默认值，用 :- 兜住 set -u）。
-for _pair in "account=${ACCOUNT:-}" "secret=${SECRET:-}" "center=${CENTER_URL:-}" "engine-base=${ENGINE_BASE:-}"; do
+# 命令行给的值先验（--center / --engine-base / --api-key 可能压根没传，用 :- 兜住 set -u）。
+# 变量名必须跟上面解析出来的一致：这里曾写成 CENTER_URL / ENGINE_BASE，脚本里没有这两个
+# 变量，于是 --center 与 --engine-base 实际上从没经过这道门（下面动手写文件前还有一道）。
+for _pair in "account=${ACCOUNT:-}" "secret=${SECRET:-}" "center=${CENTER:-}" "engine-base=${ENGINE:-}" "api-key=${API_KEY:-}"; do
   _value=${_pair#*=}
   if [ -n "$_value" ]; then validate_value "${_pair%%=*}" "$_value"; fi
 done
@@ -330,6 +364,14 @@ fi
 if [ -n "$ENGINE" ]; then
   is_safe_value "$ENGINE" || die_value "engine_base 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
 fi
+if [ -n "$API_KEY" ]; then
+  is_safe_value "$API_KEY" || die_value "api-key 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+  # 粘密钥最常见的错是把 "Bearer " 一起粘进来。桩加载时会自己摘掉，这里先说一句，
+  # 免得配置文件里留下一条「看起来带前缀」的值，下次被人手工复制到别处就用错了。
+  case "$API_KEY" in
+    [Bb][Ee][Aa][Rr][Ee][rR][[:space:]]*) echo "[i ] --api-key 里带了 "Bearer " 前缀，桩加载时会摘掉（它自己会加）；这里按原样写入。" ;;
+  esac
+fi
 
 TMPCFG=""
 cleanup_tmp() { if [ -n "$TMPCFG" ] && [ -f "$TMPCFG" ]; then rm -f "$TMPCFG"; fi; }
@@ -426,8 +468,22 @@ if [ -n "$ENGINE" ]; then
   # engine_base 同理：vllm / ollama / llama_cpp / trtllm / custom，或直接 http://127.0.0.1:8000。
   set_toml engine_base "$ENGINE"
 fi
+if [ -n "$API_KEY" ]; then
+  # 引擎密钥落在配置文件里，而不是拼进 systemd/launchd 的命令行：命令行上的密钥
+  # 谁都看得见（ps、进程列表、服务定义），文件权限是我们能控制的。
+  set_toml api_key "$API_KEY"
+fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
 echo "[i ] 身份参数已写入 $CFG（account 来源：$ACCOUNT_SRC；link_secret 来源：$SECRET_SRC）"
+if [ -n "$API_KEY" ]; then
+  echo "[i ] 引擎密钥已写入 $CFG（${#API_KEY} 个字符，值不回显）。只有「桩 → 引擎」这一跳会带上它。"
+elif [ -n "$ENGINE" ]; then
+  toml_get api_key "$CFG" >/dev/null 2>&1 || true
+  if [ -z "${TOML_VAL:-}" ]; then
+    echo "[i ] 换了引擎地址但没带 --api-key，配置里也没有 api_key：引擎若开了鉴权会 401。"
+    echo "     那种情况加一个 --api-key <引擎密钥> 重跑本脚本即可（或 export STUB_API_KEY）。"
+  fi
+fi
 
 # 用包里这个刚解出来的二进制验一遍配置（用的是 $BIN，不是还没装的 DEST_BIN）：
 # 验的是「这台机器起不起得来」，不是「我手写猜的 key 对不对」—— 两边共用同一份解析器，

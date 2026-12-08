@@ -5,6 +5,7 @@
 #   已经有合法值的不会被动过。中心地址默认取 stubd.exe 里烘的值（公开版 wss://x.ei.ac.cn/satnet/tunnel）。
 #   可选：-Secret <管理员 rotate 后给你的新令牌>
 #         -Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
+#         -ApiKey <引擎密钥，引擎开了鉴权才需要>
 #         -InstallDir C:\ProgramData\satnet  -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
 #
 # 装到哪里、配置读哪里：
@@ -28,6 +29,9 @@ param(
     # 不静默填默认账号（填错/不填的收益会进管理员配的 node_owner 户头）。
     [string]$Account = "",
     [string]$EngineBase = "",
+    # 引擎自己的密钥（llama-server --api-key / vLLM --api-key）。落在 config.toml 里，
+    # 不拼进计划任务的命令行：命令行上的密钥在进程列表里谁都看得见。
+    [string]$ApiKey = "",
     [string]$InstallDir = "$env:ProgramData\satnet",
     [string]$RunAsUser = "$env:USERDOMAIN\$env:USERNAME",
     [string]$TaskName = "satnet-stubd"
@@ -139,7 +143,7 @@ if (-not $Secret) {
 if ($Secret.Length -lt $SecretMinChars) {
     FailValue "link_secret 太短（当前 $($Secret.Length) 个字符，至少 $SecretMinChars；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 -Secret <新令牌> 传进来。"
 }
-foreach ($value in @($Account, $Secret, $Center, $EngineBase)) {
+foreach ($value in @($Account, $Secret, $Center, $EngineBase, $ApiKey)) {
     if ($value -match '["\\\x00-\x1f\x7f]') { FailValue "配置值不能含双引号、反斜杠或控制字符（会写坏 $cfg）" }
 }
 if ($Secret -notmatch '^[0-9a-fA-F]+$') {
@@ -157,6 +161,7 @@ Set-TomlValue "account" $Account
 Set-TomlValue "link_secret" $Secret
 if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
 if ($EngineBase) { Set-TomlValue "engine_base" $EngineBase }
+if ($ApiKey) { Set-TomlValue "api_key" $ApiKey }        # 只用于「桩 → 引擎」这一跳
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # 先收紧目录 ACL，再写凭据或开机启动文件。
@@ -178,6 +183,12 @@ icacls $cfg /inheritance:r /grant:r "SYSTEM:F" "${RunAsUser}:F" "BUILTIN\Adminis
 if ($LASTEXITCODE -ne 0) { Fail "无法保护配置文件（icacls 失败）。" }
 $ConfigOrigin = if ($SeededFromExample) { "配置由随包示例生成" } else { "沿用已有配置" }
 Write-Host "身份参数已写入 $cfg（account 来源：$AccountSource；link_secret 来源：$SecretSource；$ConfigOrigin）"
+# 引擎密钥说一句就够：它落在配置文件里（不在计划任务命令行上），且只用于「桩 → 引擎」。
+if ($ApiKey) {
+    Write-Host "引擎密钥已写入 $cfg（$($ApiKey.Length) 个字符，值不回显）：只有「桩 → 引擎」这一跳会带上它。"
+} elseif ($EngineBase -and -not (Read-TomlValue "api_key")) {
+    Write-Host "[i ] 换了引擎地址但配置里没有 api_key：引擎若开了鉴权会 401（加 -ApiKey <引擎密钥> 重跑，或在配置里写 api_key）。"
+}
 
 # 用刚装的二进制验一遍配置：两边共用同一份解析器，脚本自己猜一遍校验迟早和真代码分叉。
 # 这里失败就退出：仍然没有注册计划任务、没有启动。
