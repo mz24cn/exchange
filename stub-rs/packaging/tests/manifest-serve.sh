@@ -55,11 +55,16 @@ while read -r tgt f; do
     for try in 1 2 3; do
       g=$(curl -sL -m 30 -o /dev/null -w '%{http_code}' -r 0-0 "https://github.com/${STUB_GH_REPO:-mz24cn/exchange}/releases/download/v${ver}/$f")
       case "$g" in 200|206) break;; esac
+      # 跟到 objects.githubusercontent.com 那一跳偶尔 000（这台机器对那个域名时通时不通），
+      # 但 github.com 自己回的 302 已经证明「这个 release 里有这个资产」——缺资产时它回 404。
+      # 字节对不对由下面的镜像 sha 复核，不靠这里。
+      r=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "https://github.com/${STUB_GH_REPO:-mz24cn/exchange}/releases/download/v${ver}/$f")
+      case "$r" in 302|301) g=$r; break;; esac
       [ "$try" != 3 ] && sleep 5
     done
   fi
   l=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -r 0-0 "$BASE/satnet-stub-dist/$f")
-  case "$g" in skip) say_ok "release 资产 $tgt（STUB_SKIP_GH=1 跳过）";; 200|206) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
+  case "$g" in skip) say_ok "release 资产 $tgt（STUB_SKIP_GH=1 跳过）";; 200|206|301|302) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
   case "$l" in 200|206) say_ok "中心镜像可达 $tgt ($l)";; *) say_no "中心镜像 $tgt -> $l";; esac
 done < "$TMPD/pairs.txt"
 
