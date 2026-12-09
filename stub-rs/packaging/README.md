@@ -59,6 +59,19 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
    少第一步就会出现「清单是新版、二进制里嵌的还是旧包」（0.1.2 踩过：新二进制里 0.1.2 出现 0 次、
    0.1.1 还有 22 处）。自检：`grep -c 'stubd-<新ver>-macos-arm64' 二进制` 非 0、旧版本号 0 次。
    往运行中的容器 `docker cp` 一重启就没了。
+5. **线上换版不必重编中心：`STUB_LIVE_DIR`**。中心把 `/satnet-stub-manifest.json` 与
+   `/satnet-stub-dist/<包>` 两条路径优先指向 `$SATNET_STUB_DIR`（其余仍走内嵌那份，白名单只有
+   这两条 —— 同一个数据目录里还有 SQLite 库和会话密钥）。于是发版只剩「换文件」：
+
+   ```bash
+   STUB_LIVE_DIR=/var/lib/new-api/satnet-stub ./packaging/mirror-manifest-to-center.sh
+   rsync -a /var/lib/new-api/satnet-stub/ 中心机:/var/lib/new-api/satnet-stub/
+   ```
+
+   首页上本来就没有版本号（它读清单），所以不必把 URL 写成 `latest`：清单就是那个 latest 指针，
+   包名仍带版本、sha256 仍跟包绑定，旧版本的包留在目录里旧链接也照用。脚本按「先包后清单」写，
+   缺包时整次拒绝（`tests/live-dir.sh`）。清单响应带 `Cache-Control: no-store` 且不进压缩字节
+   缓存，否则要等中心那条 `max-age=604800` 才被浏览器看见。详见 `new-api/docs/07` §1.2。
 
 失败时怎么看日志：Actions 的 runs/jobs/artifacts 三个 REST 接口对匿名请求一律 404（公开仓库
 也一样），开发机上通常只有 SSH key。所以除了 `gh issue` 那条通道，`ci-diag.sh` 会把日志按 job

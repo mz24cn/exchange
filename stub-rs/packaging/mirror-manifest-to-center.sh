@@ -119,3 +119,43 @@ os.replace(tmp, manifest_path)
 print(f"  下载地址: {before or '（无）'}\n     -> {base or '（清空：首页显示「向管理员索取安装包」）'}")
 print(f"  已写入: {manifest_path}")
 PY
+
+# ---------------------------------------------------------------------------
+# STUB_LIVE_DIR：顺手备好中心「原地换版」用的目录（docs/07 §1.1）。
+#
+# 中心把 SATNET_STUB_DIR 指到这个目录后，发一版桩只剩两件事：往 dist/ 放包、
+# 换 satnet-stub-manifest.json。前端不用重编，中心二进制也不用重编 —— 首页本来
+# 就不写版本号，它读清单，清单里写的是哪版就是哪版。
+#
+# 写入顺序刻意为「先包后清单」：清单先落地会留出「清单已换、包还没到」的中间态，
+# 那几分钟首页给出的链接是 404。
+# ---------------------------------------------------------------------------
+LIVE="${STUB_LIVE_DIR:-}"
+if [ -n "$LIVE" ]; then
+  mver=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$MANIFEST")
+  names=$(python3 -c "
+import json,sys
+m = json.load(open(sys.argv[1], encoding='utf-8'))
+for a in (m.get('artifacts') or m.get('targets') or []):
+    print(a.get('file') or a.get('artifact') or '')
+" "$MANIFEST")
+  mkdir -p "$LIVE/dist"
+  copied=0
+  for f in $names; do
+    [ -n "$f" ] || continue
+    [ -f "$MIRROR/$f" ] || { echo "镜像目录里缺 $f，不写 $LIVE" >&2; exit 1; }
+    cp -f "$MIRROR/$f" "$LIVE/dist/$f.tmp" && mv -f "$LIVE/dist/$f.tmp" "$LIVE/dist/$f"
+    chmod 0644 "$LIVE/dist/$f"
+    copied=$((copied + 1))
+  done
+  # 校验和文件也带上：运维想自己再核一遍不必翻 GitHub。它不在 Web 白名单里，只给机器上的人看。
+  if ls "$MIRROR"/stubd-"$mver"-SHA256SUMS.txt >/dev/null 2>&1; then
+    cp -f "$MIRROR"/stubd-"$mver"-SHA256SUMS.txt "$LIVE/dist/"
+  fi
+  printf '%s\n' "$mver" > "$LIVE/VERSION"
+  cp -f "$MANIFEST" "$LIVE/satnet-stub-manifest.json.tmp"
+  mv -f "$LIVE/satnet-stub-manifest.json.tmp" "$LIVE/satnet-stub-manifest.json"
+  echo "  原地换版目录: $LIVE（$copied 个包，版本 $mver）"
+  echo "     上线：rsync -a $LIVE/ 机器:/var/lib/new-api/satnet-stub/"
+  echo "     中心：SATNET_STUB_DIR=/var/lib/new-api/satnet-stub（只需设一次）"
+fi
