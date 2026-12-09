@@ -156,6 +156,6 @@ for a in (m.get('artifacts') or m.get('targets') or []):
   cp -f "$MANIFEST" "$LIVE/satnet-stub-manifest.json.tmp"
   mv -f "$LIVE/satnet-stub-manifest.json.tmp" "$LIVE/satnet-stub-manifest.json"
   echo "  原地换版目录: $LIVE（$copied 个包，版本 $mver）"
-  echo "     上线：rsync -a $LIVE/ 机器:/var/lib/new-api/satnet-stub/"
-  echo "     中心：SATNET_STUB_DIR=/var/lib/new-api/satnet-stub（只需设一次）"
+  echo "     上线：把 $LIVE/ 同步到中心 SATNET_STUB_DIR 指向的目录（清单要最后落）"
+  echo "     中心：SATNET_STUB_DIR 只需设一次，且必须在卷上（中心 docs/07 §1.2、§2.1 有实际路径）"
 fi

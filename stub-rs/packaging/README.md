@@ -64,9 +64,15 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
    这两条 —— 同一个数据目录里还有 SQLite 库和会话密钥）。于是发版只剩「换文件」：
 
    ```bash
-   STUB_LIVE_DIR=/var/lib/new-api/satnet-stub ./packaging/mirror-manifest-to-center.sh
-   rsync -a /var/lib/new-api/satnet-stub/ 中心机:/var/lib/new-api/satnet-stub/
+   STUB_LIVE_DIR=/tmp/satnet-stub-live ./packaging/mirror-manifest-to-center.sh
+   # 上传分两步，顺序仍是「先包后清单」—— rsync -a 整目录不保证清单最后落：
+   #   tar -C $LIVE -cz dist VERSION | ssh 中心 'tar -xz -C <SATNET_STUB_DIR 的宿主路径>'
+   #   cat $LIVE/satnet-stub-manifest.json | ssh 中心 'cat > …/.manifest.tmp && mv 到位'
    ```
+
+   （中心机 `x.ei.ac.cn` = `172.28.233.51`，ssh 别名 `satnet-prod`，换版目录在宿主
+   `/opt/new-api/data/satnet-stub`。那台机的 sshd 对新连接限速：别用 rsync、别并发开会话，
+   见 `new-api/docs/07` §2.1。）
 
    首页上本来就没有版本号（它读清单），所以不必把 URL 写成 `latest`：清单就是那个 latest 指针，
    包名仍带版本、sha256 仍跟包绑定，旧版本的包留在目录里旧链接也照用。脚本按「先包后清单」写，
