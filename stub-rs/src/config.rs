@@ -457,24 +457,53 @@ pub fn mask_secret(v: &str) -> String {
     format!("set({} 字符)", v.chars().count())
 }
 
+/// 配置文件读不到时的报错。光一个 errno（"Permission denied (os error 13)"）外人几乎
+/// 没法下手：不知道是查文件还是查目录 —— 而这两者都得查。实测 `/etc/stubd` 被
+/// `umask 077` 建成 0700 root:root 时，文件就算 0640 root:stubd 也读不到，服务只报
+/// 「link_secret 未设置或过短」，看起来像安装器没把令牌写进去。
+fn config_access_error(path: &str, e: &std::io::Error) -> anyhow::Error {
+    let dir = std::path::Path::new(path)
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ".".to_string());
+    anyhow!(
+        "读取配置 {path} 失败: {e}\n  \
+         服务模式（systemd / LaunchDaemon 通常以 stubd 账号跑）两样都要放开：\n  \
+          文件  chown root:stubd {path} && chmod 640 {path}\n  \
+          目录  chown root:stubd {dir} && chmod 750 {dir}\n  \
+         目录进不去时文件权限再对也读不到（连 stat 都失败）。确认一句：\n  \
+          sudo -u stubd test -r {path} && echo 读得到"
+    )
+}
+
 impl Config {
     pub fn resolve(cli: &Cli) -> Result<Config> {
         let mut file = FileConfig::default();
+        let explicit_config = cli.config.is_some()
+            || std::env::var_os("STUB_CONFIG").is_some_and(|v| !v.is_empty());
         let path = cli
             .config
             .clone()
             .or_else(|| env("STUB_CONFIG"))
             .unwrap_or_else(default_config_path);
-        if std::path::Path::new(&path).exists() {
-            // 读不到配置文件时，裸 errno（"Permission denied (os error 13)"）对外部
-            // 用户几乎没法下手：不知道是哪个文件、也不知道服务账号读没权限。
-            let text = std::fs::read_to_string(&path).map_err(|e| {
-                anyhow!(
-                    "读取配置 {path} 失败: {e}\n  \
-                     服务模式下最常见的原因是文件权限：deb/系统安装应让运行用户可读，\n  \
-                     例如 chown root:stubd {path} && chmod 640 {path}（用 stubd 跑服务时）"
-                )
-            })?;
+        // 这里不能拿 exists() 当门：目录不可进入时它也返回 false，于是「读不到配置」
+        // 被当成「没有配置」，往下走就变成一句误导性的 link_secret 未设置。
+        let loaded = match std::fs::metadata(&path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if explicit_config {
+                    return Err(anyhow!(
+                        "配置文件不存在：{path}（--config / STUB_CONFIG 指的路径写错了？\n  \
+                         确实没有配置文件就别指它，stubd 会按默认位置找）"
+                    ));
+                }
+                false
+            }
+            Err(e) => return Err(config_access_error(&path, &e)),
+        };
+        if loaded {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| config_access_error(&path, &e))?;
             // Windows PowerShell 写出来的 UTF-8 常带 BOM。BOM 不算空白，TOML 会把
             // 它并进第一个键名（报 invalid key），桩起不来且线索很难懂，这里吃掉。
             let text = text
@@ -833,6 +862,60 @@ mod tests {
         ]);
         let cfg2 = super::Config::resolve(&cli2).expect("带 --center 应能解析");
         assert_eq!(cfg2.center_url, "ws://127.0.0.1:3002/satnet/tunnel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 装成服务时最容易踩的是「配置读不到」，而它过去会被当成「没有配置」：
+    /// 实测 /etc/stubd 是 0700 root:root（install.sh 开头 umask 077 建出来的）时，
+    /// User=stubd 的桩报的是「link_secret 未设置或过短」，怎么看都像安装器没写令牌。
+    /// 现在两种情况都必须说清是谁的锅：路径不存在 / 读不了。
+    #[test]
+    fn explicit_missing_config_is_an_error_instead_of_silent_defaults() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-ghost-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let ghost = dir.join("nope.toml");
+        let cli = super::Cli::parse_from(["stubd", "--config", ghost.to_str().unwrap()]);
+        let err = super::Config::resolve(&cli).expect_err("--config 指到不存在的文件要报错");
+        assert!(
+            err.to_string().contains("配置文件不存在"),
+            "报错要直说路径不存在：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_says_its_a_permission_problem_not_a_missing_secret() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("stubd-perm-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\n",
+        )
+        .expect("写临时配置");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if std::fs::File::open(&dir).is_ok() {
+            // root 无视权限位，这台机器上这条断言没意义（CI 常以 root 跑）。
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let err = super::Config::resolve(&cli).expect_err("目录进不去时必须报错");
+        let msg = err.to_string();
+        assert!(msg.contains("读取配置"), "报错得说是读配置失败：{msg}");
+        assert!(msg.contains("chmod 750"), "报错得给出目录的修法：{msg}");
+        assert!(!msg.contains("link_secret"), "别把权限问题说成令牌问题：{msg}");
+
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -405,9 +405,25 @@ if [ "$(id -u)" = "0" ]; then
   MODE="$(stat -c '%a' /etc/stubd/config.toml)"; OWNER="$(stat -c '%U:%G' /etc/stubd/config.toml)"
   [ "$MODE" = "640" ] && ok "配置权限 640" || bad "配置权限应 640，实际 $MODE"
   [ "$OWNER" = "root:stubd" ] && ok "配置属主 root:stubd" || bad "配置属主应 root:stubd，实际 $OWNER"
+  DMODE="$(stat -c '%a' /etc/stubd)"; DOWNER="$(stat -c '%U:%G' /etc/stubd)"
+  [ "$DMODE" = "750" ] && ok "/etc/stubd 目录 750" || bad "/etc/stubd 目录应 750（服务账号要进得去），实际 $DMODE"
+  [ "$DOWNER" = "root:stubd" ] && ok "/etc/stubd 目录属主 root:stubd" || bad "/etc/stubd 目录属主应 root:stubd，实际 $DOWNER"
+  su -s /bin/sh stubd -c 'test -r /etc/stubd/config.toml' 2>/dev/null \
+    && ok "服务账号 stubd 读得到配置" || bad "stubd 读不到 /etc/stubd/config.toml（服务只会报 link_secret 未设置）"
+  grep -q 'su -s /bin/sh stubd' "$SRC_INSTALL" \
+    && ok "install.sh 会用服务账号再自检一遍" || bad "install.sh 少了服务账号自检：root 装的时候看不出目录权限问题"
   SYSCFG_SEC="$(cfg_get link_secret /etc/stubd/config.toml)"
   [ "${#SYSCFG_SEC}" -eq 64 ] && ok "系统级也自动生成了 secret" || bad "系统级 secret 不合规 len=${#SYSCFG_SEC}"
   case "$(cat "$WORK/systemctl.log")" in *status*) bad "安装脚本不该把服务状态查询当成安装步骤" ;; *) ok "没多余的状态调用" ;; esac
+  t "老机器上 /etc/stubd 是 0700 root:root 时，重装要把它修回来（install.sh 自己的 umask 077 就能造出这种目录）"
+  chmod 700 /etc/stubd; chown root:root /etc/stubd
+  : > "$SYSCCTL_LOG"
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system 2>&1); CODE=$?
+  code_is 0
+  [ "$(stat -c '%a %U:%G' /etc/stubd)" = "750 root:stubd" ] && ok "目录修成 750 root:stubd" \
+    || bad "目录没修：$(stat -c '%a %U:%G' /etc/stubd)"
+  su -s /bin/sh stubd -c 'test -r /etc/stubd/config.toml' 2>/dev/null && ok "修完 stubd 读得到" \
+    || bad "修完 stubd 还是读不到"
   t "重装不带 --account：secret 与 account 都原样保留"
   : > "$SYSCCTL_LOG"
   OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system 2>&1); CODE=$?

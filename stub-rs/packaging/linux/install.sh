@@ -383,7 +383,6 @@ trap cleanup_tmp EXIT INT TERM
 if [ "$SYSTEM" = "1" ]; then
   if [ "$(id -u)" != "0" ]; then echo "[err] --system 需要 root（要装系统级单元）。改用不带 --system 的用户级安装，或 sudo" >&2; exit 1; fi
   mkdir -p /etc/stubd
-  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
   ensure_user() {
     # 专用用户 + 配置目录组可读：root 写的 0600 配置才能让服务进程读到，
     # 同时不放空成 0644（含令牌，别的本地用户不该读得到）。
@@ -397,6 +396,20 @@ if [ "$SYSTEM" = "1" ]; then
     fi
   }
   ensure_user
+  ensure_config_dir() {
+    # 目录本身也要让服务账号进得去：文件设成 0640 root:stubd 没用，
+    # /etc/stubd 是 0700 root:root 时 stubd 连 stat 都失败（exists() 直接返回 false）。
+    # 实测这样装完：服务 5 秒一次一直重启，日志只说「link_secret 未设置或过短」，
+    # 看不出真正原因是目录权限 —— 所以这里显式钉死 0750 root:stubd。
+    # （脚本开头 umask 077，mkdir 出来的正是 0700，不钉就一定踩。）
+    if id stubd >/dev/null 2>&1; then
+      chown root:stubd /etc/stubd && chmod 0750 /etc/stubd
+    else
+      chmod 0700 /etc/stubd   # 没有 stubd 用户：配置只能 root:root 0600，服务得以 root 跑
+    fi
+  }
+  ensure_config_dir
+  [ -f "$CFG" ] || install -m 600 "$EXAMPLE" "$CFG"
   ensure_state_dir() {
     # 账本目录：单元里 Environment=HOME 与 STUB_STATE_DIR 都指向它。
     # 不提前建的话 stubd 启动时才建，权限由 umask 决定，容易开成 0777。
@@ -507,6 +520,20 @@ fi
 if [ "$(uname -s)" = "Darwin" ]; then
   # launchd / 终端起的进程都受 Gatekeeper 检查，装到 /usr/local/bin 的那份也要清隔离位。
   command -v xattr >/dev/null 2>&1 && xattr -d com.apple.quarantine "$DEST_BIN" 2>/dev/null || true
+fi
+# 用「服务真正会用的那个账号」再自检一遍：root 装的时候什么都读得到，User=stubd 起不来
+# 只有这一步才暴露（实测 /etc/stubd 被 umask 077 建成 0700 root:root，服务一直重启）。
+# 放在 enable/start 之前 —— 失败就不留一个开机自启的坏服务；配置与二进制都已落盘，修好重跑即可。
+if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && id stubd >/dev/null 2>&1; then
+  if ! su -s /bin/sh stubd -c "\"$DEST_BIN\" --config \"$CFG\" --print-paths" >/dev/null 2>&1; then
+    echo "[err] 以服务账号 stubd 自检失败（systemd 单元里就是用它跑的）：" >&2
+    su -s /bin/sh stubd -c "\"$DEST_BIN\" --config \"$CFG\" --print-paths" 2>&1 | sed 's/^/[err]   /' >&2
+    echo "[err] 权限先照这个修（目录本身要能让属组进入，只改文件不够）：" >&2
+    echo "[err]   chown root:stubd /etc/stubd && chmod 750 /etc/stubd" >&2
+    echo "[err]   当前：$(ls -ld /etc/stubd 2>/dev/null | awk '{print $1, $3, $4}') / $(ls -l "$CFG" 2>/dev/null | awk '{print $1, $3, $4}')" >&2
+    echo "[err] 没有 enable、没有启动服务。" >&2
+    exit 1
+  fi
 fi
 if [ "$SYSTEM" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
   if [ -f "$PLIST" ]; then

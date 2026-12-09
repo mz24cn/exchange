@@ -15,6 +15,12 @@ fi
 mkdir -p /var/lib/stubd /etc/stubd
 chown stubd:stubd /var/lib/stubd
 chmod 750 /var/lib/stubd
+# /etc/stubd 本身也要 root:stubd 0750：服务用户进不去这个目录的话，配置文件就算
+# 0640 root:stubd 也读不到（连 stat 都会失败），桩起来后只会报「link_secret 未设置」。
+# 这里显式设一遍，是为了覆盖「之前用 install.sh --system 装过、目录被 umask 077 建成
+# 0700 root:root」的机器 —— 那种情况下 dpkg 升级不会碰这个目录，坏状态会一直留着。
+chown root:stubd /etc/stubd
+chmod 750 /etc/stubd
 
 if [ ! -f /etc/stubd/config.toml ]; then
     cp /etc/stubd/config.example.toml /etc/stubd/config.toml
@@ -27,7 +33,8 @@ chmod 640 /etc/stubd/config.toml
 if command -v su >/dev/null 2>&1 && id stubd >/dev/null 2>&1; then
     if ! su -s /bin/sh stubd -c 'test -r /etc/stubd/config.toml' 2>/dev/null; then
         echo "警告：stubd 用户读不到 /etc/stubd/config.toml，服务会起不来。" >&2
-        echo "      修：chown root:stubd /etc/stubd/config.toml && chmod 640 /etc/stubd/config.toml" >&2
+        echo "      文件：chown root:stubd /etc/stubd/config.toml && chmod 640 /etc/stubd/config.toml" >&2
+        echo "      目录：chown root:stubd /etc/stubd && chmod 750 /etc/stubd   # 进不去目录同样读不到" >&2
     fi
 fi
 
