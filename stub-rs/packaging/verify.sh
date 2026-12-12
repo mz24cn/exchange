@@ -15,6 +15,32 @@ ok()   { printf '  OK   %s\n' "$1"; }
 bad()  { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
 note() { printf '  ..   %s\n' "$1"; }
 
+# ---------------- 仓库侧门禁（跟具体产物无关，先跑）----------------
+# 包体自检只能保证「这一份包里的 install.sh」能跑；仓库里另外几十个 .sh / .ps1
+# （测试脚本、门禁脚本、发布脚本）坏在同样的坑上，而 CI 的 macos job 用的就是
+# /usr/bin/bash = 3.2。0.1.6 那轮 install-identity.sh 里一个裸 $CODE 紧跟全角括号
+# 就是这么炸的 —— 测试脚本自己炸比 install.sh 炸更难查：它只在 macos runner 上红。
+# $SHFILES 故意不加引号展开：这里全是 packaging 下的路径，不含空格；用 -print0
+# 就得把结果过一层子 shell，得不偿失。
+SHFILES=$(find "$HERE" -name '*.sh' -not -path '*/dist/*' 2>/dev/null | sort)
+if [ -n "$SHFILES" ]; then
+  if bash "$HERE/bash32-lint.sh" $SHFILES >/dev/null 2>&1; then
+    ok "仓库 $(printf '%s\n' $SHFILES | wc -l) 个 .sh 兼容 bash 3.2"
+  else
+    bad "有 .sh 在 bash 3.2 下会炸（看 bash32-lint.sh 的输出）"
+    bash "$HERE/bash32-lint.sh" $SHFILES 2>&1 | grep '^\[err\]' | head -5 | sed 's/^/       /'
+  fi
+fi
+PS1FILES=$(find "$HERE" -name '*.ps1' 2>/dev/null | sort)
+if [ -n "$PS1FILES" ]; then
+  if bash "$HERE/ps1-lint.sh" $PS1FILES >/dev/null 2>&1; then
+    ok "仓库 $(printf '%s\n' $PS1FILES | wc -l) 个 .ps1 带 UTF-8 BOM、无 PS7 专属语法"
+  else
+    bad "有 .ps1 会被 PowerShell 5.1 按 ANSI 代码页读坏（看 ps1-lint.sh 的输出）"
+    bash "$HERE/ps1-lint.sh" $PS1FILES 2>&1 | grep '^\[err\]' | head -5 | sed 's/^/       /'
+  fi
+fi
+
 [ -d "$OUT" ] || { echo "找不到产物目录: $OUT"; exit 2; }
 cd "$OUT"
 

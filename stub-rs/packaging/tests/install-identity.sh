@@ -333,7 +333,7 @@ code_is 0
 t "--name 后面漏值 → 停手（别把下一个参数当名字吞掉）"
 home_reset
 OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --account alice --name 2>&1); CODE=$?
-[ "$CODE" = "2" ] && ok "漏值退出码 2（实际 $CODE）" || bad "漏值应退 2，实际 $CODE：$(printf '%s' "$OUT" | tail -1)"
+[ "$CODE" = "2" ] && ok "漏值退出码 2（实际 ${CODE}）" || bad "漏值应退 2，实际 ${CODE}：$(printf '%s' "$OUT" | tail -1)"
 absent "$CFG_USER" "漏值时没先写配置"
 t "--name 含双引号 → 拒写（TOML 会被破坏）"
 home_reset
