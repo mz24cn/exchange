@@ -73,9 +73,11 @@ except UnicodeDecodeError as e:
 # 模拟「没 BOM 时被 ANSI 解码」的后果。ANSI 解码几乎不会抛（未知字节走 replace），
 # 所以真正要比的是：误读之后定界符 / 括号的数量有没有变。
 # 扫多个代码页而不是只扫 cp936 —— 这不是中文 Windows 独有的坑：UTF-8 三字节中文的
-# 中间字节常落在 0x91-0x94，而 cp1252（西欧 Windows）把 0x91-0x94 直接定义成 ‘ ’ “ ”。
-# 实测 0.1.6 那份脚本：cp936 误读凭空多出 1 个定界符，cp1252 凭空多出 183 个。
-# 也就是说这套包在任何语言的 Windows PowerShell 5.1 上都装不上，只有 PS7（默认 UTF-8）能跑。
+# 中间字节常落在 0x91-0x94，而 cp1252（西欧）/ cp1251（俄文）把这些单字节直接定义成
+# ‘ ’ “ ”，不需要像双字节代码页那样配对。实测线上 0.1.6 那份 install-service.ps1
+# （正确解出来弯引号 0 个）：cp936 多 1 个、cp949 多 1 个、cp1252 与 cp1251 各多 162 个，
+# cp932 / cp850 结构不炸但消息全乱。也就是说这套包在任何语言的 Windows PowerShell 5.1
+# 上都装不上（西欧/俄文错得比中文还多两个数量级），只有 PS7（默认 UTF-8）能跑。
 swallow = ""
 if utf8_text is not None:
     worst = None   # (codepage, dq, db, extra)
