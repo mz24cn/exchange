@@ -527,6 +527,14 @@ if [ -n "$API_KEY" ]; then
   # 谁都看得见（ps、进程列表、服务定义），文件权限是我们能控制的。
   set_toml api_key "$API_KEY"
 fi
+if [ -n "$NAME" ]; then
+  # 中心在建节点那一刻读一次 name/device，之后再改不刷新已建档的显示名 —— 所以
+  # 只能由安装器在这一次写进去。
+  set_toml name "$NAME"
+fi
+if [ -n "$DEVICE" ]; then
+  set_toml device "$DEVICE"
+fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
 echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
 if [ -n "$NAME" ] || [ -n "$DEVICE" ]; then

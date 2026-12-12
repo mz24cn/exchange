@@ -321,6 +321,36 @@ home_reset
 run_user --account alice --api-key 'sk-ONLY-KEY-999999'
 code_is 0
 [ "$(cfg_get api_key "$CFG_USER")" = "sk-ONLY-KEY-999999" ] && ok "api_key 落盘" || bad "只给密钥时没写：$(cfg_get api_key "$CFG_USER")"
+# 名字与硬件：中心在建节点那一刻取一次 name/device，之后再改不刷新显示名。
+# 缺省时中心拿 account 当节点名 —— mike 三台机器在中心全显示成 mike，出问题分不出谁是谁；
+# 引擎走 OpenAI 兼容口时 stubd 自报不了显存，device 是唯一的硬件入口。
+t "--name / --device 写进 config（中心建档那一刻取的就是这两个）"
+home_reset
+run_user --account alice --name office-4090 --device 'RTX 4090 24GB'
+code_is 0
+[ "$(cfg_get name "$CFG_USER")" = "office-4090" ] && ok "name 落盘" || bad "name 没写对：$(cfg_get name "$CFG_USER")"
+[ "$(cfg_get device "$CFG_USER")" = "RTX 4090 24GB" ] && ok "device 落盘（带空格也要整体写）" || bad "device 没写对：$(cfg_get device "$CFG_USER")"
+t "--name 后面漏值 → 停手（别把下一个参数当名字吞掉）"
+home_reset
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --account alice --name 2>&1); CODE=$?
+[ "$CODE" = "2" ] && ok "漏值退出码 2（实际 $CODE）" || bad "漏值应退 2，实际 $CODE：$(printf '%s' "$OUT" | tail -1)"
+absent "$CFG_USER" "漏值时没先写配置"
+t "--name 含双引号 → 拒写（TOML 会被破坏）"
+home_reset
+run_user --account alice --name 'bad"name'
+[ "$(cfg_get name "$CFG_USER")" = "" ] && ok "含双引号的 name 没落盘" || bad "含双引号的 name 写进去了：$(cfg_get name "$CFG_USER")"
+t "不传 --name/--device → 不写空键，并提示中心会显示成账号名"
+home_reset
+run_user --account alice
+has "中心会把这台显示成 account 名" "缺 name 时的提示"
+[ "$(grep -c '^name *=' "$CFG_USER")" = "0" ] && ok "没写出空的 name 键" || bad "写出了空的 name 键"
+t "已有 name：不传 --name 时原样留着，不清空也不重复"
+home_reset
+run_user --account alice --name first-name >/dev/null 2>&1
+run_user --account alice >/dev/null 2>&1
+code_is 0
+[ "$(cfg_get name "$CFG_USER")" = "first-name" ] && ok "name 保持不动" || bad "重跑把 name 改了：$(cfg_get name "$CFG_USER")"
+[ "$(grep -c '^name *=' "$CFG_USER")" = "1" ] && ok "name 只有一条" || bad "name 重复：$(grep -c '^name *=' "$CFG_USER") 条"
 t "XDG_CONFIG_HOME / XDG_STATE_HOME：脚本的口径要和 stubd 一致（否则备份只备了一半）"
 home_reset
 : > "$SYSCCTL_LOG"
