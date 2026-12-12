@@ -65,6 +65,7 @@ PKG="$WORK/pkg"
 mkdir -p "$PKG/bin" "$PKG/share/satnet" "$PKG/etc/stubd" "$WORK/fakebin" "$WORK/home"
 cp "$SRC_INSTALL" "$PKG/install.sh"
 cp "$UNIT_SRC" "$PKG/share/satnet/satnet-stubd.service"
+cp "$ROOT/packaging/macos/com.satnet.stubd.plist" "$PKG/share/satnet/"   # macOS 形态的用例要装它
 cp "$EXAMPLE_SRC" "$PKG/etc/stubd/config.example.toml"
 
 # 假 stubd：只验「配置读不读得通」，故意共用真 stubd 的口径（link_secret 至少 16 字符、
@@ -590,6 +591,106 @@ before "launchctl bootstrap system" "systemctl enable satnet-stubd" "$SRC_INSTAL
 has_in "$SRC_INSTALL" "前台试跑" "install.sh（非 system 模式给出可执行的前台命令，不塞后台进程）"
 t "没有真机 macOS：只核对脚本，不声称跑过 launchd"
 skip "macOS 实机（launchctl bootstrap / Gatekeeper 拦截 / ad-hoc 签名事实）" "这台 Linux 上没有 launchd，也没有 Mach-O 可跑"
+
+# ---------- macOS 形态的 --system（真机第一次跑就死在这里）----------
+# 用户的 Mac 上实跑：脚本走到 protect_config 的 `chown root:root` —— macOS 上 gid 0 的组叫
+# wheel，没有叫 root 的组，BSD chown 报「chown: root: illegal group name」并非 0 退出，
+# 而脚本开头 set -eu，于是安装就在这行中止：/etc/stubd 建了、身份写进去了，但二进制和
+# LaunchDaemon 一个都没装，屏幕上只有一行 chown 报错。这里假冒 macOS 三件套把它钉住：
+# uname→Darwin、PATH 里没有 useradd/adduser、chown 拒绝 root 组、launchctl 记账。
+echo; t "macOS 形态：没有 useradd、chown 不认 root 组 —— --system 仍要装完并常驻"
+if [ "$(id -u)" != "0" ]; then
+  skip "macOS 形态安装" "要写 /etc、/usr/local/bin、/Library，需要 root"
+else
+  MACBIN="$WORK/fakebin-mac"
+  mkdir -p "$MACBIN"
+  cat > "$MACBIN/uname" <<'FAKE'
+#!/bin/sh
+case "${1:-}" in -s) echo Darwin; exit 0 ;; -m) echo arm64; exit 0 ;; esac
+exec /usr/bin/uname "$@"
+FAKE
+  cat > "$MACBIN/id" <<'FAKE'
+#!/bin/sh
+if [ "$1" = "-gn" ] && [ "$2" = "root" ]; then echo wheel; exit 0; fi
+if [ "$1" = "stubd" ]; then echo "id: stubd: no such user" >&2; exit 1; fi
+exec /usr/bin/id "$@"
+FAKE
+  cat > "$MACBIN/chown" <<'FAKE'
+#!/bin/sh
+spec="$1"; shift
+case "$spec" in
+  *:root|root:root) echo "chown: root: illegal group name" >&2; exit 1 ;;
+esac
+exec /bin/chown "$spec" "$@"
+FAKE
+  chmod 755 "$MACBIN/uname" "$MACBIN/id" "$MACBIN/chown"
+
+  LIB_PREEXISTED=1; [ -d /Library ] || LIB_PREEXISTED=0
+  mkdir -p /Library/LaunchDaemons
+  rm -rf /etc/stubd /var/lib/stubd /usr/local/bin/stubd /Library/LaunchDaemons/com.satnet.stubd.plist
+  LAUNCHCTL_LOG="$WORK/launchctl-mac.log"; export LAUNCHCTL_LOG
+  : > "$LAUNCHCTL_LOG"
+  # PATH 里不给 /usr/sbin：useradd/adduser 在那儿，macOS 上没有这两个命令
+  MACOUT="$(HOME="$WORK/home" PATH="$MACBIN:$WORK/fakebin:/usr/bin:/bin" sh "$PKG/install.sh" --system --account macalice 2>&1)"
+  MACCODE=$?
+  [ "$MACCODE" = "0" ] && ok "macOS 形态下退出 0（不再死在 chown root:root）" \
+    || bad "退出 $MACCODE —— 安装被 chown 打死了：$(printf '%s' "$MACOUT" | tail -3)"
+  printf '%s' "$MACOUT" | grep -q '已让 launchd 常驻' && ok "launchd 那步走到了" \
+    || bad "没走到 launchd 常驻：$(printf '%s' "$MACOUT" | tail -3)"
+  exists /Library/LaunchDaemons/com.satnet.stubd.plist "LaunchDaemon 装到了 /Library/LaunchDaemons"
+  exists /usr/local/bin/stubd "二进制装到了 /usr/local/bin"
+  exists /etc/stubd/config.toml "配置在 /etc/stubd/config.toml"
+  if [ -f /etc/stubd/config.toml ]; then
+    [ "$(stat -c '%a' /etc/stubd/config.toml)" = "600" ] && ok "配置收成 0600（没有服务账号时 root 独占）" \
+      || bad "配置权限应为 600，实际 $(stat -c '%a' /etc/stubd/config.toml)"
+    [ "$(cfg_get account /etc/stubd/config.toml)" = "macalice" ] && ok "account 落盘" || bad "account 没落盘"
+    MACSEC="$(cfg_get link_secret /etc/stubd/config.toml)"
+    [ "${#MACSEC}" = "64" ] && ok "link_secret 现场生成为 64 位十六进制" || bad "link_secret 长度异常：${#MACSEC}"
+  fi
+  printf '%s' "$MACOUT" | grep -q 'systemctl status' \
+    && bad "给 macOS 用户指挥 systemctl（那台机器上没有这个命令）" \
+    || ok "收尾提示说的是 launchctl 而不是 systemctl"
+  grep -q 'bootstrap system' "$LAUNCHCTL_LOG" && ok "真的调了 launchctl bootstrap system" \
+    || bad "没调 bootstrap：$(cat "$LAUNCHCTL_LOG")"
+
+  rm -f /Library/LaunchDaemons/com.satnet.stubd.plist
+  rmdir /Library/LaunchDaemons 2>/dev/null || true
+  [ "$LIB_PREEXISTED" = "0" ] && rmdir /Library 2>/dev/null || true
+  rm -rf /etc/stubd /var/lib/stubd /usr/local/bin/stubd
+fi
+
+# own_path：组不存在时必须降级，不能中止安装。macOS 上没有 useradd → 没有 stubd 组 →
+# BSD chown 报「illegal group name」并非 0 退出，而脚本开头是 set -eu。用户的 Mac 实测就
+# 死在这一行：/etc/stubd 建出来了，二进制 / 配置 / plist 一个都没装，屏幕上只有一行 chown
+# 报错。这里把函数从 install.sh 里抽出来直接跑两个分支，免得只有真机才暴露。
+echo; t "own_path：组不存在 → 降级并继续，而不是中止安装（macOS 的形态）"
+if grep -qE '^[[:space:]]*chown[[:space:]]+(root|stubd):stubd' "$SRC_INSTALL"; then
+  bad "install.sh 里还有裸的 chown ...:stubd —— set -eu 下组不存在就会把安装打死"
+else
+  ok "install.sh 里对 stubd 组的 chown 都走 own_path（失败可降级）"
+fi
+OWN_PATH_SRC="$(sed -n '/^  own_path() {/,/^  }$/p' "$SRC_INSTALL")"
+if [ -z "$OWN_PATH_SRC" ]; then
+  bad "没从 install.sh 抽到 own_path（函数名/缩进变了，这个测试要跟改）"
+else
+  eval "$(printf '%s\n' "$OWN_PATH_SRC" | sed 's/^  //')"
+  OPD="$(mktemp -d "$WORK/op-absent.XXXXXX")"
+  own_path root:stubd-no-such-group 0750 0700 "$OPD" 2>"$WORK/op.err"; OP_RC=$?
+  [ "$OP_RC" = "0" ] && ok "组不存在时返回 0（安装继续）" || bad "组不存在时返回 $OP_RC：set -eu 会把安装打死"
+  [ "$(stat -c '%a' "$OPD")" = "700" ] && ok "降级成 0700（root 独占）" \
+    || bad "降级 mode 应为 700，实际 $(stat -c '%a' "$OPD")"
+  grep -q '这台机器上没有' "$WORK/op.err" && ok "把「没有这个组」说出来了" \
+    || bad "降级时一声不吭：$(cat "$WORK/op.err")"
+
+  if [ "$(id -u)" = "0" ]; then
+    OPD2="$(mktemp -d "$WORK/op-present.XXXXXX")"
+    own_path "root:$(id -gn)" 0750 0700 "$OPD2" 2>/dev/null
+    [ "$(stat -c '%a' "$OPD2")" = "750" ] && ok "组存在时按目标 mode 收窄（正向分支没被改坏）" \
+      || bad "组存在时应为 750，实际 $(stat -c '%a' "$OPD2")"
+  else
+    skip "own_path 正向分支" "非 root 下 chown 本来就会被拒，测不出组存在时的行为"
+  fi
+fi
 
 printf '\n通过 %d，失败 %d，跳过 %d\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" = "0" ] || exit 1

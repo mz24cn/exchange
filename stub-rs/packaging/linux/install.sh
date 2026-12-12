@@ -392,10 +392,29 @@ if [ "$SYSTEM" = "1" ]; then
         || adduser --system --no-create-home --group stubd 2>/dev/null \
         || { echo "[warn] 建 stubd 用户失败；服务以 root 跑仍能读配置，但权限没收窄" >&2; return 0; }
     else
-      echo "[warn] 没有 useradd/adduser，跳过建用户（权限收窄没做成）" >&2
+      if [ "$(uname -s)" = "Darwin" ]; then
+        # macOS 本来就没有 useradd，也没有「服务账号」这回事：LaunchDaemon 以 root 跑，
+        # 配置/状态收成 root 独占就对了。这条不是警告，别让它看起来像装坏了。
+        echo "[i ] macOS：不建专用服务账号，常驻以 root 跑（配置与状态目录 root 独占）" >&2
+      else
+        echo "[warn] 没有 useradd/adduser，跳过建用户（权限收窄没做成）" >&2
+      fi
     fi
   }
   ensure_user
+  own_path() {
+    # $1 = owner:group，$2 = 组存在时的 mode，$3 = 组不存在时的降级 mode，$4 = 路径。
+    # 为什么不直接 chown：脚本开头是 set -eu，chown 非 0 退出会把整个安装打死在这一行。
+    # macOS 上没有 useradd（上面刚打「跳过建用户」的 warn），也就没有 stubd 组，BSD 的
+    # chown 对不存在的组报「illegal group name」并非 0 退出 —— 用户的 Mac 实测就死在这里：
+    # /etc/stubd 建出来了，配置、二进制、plist 一个都没装，屏幕上只有一行 chown 报错。
+    # 组不存在不是错误，是这台机器的形态（LaunchDaemon 本来就以 root 跑）：退化成
+    # owner-only 并把原因说出来，继续装完。
+    if chown "$1" "$4" 2>/dev/null; then chmod "$2" "$4"; return 0; fi
+    chmod "$3" "$4"
+    printf '[warn] 这台机器上没有 %s 组：%s 收成 %s（root 独占，服务以 root 跑，功能不受影响）\n' "${1#*:}" "$4" "$3" >&2
+    return 0
+  }
   ensure_config_dir() {
     # 目录本身也要让服务账号进得去：文件设成 0640 root:stubd 没用，
     # /etc/stubd 是 0700 root:root 时 stubd 连 stat 都失败（exists() 直接返回 false）。
@@ -403,7 +422,7 @@ if [ "$SYSTEM" = "1" ]; then
     # 看不出真正原因是目录权限 —— 所以这里显式钉死 0750 root:stubd。
     # （脚本开头 umask 077，mkdir 出来的正是 0700，不钉就一定踩。）
     if id stubd >/dev/null 2>&1; then
-      chown root:stubd /etc/stubd && chmod 0750 /etc/stubd
+      own_path root:stubd 0750 0700 /etc/stubd
     else
       chmod 0700 /etc/stubd   # 没有 stubd 用户：配置只能 root:root 0600，服务得以 root 跑
     fi
@@ -415,15 +434,19 @@ if [ "$SYSTEM" = "1" ]; then
     # 不提前建的话 stubd 启动时才建，权限由 umask 决定，容易开成 0777。
     mkdir -p "$STATE_DIR"
     chmod 750 "$STATE_DIR"
-    if id stubd >/dev/null 2>&1; then chown stubd:stubd "$STATE_DIR"; fi
+    if id stubd >/dev/null 2>&1; then own_path stubd:stubd 750 700 "$STATE_DIR"; fi
   }
   ensure_state_dir
   protect_config() {
     # 含 link_secret（= 这台机器在中心的身份）：root:stubd 0640。
     # 比 0644 严（别的本地用户读不到），又比 0600+root 可用（User=stubd 才读得到）。
     # 机器上没有 stubd 用户时退回 0600 root:root —— 服务就得用 root 跑，会提示。
-    if id stubd >/dev/null 2>&1; then chown root:stubd "$CFG"; chmod 0640 "$CFG"
-    else chown root:root "$CFG"; chmod 0600 "$CFG"; fi
+    if id stubd >/dev/null 2>&1; then own_path root:stubd 0640 0600 "$CFG"
+    # 组名不能写死 root：macOS 上 gid 0 的组叫 wheel，根本没有叫 root 的组，
+    # chown root:root 在 BSD 上报「chown: root: illegal group name」并非 0 退出，
+    # set -eu 之下整个安装就在这行中止（用户 Mac 实测：配置建了、二进制和 plist 没装）。
+    # 用 root 的主组名；查不到就交给 own_path 降级成只 chmod（文件本来就是 root 建的 0600）。
+    else own_path "root:$(id -gn root 2>/dev/null || echo root)" 0600 0600 "$CFG"; fi
   }
 else
   mkdir -p "$(dirname "$DEST_BIN")" "$PROTECT_DIR"
@@ -627,11 +650,18 @@ fi
 if [ "$INSTALLED" = "1" ]; then
   if [ "$SYSTEM" = "1" ]; then
     echo "[ok] stubd 已开机常驻：配置 $CFG（权限 $(stat -c '%a %U:%G' "$CFG" 2>/dev/null || stat -f '%Sp %Su:%Sg' "$CFG")，含 link_secret，备份它）"
-    echo "[next] 看服务真实状态：systemctl status satnet-stubd --no-pager"
-    if command -v journalctl >/dev/null 2>&1; then
-      echo "[next] 看日志：journalctl -u satnet-stubd -f   （macOS：tail -f /var/log/satnet-stubd.log）"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      # macOS 上没有 systemctl / journalctl：把用户指挥到不存在的命令上，只会让人以为没装好。
+      echo "[next] 看服务真实状态：sudo launchctl print system/com.satnet.stubd | grep -E 'state|last exit code|pid'"
+      echo "[next] 看日志：sudo tail -f /var/log/satnet-stubd.log"
+      echo "[next] 改了配置想立刻生效：sudo launchctl kickstart -k system/com.satnet.stubd"
     else
-      echo "[next] 看日志：tail -f /var/log/satnet-stubd.log"
+      echo "[next] 看服务真实状态：systemctl status satnet-stubd --no-pager"
+      if command -v journalctl >/dev/null 2>&1; then
+        echo "[next] 看日志：journalctl -u satnet-stubd -f   （macOS：tail -f /var/log/satnet-stubd.log）"
+      else
+        echo "[next] 看日志：tail -f /var/log/satnet-stubd.log"
+      fi
     fi
   else
     echo "[!] 用户级安装：没有注册任何服务，也没有偷偷起后台进程。"
