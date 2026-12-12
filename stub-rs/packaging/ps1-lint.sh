@@ -2,10 +2,12 @@
 # 门禁：随包发布的 .ps1 必须能被 Windows PowerShell 5.1 正确解码。
 #
 # 为什么要有这个文件（用户实测，0.1.6 的 install-service.ps1）：
-#   Windows PowerShell 5.1 读「没有 BOM 的 .ps1」时用系统 ANSI 代码页，中文 Windows
-#   就是 CP936(GBK)。脚本本身是 UTF-8，于是三字节中文被当成两个一节的 GBK 对：
+#   Windows PowerShell 5.1 读「没有 BOM 的 .ps1」时用系统 ANSI 代码页（中文 Windows
+#   =CP936，西欧=CP1252，日文=CP932…）。脚本本身是 UTF-8，于是三字节中文被当成两个
+#   一节地配对：
 #     1) 消息变乱码 —— 只是难看；
-#     2) 某些字节对正好落在 GBK 的 “ ‘’ “” 上（0xA1 0xB0 之类），**凭空多出一个引号**。
+#     2) 某些字节对正好落在该代码页的 ‘ ’ “ ” 上（GBK 的 0xA1 0xB0、CP1252 的 0x91-0x94），
+#        **凭空多出引号**。
 #        PowerShell 把弯引号也当字符串定界符，于是从那一行起字符串不再闭合，
 #        后面的 `)` `}` `<` 全被吞进字符串里 —— 用户看到的是一串语法错，
 #        而脚本字节一个都没坏。开发机（Linux / PowerShell 7 默认 UTF-8）永远不复现。
@@ -13,8 +15,11 @@
 #   决定了「本地能跑」不等于「用户机器能跑」，所以扫产物，不扫仓库。
 #
 # 本机没有 PowerShell（CI 也只有 linux/macos runner），所以这里不靠 ps 解析器，
-# 而是直接模拟那次误读：按 CP936 解一遍字节，和按 UTF-8 解出来比 ——
-# 引号字符数或括号数一旦变化，就是会被吞结构的确凿证据。
+# 而是直接模拟那次误读：按几个常见 ANSI 代码页各解一遍字节，和按 UTF-8 解出来比 ——
+# 引号字符数或括号数一旦变化，就是会被吞结构的确凿证据。实测 0.1.6 那份脚本：
+# CP936 凭空多出 1 个定界符（就是用户撞到的那次），CP1252 凭空多出 183 个 ——
+# 因为 UTF-8 三字节中文的中间字节常落在 0x91-0x94，而 CP1252 把它们定义成 ‘ ’ “ ”。
+# 结论不是「中文 Windows 才有问题」，而是**任何语言的 PS 5.1 都装不上**，只有 PS7 能跑。
 #
 # 用法：bash ps1-lint.sh FILE.ps1 [FILE.ps1 ...]      退出码 0=过 1=不过
 set -u
@@ -57,7 +62,7 @@ BRACKETS = "(){}"
 errs = []
 if not bom and non_ascii:
     errs.append("含非 ASCII 字符但没有 UTF-8 BOM：Windows PowerShell 5.1 会按系统 ANSI "
-                "代码页（中文 Windows = CP936）解码，字节不变但结构会变")
+                "代码页解码（中文 Windows=CP936、西欧=CP1252），字节不变但结构会变")
 
 try:
     utf8_text = body.decode("utf-8")
@@ -65,28 +70,37 @@ except UnicodeDecodeError as e:
     errs.append(f"BOM 之后的字节不是合法 UTF-8：{e}")
     utf8_text = None
 
-# 模拟「没 BOM 时被 ANSI 解码」的后果。cp936 解码几乎不会抛（未知字节走 replace），
+# 模拟「没 BOM 时被 ANSI 解码」的后果。ANSI 解码几乎不会抛（未知字节走 replace），
 # 所以真正要比的是：误读之后定界符 / 括号的数量有没有变。
+# 扫多个代码页而不是只扫 cp936 —— 这不是中文 Windows 独有的坑：UTF-8 三字节中文的
+# 中间字节常落在 0x91-0x94，而 cp1252（西欧 Windows）把 0x91-0x94 直接定义成 ‘ ’ “ ”。
+# 实测 0.1.6 那份脚本：cp936 误读凭空多出 1 个定界符，cp1252 凭空多出 183 个。
+# 也就是说这套包在任何语言的 Windows PowerShell 5.1 上都装不上，只有 PS7（默认 UTF-8）能跑。
 swallow = ""
 if utf8_text is not None:
-    try:
-        gbk = body.decode("cp936", errors="replace")
-    except LookupError:
-        gbk = None
-    if gbk is not None:
-        dq = sum(gbk.count(c) - utf8_text.count(c) for c in STRUCT)
-        db = sum(abs(gbk.count(c) - utf8_text.count(c)) for c in BRACKETS)
-        extra = [c for c in STRUCT if gbk.count(c) > utf8_text.count(c)]
+    worst = None   # (codepage, dq, db, extra)
+    for cp in ("cp936", "cp1252", "cp850", "cp949", "cp1251"):
+        try:
+            g = body.decode(cp, errors="replace")
+        except LookupError:
+            continue
+        dq = sum(g.count(c) - utf8_text.count(c) for c in STRUCT)
+        db = sum(abs(g.count(c) - utf8_text.count(c)) for c in BRACKETS)
+        extra = [c for c in STRUCT if g.count(c) > utf8_text.count(c)]
+        if worst is None or dq > worst[1]:
+            worst = (cp, dq, db, extra)
+    if worst and (worst[1] or worst[2]):
+        cp, dq, db, extra = worst
         lines = []
-        if dq or extra:
-            lines.append("凭空多出定界符 " + "".join(repr(c) for c in extra) + f"（{dq} 个）")
+        if dq:
+            lines.append(f"凭空多出定界符 {''.join(repr(c) for c in extra)}（{dq} 个）")
         if db:
             lines.append(f"括号数量偏差 {db}")
-        if lines and not bom:
-            errs.append("按 CP936 误读会" + "、".join(lines) +
-                        "—— PowerShell 里这就是「表达式或语句中包含意外的标记」")
-        elif lines:
-            swallow = "、".join(lines)
+        detail = f"按 {cp.upper()} 误读会" + "、".join(lines)
+        if not bom:
+            errs.append(detail + " —— PowerShell 里这就是「表达式或语句中包含意外的标记」")
+        else:
+            swallow = detail
 
 if errs:
     for e in errs:
