@@ -462,6 +462,24 @@ pub fn mask_secret(v: &str) -> String {
 /// `umask 077` 建成 0700 root:root 时，文件就算 0640 root:stubd 也读不到，服务只报
 /// 「link_secret 未设置或过短」，看起来像安装器没把令牌写进去。
 fn config_access_error(path: &str, e: &std::io::Error) -> anyhow::Error {
+    // 编码错和权限错是两回事。read_to_string 撞上「记事本 另存为 → 编码: ANSI」存出来的
+    // GBK 时，错误是 InvalidData("stream did not contain valid UTF-8")，此时教人
+    // chown/chmod 会把人引到完全无关的方向 —— 和 0.1.3 那次把权限问题说成
+    // 「link_secret 未设置」是同一类错误信息。BOM 我们已经在下面吃掉，所以这里只剩
+    // 「整份文件不是 UTF-8」这一种情形。
+    let is_encoding = e.kind() == std::io::ErrorKind::InvalidData
+        || e.to_string().to_ascii_lowercase().contains("valid utf-8");
+    if is_encoding {
+        return anyhow!(
+            "读取配置 {path} 失败：这份文件不是 UTF-8（{e}）\n  \
+             多半是 Windows 记事本「另存为 → 编码: ANSI」存出来的（中文 Windows 上就是 GBK）。\n  \
+             改法：记事本「另存为」时编码选 UTF-8 覆盖回去；带 BOM 没关系（桩会吃掉），\n  \
+             但必须是 UTF-8。PowerShell 里则用\n  \
+             [IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))\n  \
+             —— 注意 Windows PowerShell 5.1 的 Set-Content -Encoding UTF8 会带 BOM，GBK 则读不了。\n  \
+             确认一句：Get-Content {path} -Encoding UTF8 里中文还是不是中文"
+        );
+    }
     let dir = std::path::Path::new(path)
         .parent()
         .map(|p| p.display().to_string())
@@ -916,6 +934,24 @@ mod tests {
         assert!(!msg.contains("link_secret"), "别把权限问题说成令牌问题：{msg}");
 
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gbk_config_says_encoding_not_permission() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("stubd-gbk-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let file = dir.join("config.toml");
+        // 「多卡」的 GBK 字节（0xB6E0 0xBFA8）：不是合法 UTF-8 —— 记事本另存为 ANSI 就这样
+        std::fs::write(&file, [0x61u8, 0x3d, 0x22, 0xb6, 0xe0, 0xbf, 0xa8, 0x22, 0x0a]).expect("写 GBK 配置");
+        let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let err = super::Config::resolve(&cli).expect_err("非法 UTF-8 必须报错，不能当没配置");
+        let msg = err.to_string();
+        assert!(msg.contains("UTF-8"), "得说清是编码问题：{msg}");
+        assert!(!msg.contains("chown"), "编码错不该教人改权限：{msg}");
+        assert!(!msg.contains("chmod"), "编码错不该教人改权限：{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
