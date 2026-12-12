@@ -186,7 +186,9 @@ for f in stubd-*; do
         # macOS 的 /bin/bash 是 3.2：`$CFG` 紧跟全角括号会被吞进变量名，set -u 下当场
         # unbound variable —— bash -n 与开发机的 bash 5 都看不出来（0.1.5 的 macOS 首装
         # 就死在这，见 §29），所以这一层必须扫「包里的这份脚本」，不是仓库里的。
-        if "$HERE/bash32-lint.sh" "$s"; then
+        # 用 bash 显式调：这个仓库 core.fileMode=false，新加的脚本 chmod +x 不进 index，
+        # 干净检出后直接执行会 Permission denied —— 0.1.6 第一次 CI 就是这么红的。
+        if bash "$HERE/bash32-lint.sh" "$s"; then
           ok "$f install.sh 兼容 macOS 自带的 bash 3.2"
         else
           bad "$f install.sh 有 bash 3.2 跑不了的写法（上面列出行号）"
