@@ -85,9 +85,15 @@ engine_timeout_ms = 90000
 
 # ---- 供给目录（默认引擎有什么就广播什么）----------------------------------
 # 只收窄，不放大：中心不会替你决定该暴露哪些模型。
+# 引擎里的名字与对外上报的名字都能匹配：`--model-deny x` 与 `--model-deny /root/models/x.gguf` 是一回事。
 # model_allow = "qwen2.5*,llama3*"
 # model_deny = "*,embed,nomic-embed*"
-# 改名广播（默认模型名透传）：引擎名=平台名，逗号分隔
+# 改名广播：引擎名=平台名，逗号分隔（左边写引擎里的名字、或面板上看到的名字都行）。
+# 默认只把「看起来是本地文件路径」的模型名收成模型名：llama-server -m /root/models/UI-Venus-2-9B-Q6_K_L.gguf
+# 上报的是 UI-Venus-2-9B-Q6_K_L；ollama 的 qwen2.5:7b-instruct-q4_K_M、HF 的 org/repo:Q4_K_M、
+# 带端口的 host:5000/x 这些合法 id 一个字符都不动。
+# 引擎自己严格校验模型名（vLLM 没加 --served-model-name、LM Studio 开了校验）时，
+# 在引擎侧给它一个稳定名字，或用下面这行显式改名 —— 桩不会记住原始路径再换回去。
 # model_alias = "qwen2.5-coder:1.5b-base=qwen-coder-local"
 
 # ---- 路由提示（中心按策略采信，管理员可整体忽略）--------------------------

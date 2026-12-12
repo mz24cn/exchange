@@ -2,6 +2,7 @@ mod config;
 mod engine;
 mod frames;
 mod httpclient;
+mod modelname;
 mod session;
 mod tls;
 mod version;
@@ -48,7 +49,10 @@ fn is_loopback_base(base: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_base;
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use std::sync::Mutex;
 
     #[test]
     fn loopback_hosts_are_recognized() {
@@ -69,51 +73,430 @@ mod tests {
             assert!(!is_loopback_base(b), "{b} 不该算本机");
         }
     }
-}
 
-fn pat_match(pat: &str, s: &str) -> bool {
-    if pat == "*" || pat == s {
-        return true;
-    }
-    let parts: Vec<&str> = pat.split('*').collect();
-    if parts.len() == 1 {
-        return false;
-    }
-    let mut rest = s;
-    for (i, p) in parts.iter().copied().enumerate() {
-        if p.is_empty() {
-            continue;
-        }
-        match rest.find(p) {
-            Some(idx) if (i > 0) || idx == 0 => rest = &rest[idx + p.len()..],
-            _ => return false,
-        }
-    }
-    true
-}
+    // ---- 上报 / 目录 / 推理三条链路：真起一个假引擎，桩真的发 HTTP --------------
+    //
+    // 为什么要跑真网络：模型名字这条链路是「引擎 → 桩 → 中心 → 消费者 → 桩 → 引擎」。
+    // 只测纯函数抓不到现场最难查的那几类回归：目录里一个名字、上报另一个名字；
+    // 桩把规范名换回本地路径再发给引擎；引擎按路径报名时清单被清空。
 
-/// 默认**模型名透传**：provider 接入只改 URL，不为平台改名。
-/// 只有显式 --model-alias 引擎名=平台名 时才改名。
-fn apply_alias(mut m: EngineModel, cfg: &Config) -> EngineModel {
-    for (from, to) in &cfg.model_alias {
-        if from == &m.name {
-            m.platform_model = to.clone();
-            break;
+    struct FakeEngine {
+        base: String,
+        hits: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn serve_once(
+        sock: &mut tokio::net::TcpStream,
+        routes: &[(&str, u16, &str)],
+        hits: &Arc<Mutex<Vec<(String, String)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf: Vec<u8> = Vec::new();
+        let mut piece = [0u8; 4096];
+        let mut head_end: Option<usize> = None;
+        while head_end.is_none() {
+            let n = match sock.read(&mut piece).await {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            buf.extend_from_slice(&piece[..n]);
+            head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        }
+        let head_end = match head_end {
+            Some(i) => i,
+            None => return,
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut path = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        if let Some(i) = path.find('?') {
+            path.truncate(i);
+        }
+        let clen: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + 4 + clen {
+            let n = match sock.read(&mut piece).await {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            buf.extend_from_slice(&piece[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[(head_end + 4).min(buf.len())..]).into_owned();
+        hits.lock().unwrap().push((path.clone(), body));
+
+        let (_, status, resp) = routes
+            .iter()
+            .find(|(p, ..)| *p == path)
+            .copied()
+            .unwrap_or(("", 404, "{\"error\":{\"message\":\"no route\"}}"));
+        let out = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{resp}"
+        );
+        let _ = sock.write_all(out.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+
+    impl FakeEngine {
+        async fn start(routes: &[(&'static str, u16, &'static str)]) -> FakeEngine {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("假引擎绑定失败");
+            let addr = listener.local_addr().expect("local_addr");
+            let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let routes: Vec<(&'static str, u16, &'static str)> = routes.to_vec();
+            let sink = Arc::clone(&hits);
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let routes = routes.clone();
+                    let sink = Arc::clone(&sink);
+                    tokio::spawn(async move { serve_once(&mut sock, &routes, &sink).await });
+                }
+            });
+            FakeEngine {
+                base: format!("http://{addr}"),
+                hits,
+            }
+        }
+
+        fn bodies(&self, path: &str) -> Vec<String> {
+            self.hits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == path)
+                .map(|(_, b)| b.clone())
+                .collect()
         }
     }
-    m
-}
 
-fn filter_models(ms: Vec<EngineModel>, cfg: &Config) -> Vec<EngineModel> {
-    ms.into_iter()
-        .map(|m| apply_alias(m, cfg))
-        .filter(|m| {
-            let allow = cfg.model_allow.is_empty()
-                || cfg.model_allow.iter().any(|p| pat_match(p, &m.name));
-            let deny = cfg.model_deny.iter().any(|p| pat_match(p, &m.name));
-            allow && !deny
+    fn openai_engine(base: String) -> Engine {
+        Engine::OpenAI(engine::openai::OpenAI {
+            base,
+            disclosure: Disclosure::default(),
+            api_key: String::new(),
         })
-        .collect()
+    }
+
+    fn sessions_for(engine: &Engine, naming: modelname::Policy) -> Arc<Sessions> {
+        Arc::new(Sessions::new(
+            engine.clone(),
+            2,
+            32 * 1024,
+            "/tmp/stubd-modelname-test-ledger.jsonl".to_string(),
+            20_000,
+            naming,
+        ))
+    }
+
+    /// 单条 req 的回程帧，收 resp_head/resp_body/resp_end。
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some(v) = rx.recv().await {
+            let done = v.get("t").and_then(|t| t.as_str()) == Some(T_RESP_END);
+            out.push(v);
+            if done {
+                break;
+            }
+        }
+        out
+    }
+
+    fn body_of(frames: &[Value]) -> Value {
+        let raw = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_BODY)
+            .and_then(|f| f["b64"].as_str())
+            .expect("没有 resp_body 帧");
+        let text = String::from_utf8_lossy(&B64.decode(raw).expect("b64")).into_owned();
+        serde_json::from_str(&text).expect("resp_body 不是 JSON")
+    }
+
+    /// 用户实跑的那台机器：llama-server 用 `-m /root/models/UI-Venus-2-9B-Q6_K_L.gguf`
+    /// 起，/v1/models 就把这条路径当 id 报上来。上报帧里必须带规范名，引擎原名留着排障。
+    #[tokio::test]
+    async fn reports_the_canonical_name_and_keeps_the_engine_name() {
+        let fake = FakeEngine::start(&[(
+            "/v1/models",
+            200,
+            r#"{"data":[
+                 {"id":"/root/models/UI-Venus-2-9B-Q6_K_L.gguf","context_length":4096},
+                 {"id":"/srv/models/sub/UI-Venus-2-9B-Q6_K_L.gguf"},
+                 {"id":""}
+               ]}"#,
+        )])
+        .await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+
+        let frame = rx.recv().await.expect("应该有 models 帧");
+        assert_eq!(frame["t"], T_MODELS);
+        assert_eq!(frame["engine"], "openai");
+        let models = frame["models"].as_array().expect("models 数组");
+        assert_eq!(
+            models.len(),
+            1,
+            "撞名（两个目录里同一个文件名）与空名都该收掉：{frame}"
+        );
+        assert_eq!(models[0]["name"], "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
+        assert_eq!(models[0]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
+        // 中心 platformModelName 读的是 platform_model，缺了才退回 name
+        assert_eq!(frame["models"][0]["context"], 4096);
+    }
+
+    /// 引擎列出了条目却一个名字都取不出来：不能报空清单。中心 applyModels 是整体覆盖，
+    /// 报空数组等于把渠道模型列表清空、这台机器直接不可路由。
+    #[tokio::test]
+    async fn does_not_wipe_the_center_list_when_no_name_is_usable() {
+        let fake = FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"/root/models/"}]}"#)]).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(!advertise_models(&engine, &sessions, &tx).await);
+        assert!(
+            rx.try_recv().is_err(),
+            "名字全不可用时不该发 models 帧（会把中心的清单清空）"
+        );
+    }
+
+    /// 引擎确实一个模型都没有：这时必须报空清单，中心才能把已下架的模型摘掉。
+    #[tokio::test]
+    async fn reports_an_empty_list_when_the_engine_really_has_no_models() {
+        let fake = FakeEngine::start(&[("/v1/models", 200, r#"{"data":[]}"#)]).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+        let frame = rx.recv().await.expect("应该有 models 帧");
+        assert_eq!(frame["models"].as_array().expect("数组").len(), 0);
+    }
+
+    /// 隧道里的 GET /v1/models 与上报帧必须是同一套名字，否则「目录里有、
+    /// 请求时说不认识」；引擎原生名放 native_name，只供排障。
+    #[tokio::test]
+    async fn tunnel_directory_lists_the_same_names_it_reports() {
+        let fake = FakeEngine::start(&[(
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"D:\\models\\UI-Venus-2-9B-Q6_K_L.gguf"}]}"#,
+        )])
+        .await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        sessions.start(
+            tx.clone(),
+            Frame {
+                t: T_REQ.into(),
+                sid: Some("sid-dir".into()),
+                method: Some("GET".into()),
+                path: Some("/n/key/v1/models".into()),
+                ..Default::default()
+            },
+        );
+        let frames = drain(&mut rx).await;
+        assert_eq!(frames[0]["status"], 200, "{frames:?}");
+        let dir = body_of(&frames);
+        let data = dir["data"].as_array().expect("data 数组");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "UI-Venus-2-9B-Q6_K_L");
+        assert_eq!(data[0]["native_name"], "D:\\models\\UI-Venus-2-9B-Q6_K_L.gguf");
+    }
+
+    /// 推理路径：中心把规范名发回来，桩原样转给引擎（桩不记「规范名 → 本地路径」）。
+    /// llama-server 只按已加载的那一个模型回答，认不认 `model` 字段无所谓；
+    /// 这一条断的是「桩私自改写请求名」这类会让严格校验引擎直接 404 的回归。
+    #[tokio::test]
+    async fn forwards_the_canonical_name_back_to_the_engine() {
+        let fake = FakeEngine::start(&[
+            (
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"/root/models/UI-Venus-2-9B-Q6_K_L.gguf","loaded":true}]}"#,
+            ),
+            (
+                "/v1/chat/completions",
+                200,
+                r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+            ),
+        ])
+        .await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        // 先正常上报一轮：冷启动预算与目录都按规范名登记（advertise_models 内部会 note_models）
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+
+        let body = serde_json::to_vec(&json!({
+            "model": "UI-Venus-2-9B-Q6_K_L",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("json");
+        sessions.start(
+            tx.clone(),
+            Frame {
+                t: T_REQ.into(),
+                sid: Some("sid-infer".into()),
+                method: Some("POST".into()),
+                path: Some("/v1/chat/completions".into()),
+                b64: Some(B64.encode(&body)),
+                ..Default::default()
+            },
+        );
+        let frames = drain(&mut rx).await;
+        let sent = fake
+            .bodies("/v1/chat/completions")
+            .into_iter()
+            .next()
+            .expect("引擎没收到请求");
+        let sent: Value = serde_json::from_str(&sent).expect("引擎收到的不是 JSON");
+        assert_eq!(sent["model"], "UI-Venus-2-9B-Q6_K_L", "桩改了请求里的模型名：{sent}");
+
+        let head = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_HEAD)
+            .expect("没有 resp_head");
+        assert_eq!(head["status"], 200);
+        let end = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_END)
+            .expect("没有 resp_end");
+        assert_eq!(end["usage"]["total_tokens"], 5);
+        assert_eq!(end["finish_reason"], "stop");
+    }
+
+    /// Ollama 侧不受影响：`ns/name:tag`、HF 的 `org/repo:tag` 一个字符都不动，
+    /// /api/chat 原生语义里模型名照抄回引擎。
+    #[tokio::test]
+    async fn ollama_names_pass_through_in_both_directions() {
+        let fake = FakeEngine::start(&[
+            (
+                "/api/tags",
+                200,
+                r#"{"models":[{"name":"qwen2.5:7b-instruct-q4_K_M"},{"name":"hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M"}]}"#,
+            ),
+            ("/api/ps", 200, r#"{"running":[]}"#),
+            (
+                "/api/chat",
+                200,
+                r#"{"model":"qwen2.5:7b-instruct-q4_K_M","message":{"role":"assistant","content":"hi"},"done":true,"prompt_eval_count":4,"eval_count":2}"#,
+            ),
+        ])
+        .await;
+        let engine = Engine::Ollama(engine::ollama::Ollama {
+            base: fake.base.clone(),
+            disclosure: Disclosure::default(),
+            api_key: String::new(),
+        });
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+        let frame = rx.recv().await.expect("models 帧");
+        let names: Vec<&str> = frame["models"]
+            .as_array()
+            .expect("数组")
+            .iter()
+            .map(|m| m["platform_model"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["qwen2.5:7b-instruct-q4_K_M", "hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M"],
+            "Ollama / HF 风格的名字被改写了"
+        );
+
+        let body = serde_json::to_vec(&json!({
+            "model": "qwen2.5:7b-instruct-q4_K_M",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("json");
+        sessions.start(
+            tx.clone(),
+            Frame {
+                t: T_REQ.into(),
+                sid: Some("sid-native".into()),
+                method: Some("POST".into()),
+                path: Some("/api/chat".into()),
+                b64: Some(B64.encode(&body)),
+                ..Default::default()
+            },
+        );
+        let frames = drain(&mut rx).await;
+        let sent: Value =
+            serde_json::from_str(&fake.bodies("/api/chat").into_iter().next().expect("引擎没收到请求"))
+                .expect("引擎收到的不是 JSON");
+        assert_eq!(sent["model"], "qwen2.5:7b-instruct-q4_K_M");
+        let end = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_END)
+            .expect("没有 resp_end");
+        assert_eq!(end["usage"]["total_tokens"], 6);
+    }
+
+    /// provider 用 --model-deny / --model-allow 收窄目录时，两种写法都要生效：
+    /// 引擎里的路径，与他在面板上看得到的规范名。
+    #[tokio::test]
+    async fn policy_applies_to_the_reported_list_as_well() {
+        let fake = FakeEngine::start(&[(
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"/root/models/UI-Venus-2-9B-Q6_K_L.gguf"},{"id":"/root/models/private-7B.gguf"}]}"#,
+        )])
+        .await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let naming = modelname::Policy::new(
+            vec![],
+            vec!["private*".to_string()],
+            vec![("UI-Venus-2-9B-Q6_K_L".to_string(), "ui-venus".to_string())],
+        );
+        let sessions = sessions_for(&engine, naming);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+        let frame = rx.recv().await.expect("models 帧");
+        let models = frame["models"].as_array().expect("数组");
+        assert_eq!(models.len(), 1, "{frame}");
+        assert_eq!(models[0]["platform_model"], "ui-venus");
+        assert_eq!(models[0]["name"], "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
+    }
+}
+
+/// provider 侧的目录策略（`--model-allow` / `--model-deny` / `--model-alias`）。
+///
+/// 只有一份，所有上报入口共用：hello_ack 后的首次上报、`advertise_interval_secs`
+/// 的周期复述、隧道里的 `GET /v1/models` 与 `GET /api/tags`、以及 `--self-check`。
+/// 少接一处，就会出现「面板上的名字与消费者能请求的名字不一样」这类难查的分叉。
+fn naming(cfg: &Config) -> modelname::Policy {
+    modelname::Policy::new(
+        cfg.model_allow.clone(),
+        cfg.model_deny.clone(),
+        cfg.model_alias.clone(),
+    )
 }
 
 #[tokio::main]
@@ -163,6 +546,10 @@ async fn main() -> Result<()> {
         cold_start_ms: cfg.cold_start_ms,
         sla_ttft_ms: cfg.sla_ttft_ms,
     };
+    // 模型名字规范化只有一份实现（modelname）。接进来的四处：周期性 models 上报、
+    // 隧道里的 GET /v1/models 与 /api/tags、--self-check。少接一处就会出现
+    // 「中心登记的名字」和「消费者实际能请求的名字」不一致。
+    let naming = naming(&cfg);
 
     // 引擎密钥：只用于「桩 → 引擎」这一跳（httpclient 里拼 Authorization）。
     // 探测也带上：引擎开了 --api-key 时，不带密钥的 /api/tags 返回 401，
@@ -219,14 +606,21 @@ async fn main() -> Result<()> {
 
     if cli.self_check {
         match engine.models().await {
-            Ok(ms) => {
-                let ms = filter_models(ms, &cfg);
-                println!("[stubd] 引擎可用，广播模型 {} 个：", ms.len());
+            Ok(raw) => {
+                let engine_len = raw.len();
+                let (ms, notes) = naming.publish(raw);
+                for n in notes {
+                    println!("[stubd] 模型命名：{n}");
+                }
+                println!(
+                    "[stubd] 引擎可用：引擎列出 {engine_len} 个条目，上报 {} 个（名字已规范化，与线上上报同一份逻辑）：",
+                    ms.len()
+                );
                 for m in ms {
                     println!(
-                        "  - {} (platform={} ctx={} quant={} vram={}MB state={} cold_start_ms={} sla_ttft_ms={} in={:?})",
-                        m.name,
+                        "  - 上报名={} 引擎名={} (ctx={} quant={} vram={}MB state={} cold_start_ms={} sla_ttft_ms={} in={:?})",
                         m.platform_model,
+                        m.name,
                         m.context,
                         m.quant,
                         m.vram_mb,
@@ -249,6 +643,7 @@ async fn main() -> Result<()> {
         cfg.body_chunk_bytes,
         cfg.ledger_path.clone(),
         cfg.engine_timeout_ms,
+        naming.clone(),
     ));
 
     let mut backoff: u64 = 2;
@@ -393,15 +788,11 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
     result
 }
 
+/// 上报入口：`hello_ack` 之后立刻一次，之后每 `advertise_interval_secs` 一次。
+/// 模型清单与容量分开，是为了让「这一轮到底有没有报模型」可被单独断言
+/// （见 tests::reports_the_canonical_name…）。
 async fn advertise(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>, tx: &mpsc::UnboundedSender<Value>) {
-    match engine.models().await {
-        Ok(ms) => {
-            let ms = filter_models(ms, &cfg);
-            sessions.note_models(&ms);
-            let _ = tx.send(json!({"t": T_MODELS, "engine": engine.name(), "models": ms}));
-        }
-        Err(e) => eprintln!("[stubd] 列模型失败: {e}"),
-    }
+    advertise_models(engine, sessions, tx).await;
     let active = sessions.active();
     let _ = tx.send(json!({
         "t": T_CAPACITY,
@@ -411,4 +802,38 @@ async fn advertise(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>, tx: 
             "state": if active >= cfg.max_concurrency { "busy" } else { "idle" }
         }
     }));
+}
+
+/// 列模型 → 规范化/改名/过滤（与 `GET /v1/models`、`--self-check` 同一份逻辑）→ `models` 帧。
+/// 返回这一轮是否真的报了模型清单。
+///
+/// 有一种情况故意不报：引擎列出了条目，但**没有一个名字可用**（全是空名、含逗号、
+/// 或取不出 basename 的路径）。中心 `applyModels` 是把清单整体覆盖的，这时报一个
+/// 空数组等于把渠道的模型列表清空、节点直接不可路由 —— 与「列模型失败」同一处理：
+/// 保留中心已登记的清单，并把原因打在日志里让 provider 看得见。
+async fn advertise_models(
+    engine: &Engine,
+    sessions: &Arc<Sessions>,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    let raw = match engine.models().await {
+        Ok(ms) => ms,
+        Err(e) => {
+            eprintln!("[stubd] 列模型失败: {e}");
+            return false;
+        }
+    };
+    let engine_len = raw.len();
+    let ms = sessions.publish(raw);
+    if ms.is_empty() && engine_len > 0 {
+        eprintln!(
+            "[stubd] 本轮不上报模型清单：引擎列出 {engine_len} 个条目，但取不出任何可用名字（原因见上面的「模型命名」）。\
+             中心已登记的清单保持不变；要让这台机器可路由，请在引擎侧给模型一个稳定名字\
+             （llama-server -m 用文件名、vLLM 加 --served-model-name），或用 --model-alias 引擎名=平台名 显式改名。"
+        );
+        return false;
+    }
+    sessions.note_models(&ms);
+    let _ = tx.send(json!({"t": T_MODELS, "engine": engine.name(), "models": ms}));
+    true
 }
