@@ -8,8 +8,10 @@
 #         -ApiKey <引擎密钥，引擎开了鉴权才需要>
 #         -InstallDir C:\ProgramData\satnet  -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
 #         -Name <这台在中心里的显示名>  -Device <硬件串，如 "RTX 4060 8GB">
-#               两个都在建档那一刻被中心取走：不传则中心按 account 名显示，多台机器同名
-#               就分不出谁是谁（用户实测三台都叫 mike）；建档后再改配置不会刷新旧名字。
+#               两个都在建档那一刻被中心取走：不传则这台留空名字，新中心按 node_id 显示
+#               （升级前的中心会写一个「账号 · 设备」，那种旧名字它不改）；建档后改配置不刷新。
+#               已经接入过的机器想换个好认的名字：补一次 -Name 重跑本脚本就行 —— 中心只给
+#               「还没有名字」的档案补名，不换已有名字，不用重装、不换 link_secret。
 #               引擎走 OpenAI 兼容地址时桩报不出显存，-Device 是中心能看到硬件的唯一一行。
 #
 # 怎么跑：用同目录的 install-service.cmd（它写死 powershell -File），或在 PowerShell 里
@@ -219,10 +221,11 @@ if ($ApiKey) {
 # 之后改配置不会刷新已建档的名字 —— 用户实测三台机器在界面上都叫 mike，就是这个口子。
 # 引擎走 OpenAI 兼容地址（http://…:11434 这类）时桩探不到显存，device 也是中心唯一
 # 能看到硬件的地方，不写就只能靠隧道里实测的 TTFT 反推。
-$NameShown = if ($Name) { $Name } else { "(未设：中心按 account 名显示)" }
+$NameShown = if ($Name) { $Name } else { "(未设：中心按 node_id 显示)" }
 $DeviceShown = if ($Device) { $Device } else { "(未设：中心看不到硬件)" }
 Write-Host "中心侧显示：name=$NameShown device=$DeviceShown"
 if (-not $Name -and -not $Device) {
+    Write-Host "     已经接入过的机器换个名字：补一次 -Name 重跑本脚本即可（中心只给没名字的档案补名），不用重装、不换接入密钥。"
     Write-Host '     想要一台一个名字：-Name andrea-win -Device "RTX 4060 8GB"（建档那一刻取一次，之后改配置不刷新旧名字）。'
 }
 

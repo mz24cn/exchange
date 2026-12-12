@@ -648,7 +648,9 @@ impl Config {
             account,
             account_source,
             node_id,
-            // 展示名默认留空：由中心用「账号 · 设备」组名，桩不再编默认名字
+            // 展示名默认留空：桩不编名字，中心也不兜底组名（历史上中心写过「账号 · 设备」）。
+            // 没名字的档案在新中心按 node_id 显示；已登记的档案之后补一次 --name 就会被补上
+            // （中心只给「还没有名字」的档案补名，不改已有名字），不用重装、不换 link_secret。
             // （以前默认 local-gpu，会让中心里一排机器都叫 local-gpu，分不清是谁的哪台）。
             name: pick(cli.name.as_deref(), "STUB_NAME", file.name)
                 .unwrap_or_default(),

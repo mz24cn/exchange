@@ -339,10 +339,13 @@ t "--name 含双引号 → 拒写（TOML 会被破坏）"
 home_reset
 run_user --account alice --name 'bad"name'
 [ "$(cfg_get name "$CFG_USER")" = "" ] && ok "含双引号的 name 没落盘" || bad "含双引号的 name 写进去了：$(cfg_get name "$CFG_USER")"
-t "不传 --name/--device → 不写空键，并提示中心会显示成账号名"
+t "不传 --name/--device → 不写空键；提示按 node_id 显示，不再承诺按 account 名"
 home_reset
 run_user --account alice
-has "中心会把这台显示成 account 名" "缺 name 时的提示"
+has "按 node_id 显示" "缺 name 时的提示（新中心的兜底是编号，不是账号名）"
+hasnt "显示成 account 名" "不再承诺按 account 名显示 —— 那是升级前中心的行为"
+hasnt "按 account 显示" "同上：这句话只在旧中心成立，不能当通用承诺"
+has "补一次 --name" "已接入的机器换个名字不用重装"
 [ "$(grep -c '^name *=' "$CFG_USER")" = "0" ] && ok "没写出空的 name 键" || bad "写出了空的 name 键"
 t "已有 name：不传 --name 时原样留着，不清空也不重复"
 home_reset
