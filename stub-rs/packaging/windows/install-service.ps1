@@ -1,4 +1,4 @@
-# 把 stubd 装成 Windows 开机常驻（计划任务实现，不依赖第三方服务包装器）。
+﻿# 把 stubd 装成 Windows 开机常驻（计划任务实现，不依赖第三方服务包装器）。
 #
 #   .\install-service.ps1 -Account <your center username>
 #   最常用就这一个参数。-Secret 省略时现场生成一个 link_secret 写进配置（不打印明文）；
@@ -7,6 +7,10 @@
 #         -Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
 #         -ApiKey <引擎密钥，引擎开了鉴权才需要>
 #         -InstallDir C:\ProgramData\satnet  -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
+#         -Name <这台在中心里的显示名>  -Device <硬件串，如 "RTX 4060 8GB">
+#               两个都在建档那一刻被中心取走：不传则中心按 account 名显示，多台机器同名
+#               就分不出谁是谁（用户实测三台都叫 mike）；建档后再改配置不会刷新旧名字。
+#               引擎走 OpenAI 兼容地址时桩报不出显存，-Device 是中心能看到硬件的唯一一行。
 #
 # 装到哪里、配置读哪里：
 #   可执行文件  $InstallDir\stubd.exe（默认 C:\ProgramData\satnet）
@@ -32,6 +36,13 @@ param(
     # 引擎自己的密钥（llama-server --api-key / vLLM --api-key）。落在 config.toml 里，
     # 不拼进计划任务的命令行：命令行上的密钥在进程列表里谁都看得见。
     [string]$ApiKey = "",
+    # 中心侧显示名 / 硬件串。写进 config.toml 的 name / device（config.rs 里的字段），
+    # hello 记录带着走（main.rs）。只在中心第一次给这台建档时被取一次，之后改配置
+    # 不会刷新已建档的名字 —— 所以要在第一次握手前写对。
+    [string]$Name = "",
+    # 例：-Device "RTX 4060 8GB" / -Device "M2 16GB"。engine=openai（远端 base URL）时
+    # 桩自己探不到显存，中心 provider_nodes.device 只有这一条路能填上。
+    [string]$Device = "",
     [string]$InstallDir = "$env:ProgramData\satnet",
     [string]$RunAsUser = "$env:USERDOMAIN\$env:USERNAME",
     [string]$TaskName = "satnet-stubd"
@@ -143,11 +154,17 @@ if (-not $Secret) {
 if ($Secret.Length -lt $SecretMinChars) {
     FailValue "link_secret 太短（当前 $($Secret.Length) 个字符，至少 $SecretMinChars；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 -Secret <新令牌> 传进来。"
 }
-foreach ($value in @($Account, $Secret, $Center, $EngineBase, $ApiKey)) {
+foreach ($value in @($Account, $Secret, $Center, $EngineBase, $ApiKey, $Name, $Device)) {
     if ($value -match '["\\\x00-\x1f\x7f]') { FailValue "配置值不能含双引号、反斜杠或控制字符（会写坏 $cfg）" }
 }
 if ($Secret -notmatch '^[0-9a-fA-F]+$') {
     Write-Warning "link_secret 不是纯十六进制：中心发的是 32 字节的十六进制串。带其它字符多半是粘贴时串了字符 —— 能装，但中心可能不认。"
+}
+# run-stubd.cmd 只能用 ASCII 写（cmd.exe 按 OEM 代码页读那一行，非 ASCII 路径过不了
+# 代码页往返），所以非 ASCII 的 -InstallDir 会被 Set-Content 静默变成 '?'，桩从此
+# 指不到自己的配置。放在动盘之前：这条一旦不过，配置文件、ACL、任务都没建。
+if ($InstallDir -match '[^\x20-\x7e]') {
+    FailValue "-InstallDir 只能用 ASCII 路径（当前含非 ASCII 字符）：计划任务经 run-stubd.cmd 启动，cmd.exe 按 OEM 代码页读该行，非 ASCII 路径会被写坏。换一个纯 ASCII 目录，如 -InstallDir C:\ProgramData\satnet。"
 }
 
 function Set-TomlValue([string]$Key, [string]$Value) {
@@ -162,6 +179,8 @@ Set-TomlValue "link_secret" $Secret
 if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
 if ($EngineBase) { Set-TomlValue "engine_base" $EngineBase }
 if ($ApiKey) { Set-TomlValue "api_key" $ApiKey }        # 只用于「桩 → 引擎」这一跳
+if ($Name) { Set-TomlValue "name" $Name }
+if ($Device) { Set-TomlValue "device" $Device }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # 先收紧目录 ACL，再写凭据或开机启动文件。
@@ -188,6 +207,17 @@ if ($ApiKey) {
     Write-Host "引擎密钥已写入 $cfg（$($ApiKey.Length) 个字符，值不回显）：只有「桩 → 引擎」这一跳会带上它。"
 } elseif ($EngineBase -and -not (Read-TomlValue "api_key")) {
     Write-Host "[i ] 换了引擎地址但配置里没有 api_key：引擎若开了鉴权会 401（加 -ApiKey <引擎密钥> 重跑，或在配置里写 api_key）。"
+}
+
+# 中心侧显示成什么样，装完这一刻就该看得见：name/device 是在第一次握手时被中心取走的，
+# 之后改配置不会刷新已建档的名字 —— 用户实测三台机器在界面上都叫 mike，就是这个口子。
+# 引擎走 OpenAI 兼容地址（http://…:11434 这类）时桩探不到显存，device 也是中心唯一
+# 能看到硬件的地方，不写就只能靠隧道里实测的 TTFT 反推。
+$NameShown = if ($Name) { $Name } else { "(未设：中心按 account 名显示)" }
+$DeviceShown = if ($Device) { $Device } else { "(未设：中心看不到硬件)" }
+Write-Host "中心侧显示：name=$NameShown device=$DeviceShown"
+if (-not $Name -and -not $Device) {
+    Write-Host '     想要一台一个名字：-Name andrea-win -Device "RTX 4060 8GB"（建档那一刻取一次，之后改配置不刷新旧名字）。'
 }
 
 # 用刚装的二进制验一遍配置：两边共用同一份解析器，脚本自己猜一遍校验迟早和真代码分叉。

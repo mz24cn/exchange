@@ -260,6 +260,31 @@ for need in ("bin/stubd.exe", "etc/stubd/config.example.toml", "install-service.
     assert any(n.endswith(need) for n in names), f"缺 {need}"
 print("  OK   " + sys.argv[1] + " 含 exe + 配置样例 + 服务脚本")
 PY
+      # Windows 的 .ps1 是给 Windows PowerShell 5.1 读的：无 BOM 的 UTF-8 在中文 Windows 上
+      # 按系统 ANSI（CP936）解码，字节错位时会凭空造出一个弯引号，而 PowerShell 把弯引号
+      # 当字符串定界符 —— 于是一路吞掉后面的 ) } <。0.1.6 的用户首装就是这副死法（§31）。
+      # 和 macOS 的 bash 3.2 那条一样：扫「包里的这一份」，本机 PowerShell 不存在也没关系，
+      # 门禁自己模拟那次误读（packaging/ps1-lint.sh）。历史镜像包只 note 不 bad。
+      pkgver=$(printf '%s' "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
+      wtmp=$(mktemp -d)
+      python3 - "$f" "$wtmp" <<'PY'
+import sys, zipfile, os
+z = zipfile.ZipFile(sys.argv[1])
+for n in z.namelist():
+    if n.endswith(".ps1"):
+        open(os.path.join(sys.argv[2], os.path.basename(n)), "wb").write(z.read(n))
+PY
+      if ! ls "$wtmp"/*.ps1 >/dev/null 2>&1; then
+        bad "$f 解不出 .ps1（上面刚说含服务脚本）"
+      elif bash "$HERE/ps1-lint.sh" "$wtmp"/*.ps1 >/dev/null 2>&1; then
+        ok "$f 的 .ps1 能被中文 Windows 的 PowerShell 5.1 解码（UTF-8 BOM）"
+      elif [ "$pkgver" = "$NEWEST_VER" ]; then
+        bash "$HERE/ps1-lint.sh" "$wtmp"/*.ps1 || true
+        bad "$f 的 .ps1 在中文 Windows 上会被 GBK 误读（上面列出文件与原因）"
+      else
+        note "${f}：历史镜像包（${pkgver}）的 .ps1 没有 BOM —— 拿它首装 Windows 会死，留着只为老节点升级"
+      fi
+      rm -rf "$wtmp"
       ;;
   esac
 done

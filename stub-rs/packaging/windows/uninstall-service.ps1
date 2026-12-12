@@ -1,4 +1,4 @@
-# 卸载 stubd 的 Windows 常驻任务。
+﻿# 卸载 stubd 的 Windows 常驻任务。
 # 故意保留配置与 node_id：状态目录里的节点身份一旦丢失，中心会把这台机器
 # 当新节点，历史结算与渠道归属就断了。要彻底清除请手动删 %ProgramData%\satnet。
 param(

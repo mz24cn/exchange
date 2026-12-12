@@ -46,6 +46,11 @@
 #              值会写进配置文件（用户态 0600；--system 是 root:stubd 0640），不回显。
 #              不想让它出现在 ps / shell history 里就别用这个参数，改环境变量 STUB_API_KEY
 #              或直接写配置文件里的 api_key —— 三处同一优先级：命令行 > 环境变量 > 配置文件。
+#   --name     这台在中心里的显示名（写进 config 的 name，hello 记录带给中心）。中心第一次
+#              给节点建档时取一次，之后改配置不会刷新旧名字；不传就按 account 显示 ——
+#              一个人挂多台机器时界面上全是同一个名字，只能靠 node_id 尾缀分（实测踩过）。
+#   --device   硬件串，如 "GTX 1080 8GB"（写进 config 的 device）。引擎走 OpenAI 兼容
+#              地址时桩探不到显存，这是中心能看到硬件的唯一一行（vram_mb 会是 0）。
 set -eu
 umask 077
 
@@ -77,7 +82,7 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; API_KEY=""; UNINSTALL=0
+SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
@@ -90,6 +95,10 @@ while [ $# -gt 0 ]; do
     --engine-base) [ $# -ge 2 ] || { echo "[err] --engine-base 后面要跟值" >&2; exit 2; }; ENGINE="$2"; shift ;;
     # 引擎密钥。装了服务之后它就活在配置文件里，不在服务命令行上（ps 看不到）。
     --api-key) [ $# -ge 2 ] || { echo "[err] --api-key 后面要跟值" >&2; exit 2; }; API_KEY="$2"; shift ;;
+    # 显示名 / 硬件串：值落在 config.toml 的 name / device（config.rs 的字段，main.rs 的
+    # hello 带出去）。中心建档那一刻取一次，所以要么这次带上，要么去中心侧改档。
+    --name) [ $# -ge 2 ] || { echo "[err] --name 后面要跟值" >&2; exit 2; }; NAME="$2"; shift ;;
+    --device) [ $# -ge 2 ] || { echo "[err] --device 后面要跟值" >&2; exit 2; }; DEVICE="$2"; shift ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
@@ -373,6 +382,15 @@ if [ -n "$API_KEY" ]; then
   esac
 fi
 
+# name / device 也要过一遍：它们同样是写进 toml 的字符串，带引号会把那一行写断，
+# 而写断的这份文件里装着这台机器的身份（link_secret）—— 等于凭空换一台节点。
+if [ -n "$NAME" ]; then
+  is_safe_value "$NAME" || die_value "name 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+fi
+if [ -n "$DEVICE" ]; then
+  is_safe_value "$DEVICE" || die_value "device 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+fi
+
 TMPCFG=""
 cleanup_tmp() { if [ -n "$TMPCFG" ] && [ -f "$TMPCFG" ]; then rm -f "$TMPCFG"; fi; }
 trap cleanup_tmp EXIT INT TERM
@@ -511,6 +529,15 @@ if [ -n "$API_KEY" ]; then
 fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
 echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
+if [ -n "$NAME" ] || [ -n "$DEVICE" ]; then
+  echo "[i ] 中心侧显示：name=${NAME:-（未设，按 account 名）} device=${DEVICE:-（未设，中心看不到硬件）}"
+else
+  # 三台机器都叫 mike 就是这么来的：中心建档时只拿得到 account。名字建完档不会自己刷新，
+  # 所以这一次不说清楚，以后就只能靠 node_id 尾缀认机器。
+  echo "[i ] 没带 --name/--device：中心会把这台显示成 account 名（多台机器同名就分不出谁是谁）。"
+  echo "     一台一个名字：--name office-4090 --device \"RTX 4090 24GB\"。名字在中心建档那一刻"
+  echo "     取一次，之后改配置不会刷新已建档的名字，所以这次带上最省事。"
+fi
 if [ -n "$API_KEY" ]; then
   echo "[i ] 引擎密钥已写入 ${CFG}（${#API_KEY} 个字符，值不回显）。只有「桩 → 引擎」这一跳会带上它。"
 elif [ -n "$ENGINE" ]; then
