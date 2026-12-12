@@ -24,7 +24,10 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"     # stub-rs/
-SRC_INSTALL="$ROOT/packaging/linux/install.sh"
+# STUB_INSTALL_SRC：发版时把**包里那份** install.sh 拿来跑同一套用例，而不是仓库里的。
+# 两者理论上相同，但「中心正在提供的那个包」才是用户真正会跑的（0.1.4 的 macOS 包就是
+# 仓库修好之前出的）。用法：STUB_INSTALL_SRC=/path/to/unpacked/install.sh ./install-identity.sh
+SRC_INSTALL="${STUB_INSTALL_SRC:-$ROOT/packaging/linux/install.sh}"
 UNIT_SRC="$ROOT/packaging/systemd/satnet-stubd.service"
 EXAMPLE_SRC="$ROOT/packaging/config.example.toml"
 [ -f "$SRC_INSTALL" ] || { echo "找不到 $SRC_INSTALL"; exit 2; }
