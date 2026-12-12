@@ -22,13 +22,31 @@ command -v sha256sum >/dev/null || { echo "缺 sha256sum"; exit 2; }
 # 校验和文件有两个名字：build.sh 在 dist/ 下写 SHA256SUMS.txt；release 与中心镜像里那份带版本号
 # （stubd-<ver>-SHA256SUMS.txt，首页和 packaging/tests/manifest-serve.sh 认的是这个）。体检要能
 # 对着任一份跑，否则「体检一下中心真正发出去的那批包」这件事就做不了。
-SUMS="SHA256SUMS.txt"
-[ -f "$SUMS" ] || SUMS="$(ls stubd-*-SHA256SUMS.txt 2>/dev/null | head -1)"
-if [ -z "$SUMS" ] || [ ! -f "$SUMS" ]; then
+sums_list="SHA256SUMS.txt"
+[ -f "SHA256SUMS.txt" ] || sums_list=""
+# 中心的镜像目录是**累积**的（0.1.3/0.1.5/0.1.6 一起躺着，老节点按老清单升级要能下到），
+# 所以每一代各自的 SUMS 都得验。以前这里只取 `ls | head -1`，字典序最小 = 最老那代 ——
+# 也就是说新包的哈希一次都没在这儿核过。
+for sv in $(ls stubd-*-SHA256SUMS.txt 2>/dev/null | sort -V); do sums_list="$sums_list $sv"; done
+if [ -z "${sums_list// /}" ]; then
   echo "找不到校验和文件（SHA256SUMS.txt 或 stubd-<ver>-SHA256SUMS.txt）：$OUT"
   exit 2
 fi
-if sha256sum -c "$SUMS" >/dev/null 2>&1; then ok "$SUMS 全部匹配（$(wc -l < "$SUMS") 个文件)"; else bad "$SUMS 校验失败"; fi
+for SUMS in $sums_list; do
+  if sha256sum -c "$SUMS" >/dev/null 2>&1; then
+    ok "$SUMS 全部匹配（$(wc -l < "$SUMS") 个文件)"
+  else
+    bad "$SUMS 校验失败"
+  fi
+done
+# 后面「清单↔目录对账」仍按最新一代那份 SUMS 说话（dist/<ver> 只有一个版本，取谁都一样）。
+SUMS="$(printf '%s\n' $sums_list | grep -v '^SHA256SUMS\.txt$' | tail -1)"
+[ -n "$SUMS" ] || SUMS="SHA256SUMS.txt"
+
+# 目录里最新的那代版本号。行为类门禁（如 macOS bash 3.2 兼容）只对这一代判失败：老包是留着
+# 给老节点升级用的，把发版卡死在一个改不动的历史文件上没有意义 —— 但必须说出来是哪些包坏。
+NEWEST_VER="$(ls stubd-*.tar.gz stubd-*.zip 2>/dev/null \
+              | sed -n 's/^stubd-\([^-]*\)-.*/\1/p' | sort -V | tail -1)"
 
 # MANIFEST 与目录里实际躺着的包必须一一对应：否则「首页列出的包」和「能下载的包」
 # 会分叉（上一轮下掉的目标最容易在这露馅）。
@@ -188,10 +206,13 @@ for f in stubd-*; do
         # 就死在这，见 §29），所以这一层必须扫「包里的这份脚本」，不是仓库里的。
         # 用 bash 显式调：这个仓库 core.fileMode=false，新加的脚本 chmod +x 不进 index，
         # 干净检出后直接执行会 Permission denied —— 0.1.6 第一次 CI 就是这么红的。
+        pkgver=$(printf '%s' "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
         if bash "$HERE/bash32-lint.sh" "$s"; then
           ok "$f install.sh 兼容 macOS 自带的 bash 3.2"
-        else
+        elif [ "$pkgver" = "$NEWEST_VER" ]; then
           bad "$f install.sh 有 bash 3.2 跑不了的写法（上面列出行号）"
+        else
+          note "${f}：历史镜像包（${pkgver}）过不了新版 macOS 门禁 —— 拿它首装 macOS 会死，留着只为老节点升级"
         fi
         # 顺序闸门（mac）：清隔离位必须早于「执行包里的二进制」。0.1.1 是反的 —— 浏览器
         # 下载的包带 com.apple.quarantine，第一个撞上 Gatekeeper 的是 --print-paths 自检，
