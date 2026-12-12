@@ -176,7 +176,10 @@ for f in stubd-*; do
         # 0640 这条以前是假失败：install.sh 写的是 `chmod 0640 "$CFG"`，门禁只匹配字符串
         # `chmod 640`，于是 0.1.1 的 CI 红了两次而包本身没问题。正则放宽到 0*640，同时要求
         # 同一行确实在动配置路径 —— 否则哪天写成 chmod 0640 /etc/shadow 也能过，就白设门禁了。
-        grep -Eq 'chmod[[:space:]]+0*640[[:space:]]+"?[$](CFG|cfg)' "$s" \
+        # 0.1.5 起 chown 一律走 own_path（BSD 上 `chown root:root` 会失败，见 §macOS 首装），
+        # 所以认「同一行把 0640 交给 chmod/own_path 并落在 $CFG 上」；`[^#]*` 是为了不把
+        # 讲解 0640 的注释行当成实装。
+        grep -Eq '^[[:space:]]*[^#]*0*640.*"[$]{?\(?(CFG|cfg)' "$s" \
           && ok "$f install.sh 给配置设 0640（服务用户可读）" \
           || bad "$f install.sh 没给 config 设 0640：User=stubd 会读不到配置"
         bash -n "$s" && ok "$f install.sh 语法过（bash -n）" || bad "$f install.sh 语法不过"
