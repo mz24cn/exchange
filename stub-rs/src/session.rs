@@ -131,6 +131,16 @@ impl Sessions {
         ms
     }
 
+    /// `models` 上报帧用的那份（撞名的条目留着，见 `Policy::publish_report`）。
+    /// 隧道里的目录（`GET /v1/models` / `GET /api/tags`）用 `publish`：一个对外名字一条。
+    pub fn publish_report(&self, ms: Vec<EngineModel>) -> Vec<EngineModel> {
+        let (ms, notes) = self.naming.publish_report(ms);
+        for n in notes {
+            modelname::warn_once(&n);
+        }
+        ms
+    }
+
     /// advertise 时刷新：哪些模型不在显存里、各需要多少冷启动预算
     pub fn note_models(&self, ms: &[EngineModel]) {
         if let Ok(mut m) = self.cold_ms.lock() {
@@ -439,7 +449,11 @@ impl Sessions {
     ///
     /// 这里必须先过 `publish`：这条路径是消费者/中心**看目录**的入口，如果它显示引擎
     /// 原生名而 `models` 帧报的是规范名，就会出现「目录里有、请求时说不认识」。
-    /// 对外字段（`id`/`name`/`model`）用规范名，引擎原生名放 `native_name` 供排障。
+    ///
+    /// 对外只有规范名，**不再带 `native_name`**：引擎原生名往往是 `/root/models/x.gguf`
+    /// 这样的本地路径，多报一份等于把 provider 机器上的目录结构发到别人手里（排障用不上，
+    /// 路径改名还会让它立刻过期）。想看原始名字在桩本机上看：`stubd --self-check`、
+    /// 上报时的「模型名 X 上报为 Y」日志，以及中心管理端 model_detail 里的 `name`。
     async fn serve_models(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, native_tags: bool) {
         let (status, payload) = match self.engine.models().await {
             Ok(raw) => {
@@ -452,7 +466,6 @@ impl Sessions {
                             json!({
                                 "name": modelname::visible_name(m),
                                 "model": modelname::visible_name(m),
-                                "native_name": m.name,
                                 "size": m.vram_mb * 1024 * 1024,
                                 "details": {
                                     "quantization_level": m.quant,
@@ -474,7 +487,6 @@ impl Sessions {
                             "object": "model",
                             "engine": self.engine.name(),
                             "owned_by": "stubd",
-                            "native_name": m.name,
                             "context_length": m.context,
                             "quantization": m.quant,
                             "vram_mb": m.vram_mb,

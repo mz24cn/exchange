@@ -215,10 +215,16 @@ pub fn pattern_matches(pat: &str, s: &str) -> bool {
     true
 }
 
-/// 发现层的唯一出入口：规范名写进 `platform_model`，引擎原生名留在 `name`
-/// （只作诊断与 allow/deny/alias 的匹配键，不参与请求转发）；顺带丢弃上报名的条目。
-/// 返回的 notes 是给人看的说明，调用方决定怎么打。
-pub fn normalize(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
+/// 规范名 + provider 改名 + allow/deny，**不去重**（上报帧用的那份）。
+///
+/// 上报为什么要留着撞名的条目：中心按名字记供应选择，而「本人停过哪个模型」是按
+/// `name`/`platform_model` 这一对名字迁移的（`satnet/nodes.go::applyModels` →
+/// `model.CarrySupplySelection`）。桩要是先把撞名的条目丢掉，中心就看不见「这两条本地
+/// 路径其实是两个模型、规范化后共用一个对外名字」这件事，于是「停过的选择」只能按剩下
+/// 那一条搬 —— 被丢掉那条上的「停供」等于被 basename 撞名绕过。
+/// 撞名照样只有一份对外名字（中心 `applyModels` 按名字索引，同名只留一条），桩这边把它
+/// 记进 notes 让 provider 看得见，中心那边按「任一原名明确停过就按停供落」保守处理。
+pub fn normalize_names(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
     let mut kept: Vec<EngineModel> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     for m in models {
@@ -238,6 +244,14 @@ pub fn normalize(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
             }
         }
     }
+    (kept, notes)
+}
+
+/// 发现层的唯一出入口：规范名写进 `platform_model`，引擎原生名留在 `name`
+/// （只作诊断与 allow/deny/alias 的匹配键，不参与请求转发）；顺带丢弃上报名的条目，
+/// 并把规范名撞名的挤掉（隧道目录用的就是这份，一个对外名字只出现一次）。
+pub fn normalize(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
+    let (kept, mut notes) = normalize_names(models);
     let (kept, dup_notes) = dedupe(kept);
     notes.extend(dup_notes);
     (kept, notes)
@@ -264,6 +278,61 @@ pub fn dedupe(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
         out.push(m);
     }
     (out, notes)
+}
+
+/// 只丢「一模一样」的重复（引擎原名和对外名都相同），撞名的留着。
+///
+/// 同一份权重在引擎里被列两遍（`/models` 返回两条完全一样的 id）是引擎的毛病，留着它
+/// 只会让中心 `model_detail` 二义；但「不同路径 → 同一个对外名字」是有信息量的证据，
+/// 必须上报（见 normalize_names）。
+fn drop_exact_duplicates(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
+    let mut out: Vec<EngineModel> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
+    for m in models {
+        if out
+            .iter()
+            .any(|p| p.name == m.name && visible_name(p) == visible_name(&m))
+        {
+            dropped += 1;
+            continue;
+        }
+        out.push(m);
+    }
+    if dropped > 0 {
+        notes.push(format!(
+            "引擎列出了 {dropped} 条完全一样的模型（引擎名与对外名都相同），只上报一条"
+        ));
+    }
+    (out, notes)
+}
+
+/// 撞名的说明：同一个对外名字背后有几条引擎名字。目录里只显示一条，上报帧却都留着 ——
+/// 两边的差别要在日志里说清楚，否则 provider 只看得到「少了一条」。
+fn collision_notes(models: &[EngineModel]) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for m in models {
+        let name = visible_name(m).to_string();
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name.clone());
+        let group: Vec<&EngineModel> = models.iter().filter(|x| visible_name(x) == name).collect();
+        if group.len() < 2 {
+            continue;
+        }
+        let engine_names: Vec<&str> = group.iter().map(|x| x.name.as_str()).collect();
+        notes.push(format!(
+            "上报 `{}`：引擎里 {} 条模型规范化成同一个对外名字（{}）。目录里只显示一条，\
+             但每条都上报给中心 —— 本人对其中任何一条点过「停供」，中心都会按停供处理，\
+             不会因为改名/换目录被放回路由；要只留一条，请用 --model-deny 或 --model-alias 明确取舍",
+            name,
+            group.len(),
+            engine_names.join(" / ")
+        ));
+    }
+    notes
 }
 
 /// provider 侧的目录策略（`--model-allow` / `--model-deny` / `--model-alias`）。
@@ -325,6 +394,48 @@ impl Policy {
         }
         let (kept, dup) = dedupe(kept);
         notes.extend(dup);
+        (kept, notes)
+    }
+
+    /// 上报帧（`models`）用的那份：同 `publish`，但**不按对外名字挤重**。
+    ///
+    /// 差别只影响撞名的条目：目录里一个对外名字只出现一次（两条同名的算力也卖不出两份），
+    /// 上报帧却把每条引擎原名都留着，中心才看得见「这几条共用一个对外名字」，
+    /// 才能把其中任何一条上的「停供」保守地带到新名字上，而不是让改名/换目录把它放开。
+    pub fn publish_report(&self, models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
+        let (mut kept, mut notes) = normalize_names(models);
+        for m in kept.iter_mut() {
+            for (from, to) in &self.alias {
+                if from != &m.name && from != visible_name(m) {
+                    continue;
+                }
+                if !carriable(to) {
+                    notes.push(format!(
+                        "别名 `{from}={to}` 未生效：平台名含逗号或控制字符，中心的模型清单装不下"
+                    ));
+                    continue;
+                }
+                if to != visible_name(m) {
+                    notes.push(format!("按 model_alias 上报：`{}` → `{to}`", m.name));
+                }
+                m.platform_model = to.clone();
+                break;
+            }
+        }
+        let before = kept.len();
+        kept.retain(|m| {
+            let allowed = self.allow.is_empty() || self.hits(&self.allow, m);
+            allowed && !self.hits(&self.deny, m)
+        });
+        if kept.len() != before {
+            notes.push(format!(
+                "model_allow/model_deny 过滤：引擎列出 {before} 个，上报 {} 个",
+                kept.len()
+            ));
+        }
+        let (kept, dup) = drop_exact_duplicates(kept);
+        notes.extend(dup);
+        notes.extend(collision_notes(&kept));
         (kept, notes)
     }
 }
@@ -399,6 +510,26 @@ mod tests {
         assert_eq!(c("UI-Venus-2-9B"), Some("UI-Venus-2-9B".to_string()));
     }
 
+    /// 相对路径也是路径：`models/foo.gguf` 是个文件，不是命名空间。
+    /// 判据是「末段带模型文件后缀」，因此 `library/llama3:latest`、
+    /// `hf.co/org/repo-GGUF:Q4_K_M`、`org/Mistral-7B-Instruct-v0.2-GGUF` 不会被误伤。
+    #[test]
+    fn relative_file_paths_are_normalized_too() {
+        assert_eq!(c("models/foo.gguf").as_deref(), Some("foo"));
+        assert_eq!(c("./models/foo.safetensors").as_deref(), Some("foo"));
+        assert_eq!(c("models/sub/dir/x.bin").as_deref(), Some("x"));
+        // 命名空间里没有模型文件后缀，一个字符都不动
+        for raw in [
+            "library/llama3:latest",
+            "hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M",
+            "org/Mistral-7B-Instruct-v0.2-GGUF",
+            "registry.cn-hangzhou.aliyuncs.com/library/x:latest",
+        ] {
+            assert_eq!(c(raw).as_deref(), Some(raw), "{} 是命名空间，不该被去掉", raw);
+        }
+    }
+
+
     /// 合法引擎 id 一个字符都不动：这里的 `/` 是命名空间，不是目录。
     #[test]
     fn legal_engine_ids_pass_through_untouched() {
@@ -468,6 +599,67 @@ mod tests {
         );
         // 引擎按路径报名很常见（同一份权重拷了两个目录）：说明要截断，别刷屏
         assert!(notes.iter().all(|n| n.chars().count() < 220), "去重说明过长：{notes:?}");
+    }
+
+    /// 上报帧与目录的分工：目录里一个对外名字一条（同名的两条算力也卖不出两份），
+    /// 上报帧却留着每条引擎原名 —— 中心按名字迁移供应选择，撞名证据一旦被挤掉，
+    /// 「本人停过其中某条」就只能按剩下的那条搬，停供等于被 basename 撞名绕过。
+    #[test]
+    fn report_frame_keeps_collisions_and_drops_only_true_duplicates() {
+        let ms = vec![
+            EngineModel {
+                name: "/root/models/a.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "/srv/models/a.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "/srv/models/a.gguf".into(), // 引擎把同一条列了两遍
+                ..Default::default()
+            },
+        ];
+        let policy = Policy::default();
+
+        let (report, notes) = policy.publish_report(ms.clone());
+        let reported: Vec<&str> = report.iter().map(visible_name).collect();
+        assert_eq!(reported, vec!["a", "a"], "撞名的两条都得上报：{report:?}");
+        let raws: Vec<&str> = report.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            raws,
+            vec!["/root/models/a.gguf", "/srv/models/a.gguf"],
+            "完全一样的那条只留一条"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("同一个对外名字") && n.contains("/srv/models/a.gguf")),
+            "撞名要在日志里点名：{notes:?}"
+        );
+
+        // 同一份清单进隧道目录时仍然只有一条：目录是「能请求的名字」，不是证据。
+        let (listing, _) = policy.publish(ms);
+        assert_eq!(listing.len(), 1);
+        assert_eq!(visible_name(&listing[0]), "a");
+    }
+
+    /// allow/deny 与别名在上报那份里同样生效（少了这一步就会出现「目录里没有、中心却登记的有」）。
+    #[test]
+    fn report_frame_honours_alias_and_deny_too() {
+        let ms = vec![
+            EngineModel {
+                name: "/m/x.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "/m/secret.gguf".into(),
+                ..Default::default()
+            },
+        ];
+        let policy = Policy::new(vec![], vec!["secret*".into()], vec![("x".into(), "public-x".into())]);
+        let (report, _) = policy.publish_report(ms);
+        assert_eq!(report.len(), 1);
+        assert_eq!(visible_name(&report[0]), "public-x");
+        assert_eq!(report[0].name, "/m/x.gguf", "引擎原名留在 name，只作匹配与诊断");
     }
 
     /// 引擎原生名留在 `name`（诊断、allow/deny/alias 的匹配键），

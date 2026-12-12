@@ -233,7 +233,7 @@ mod tests {
     /// 用户实跑的那台机器：llama-server 用 `-m /root/models/UI-Venus-2-9B-Q6_K_L.gguf`
     /// 起，/v1/models 就把这条路径当 id 报上来。上报帧里必须带规范名，引擎原名留着排障。
     #[tokio::test]
-    async fn reports_the_canonical_name_and_keeps_the_engine_name() {
+    async fn reports_the_canonical_name_and_keeps_every_engine_name() {
         let fake = FakeEngine::start(&[(
             "/v1/models",
             200,
@@ -254,22 +254,40 @@ mod tests {
         assert_eq!(frame["t"], T_MODELS);
         assert_eq!(frame["engine"], "openai");
         let models = frame["models"].as_array().expect("models 数组");
-        assert_eq!(
-            models.len(),
-            1,
-            "撞名（两个目录里同一个文件名）与空名都该收掉：{frame}"
-        );
+        // 空名收掉；两个目录里同一个文件名 = 两个模型共用一个对外名字，**两条都上报**：
+        // 中心按 name→platform_model 这一对证据迁移供应选择，挤掉一条就把「本人停过那条」
+        // 的证据丢了，停供就能被换目录/改名绕过。对外名字仍只有一个（中心按名字索引）。
+        assert_eq!(models.len(), 2, "撞名的两条都该在帧里：{frame}");
         assert_eq!(models[0]["name"], "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
         assert_eq!(models[0]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
+        assert_eq!(models[1]["name"], "/srv/models/sub/UI-Venus-2-9B-Q6_K_L.gguf");
+        assert_eq!(models[1]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
         // 中心 platformModelName 读的是 platform_model，缺了才退回 name
         assert_eq!(frame["models"][0]["context"], 4096);
     }
 
-    /// 引擎列出了条目却一个名字都取不出来：不能报空清单。中心 applyModels 是整体覆盖，
-    /// 报空数组等于把渠道模型列表清空、这台机器直接不可路由。
+    /// 引擎列出了条目却一个名字都取不出来：**必须**报空清单。留着旧清单等于照着
+    /// 中心里那几个名字往下路由，而桩连名字都给不出（请求里对不上任何模型），用户拿到的
+    /// 是失败请求。清空后这台机器暂时不可路由，等 provider 给模型一个稳定名字再恢复。
     #[tokio::test]
-    async fn does_not_wipe_the_center_list_when_no_name_is_usable() {
+    async fn reports_an_empty_list_when_no_usable_name_can_be_derived() {
         let fake = FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"/root/models/"}]}"#)]).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise_models(&engine, &sessions, &tx).await);
+        let frame = rx.recv().await.expect("空清单也要发帧，中心才撤得掉路由");
+        assert_eq!(frame["t"], T_MODELS);
+        assert_eq!(frame["models"].as_array().expect("数组").len(), 0);
+    }
+
+    /// 列模型失败（连不上引擎、401、500）：**不发帧**。引擎重启几十秒不该把这台机器的
+    /// 供应整台清掉 —— 中心维持已登记的清单，等下一轮 advertise 自然补上。
+    /// 这一条和上一条合起来才是「临时探测失败」与「有效空清单」的分工。
+    #[tokio::test]
+    async fn keeps_the_center_list_when_listing_the_engine_fails() {
+        let fake = FakeEngine::start(&[("/v1/models", 500, "boom")]).await;
         let engine = openai_engine(format!("{}/v1", fake.base));
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -277,7 +295,7 @@ mod tests {
         assert!(!advertise_models(&engine, &sessions, &tx).await);
         assert!(
             rx.try_recv().is_err(),
-            "名字全不可用时不该发 models 帧（会把中心的清单清空）"
+            "列模型失败时不该发 models 帧（会把中心已登记的清单清掉）"
         );
     }
 
@@ -294,8 +312,8 @@ mod tests {
         assert_eq!(frame["models"].as_array().expect("数组").len(), 0);
     }
 
-    /// 隧道里的 GET /v1/models 与上报帧必须是同一套名字，否则「目录里有、
-    /// 请求时说不认识」；引擎原生名放 native_name，只供排障。
+    /// 隧道里的 GET /v1/models 与上报帧必须是同一套对外名字，否则「目录里有、
+    /// 请求时说不认识」。目录里只有对外名字：引擎原生名（常常是本地路径）不再跟着发出去。
     #[tokio::test]
     async fn tunnel_directory_lists_the_same_names_it_reports() {
         let fake = FakeEngine::start(&[(
@@ -323,7 +341,20 @@ mod tests {
         let data = dir["data"].as_array().expect("data 数组");
         assert_eq!(data.len(), 1);
         assert_eq!(data[0]["id"], "UI-Venus-2-9B-Q6_K_L");
-        assert_eq!(data[0]["native_name"], "D:\\models\\UI-Venus-2-9B-Q6_K_L.gguf");
+        // 目录里**不再有 native_name**：引擎原生名常常是 /root/models/x.gguf 这种本地路径，
+        // 多报一份就是往别人手里发 provider 机器上的目录结构（排障在桩本机 --self-check 看）。
+        assert!(data[0].get("native_name").is_none(), "目录里不该再有 native_name：{}", data[0]);
+        let flat: String = data[0]
+            .as_object()
+            .expect("对象")
+            .values()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !flat.contains('/') && !flat.contains('\\'),
+            "目录字段里出现了本地路径：{flat}"
+        );
     }
 
     /// 推理路径：中心把规范名发回来，桩原样转给引擎（桩不记「规范名 → 本地路径」）。
@@ -805,12 +836,16 @@ async fn advertise(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>, tx: 
 }
 
 /// 列模型 → 规范化/改名/过滤（与 `GET /v1/models`、`--self-check` 同一份逻辑）→ `models` 帧。
-/// 返回这一轮是否真的报了模型清单。
+/// 返回这一轮是否真的发了清单帧。
 ///
-/// 有一种情况故意不报：引擎列出了条目，但**没有一个名字可用**（全是空名、含逗号、
-/// 或取不出 basename 的路径）。中心 `applyModels` 是把清单整体覆盖的，这时报一个
-/// 空数组等于把渠道的模型列表清空、节点直接不可路由 —— 与「列模型失败」同一处理：
-/// 保留中心已登记的清单，并把原因打在日志里让 provider 看得见。
+/// 「这一轮到底拿没拿到引擎的清单」只有一种情况可以不发帧：**列模型失败**
+/// （连不上引擎、401、超时）。那种时候中心维持已登记的清单比当场断供安全 ——
+/// 引擎重启几十秒，不该把整台机器的供应清掉。
+///
+/// 其余情况一律发帧，包括空数组和「列出了条目但一个名字都取不出来」：
+/// 后者意味着这些模型对中心根本无法按名字寻址（请求里连名字都给不出），继续留着旧清单
+/// 就是照着不存在的名字往下路由，用户拿到的是失败请求。中心收到空清单会把上报清单与
+/// 渠道模型表一起清空（`satnet/nodes.go::clearReportedModels`），模型回来时再照旧恢复。
 async fn advertise_models(
     engine: &Engine,
     sessions: &Arc<Sessions>,
@@ -819,21 +854,22 @@ async fn advertise_models(
     let raw = match engine.models().await {
         Ok(ms) => ms,
         Err(e) => {
-            eprintln!("[stubd] 列模型失败: {e}");
+            eprintln!("[stubd] 列模型失败: {e}（这一轮不发 models 帧，中心维持已登记的清单）");
             return false;
         }
     };
     let engine_len = raw.len();
-    let ms = sessions.publish(raw);
+    let ms = sessions.publish_report(raw);
     if ms.is_empty() && engine_len > 0 {
         eprintln!(
-            "[stubd] 本轮不上报模型清单：引擎列出 {engine_len} 个条目，但取不出任何可用名字（原因见上面的「模型命名」）。\
-             中心已登记的清单保持不变；要让这台机器可路由，请在引擎侧给模型一个稳定名字\
-             （llama-server -m 用文件名、vLLM 加 --served-model-name），或用 --model-alias 引擎名=平台名 显式改名。"
+            "[stubd] 上报空模型清单：引擎列出 {engine_len} 个条目，但取不出任何可用名字（原因见上面的「模型命名」）。\
+             中心会把这台机器的模型清单清空、不再往不存在的模型上路由；要让这台机器可路由，\
+             请在引擎侧给模型一个稳定名字（llama-server -m 用文件名、vLLM 加 --served-model-name），\
+             或用 --model-alias 引擎名=平台名 显式改名。"
         );
-        return false;
     }
     sessions.note_models(&ms);
     let _ = tx.send(json!({"t": T_MODELS, "engine": engine.name(), "models": ms}));
     true
 }
+
