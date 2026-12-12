@@ -117,7 +117,7 @@ sec=$(get link_secret); acc=$(get account); cen=$(get center_url)
 [ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 不对（少于 16 或没写）" >&2; exit 3; }
 [ -n "$acc" ] && [ "$acc" != "你的中心用户名" ] || { echo "fake-stubd: account 为空或还是占位" >&2; exit 4; }
 if [ -n "$cen" ]; then
-  case "$cen" in ws://*|wss://*) : ;; *) echo "fake-stubd: center_url 不像 ws(s):// （$cen）" >&2; exit 5 ;; esac
+  case "$cen" in ws://*|wss://*) : ;; *) echo "fake-stubd: center_url 不像 ws(s):// （${cen}）" >&2; exit 5 ;; esac
 fi
 printf 'stubd test\n  配置: %s\n  account: %s\n' "$CFG" "$acc"
 FAKESTUBD
@@ -252,5 +252,5 @@ sk 'macOS 实机（launchctl bootstrap / kickstart / Gatekeeper 拦截）：这�
 sk 'Windows 计划任务（install-service.ps1 真执行）：这台机器没有 pwsh，只做了参数名核对'
 
 echo
-echo "通过 $PASS，失败 $FAIL，跳过 $SKIP"
+echo "通过 ${PASS}，失败 ${FAIL}，跳过 $SKIP"
 [ "$FAIL" = 0 ] || exit 1

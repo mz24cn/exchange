@@ -187,7 +187,11 @@ t "没有 python3 时退回 /dev/urandom（仍是密码学随机源）"
 mkdir -p "$WORK/noopy" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noopy/python3" && chmod 755 "$WORK/noopy/python3"
 home_reset
 : > "$SYSCCTL_LOG"
-HOME="$WORK/home" PATH="$WORK/fakebin:$WORK/noopy:$PATH" OUT=$(sh "$PKG/install.sh" --account bob 2>&1); CODE=$?
+# 环境变量必须挂在替换命令里的命令上，不能挂在 OUT= 赋值上：没有命令字时赋值直接改当前
+# shell，noopy（一个 exit 1 的假 python3）会漏进后面所有用例的 PATH —— 末尾的
+# bash32-lint 就是这样被假 python3 顶掉、明明没问题却报失败的。
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$WORK/noopy:$PATH" sh "$PKG/install.sh" --account bob 2>&1); CODE=$?
+command -v python3 | grep -q noopy && bad "noopy 漏进了 PATH（后面每个用例都在假 python3 下跑）"
 code_is 0
 SEC2="$(cfg_get link_secret "$CFG_USER")"
 if [ "${#SEC2}" -eq 64 ] && ! LC_ALL=C printf '%s' "$SEC2" | LC_ALL=C grep -q '[^0-9a-f]'; then
@@ -363,7 +367,7 @@ for BADCFG in "link_secret = $HEX_A" "link_secret = \"$HEX_A" "link_secret = \"$
   code_is 2
   has "读不出"
   has "不会覆盖它"
-  [ "$(cat "$CFG_USER")" = "$CFG_SNAPSHOT" ] && ok "读不出时配置文件没被动过（$BADCFG）" || bad "读不出反而改了配置文件（$BADCFG）"
+  [ "$(cat "$CFG_USER")" = "$CFG_SNAPSHOT" ] && ok "读不出时配置文件没被动过（${BADCFG}）" || bad "读不出反而改了配置文件（${BADCFG}）"
   absent "$BIN_USER" "读不出时没装可执行文件"
   absent "$CFG_USER.bak" "读不出时连备份都没留（不制造第二份可疑文件）"
 done
@@ -522,7 +526,7 @@ line_of() { grep -nF -m1 -- "$1" "$2" | cut -d: -f1; }
 before() {
   _a="$(line_of "$1" "$3")"; _b="$(line_of "$2" "$3")"
   if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -lt "$_b" ]; then ok "$4（行 $_a 在行 $_b 之前）"
-  else bad "$4（找不到或顺序不对：'$1'=$_a '$2'=$_b）"; fi
+  else bad "$4（找不到或顺序不对：'$1'=$_a '$2'=${_b}）"; fi
 }
 has_in() { grep -qF -- "$2" "$1" && ok "$3 含「$2」" || bad "$3 应含「$2」"; }
 hasnt_in() { grep -qF -- "$2" "$1" && bad "$3 不该含「$2」" || ok "$3 不含「$2」"; }
@@ -679,7 +683,7 @@ else
   eval "$(printf '%s\n' "$OWN_PATH_SRC" | sed 's/^  //')"
   OPD="$(mktemp -d "$WORK/op-absent.XXXXXX")"
   own_path root:stubd-no-such-group 0750 0700 "$OPD" 2>"$WORK/op.err"; OP_RC=$?
-  [ "$OP_RC" = "0" ] && ok "组不存在时返回 0（安装继续）" || bad "组不存在时返回 $OP_RC：set -eu 会把安装打死"
+  [ "$OP_RC" = "0" ] && ok "组不存在时返回 0（安装继续）" || bad "组不存在时返回 ${OP_RC}：set -eu 会把安装打死"
   [ "$(stat -c '%a' "$OPD")" = "700" ] && ok "降级成 0700（root 独占）" \
     || bad "降级 mode 应为 700，实际 $(stat -c '%a' "$OPD")"
   grep -q '这台机器上没有' "$WORK/op.err" && ok "把「没有这个组」说出来了" \
@@ -693,6 +697,19 @@ else
   else
     skip "own_path 正向分支" "非 root 下 chown 本来就会被拒，测不出组存在时的行为"
   fi
+fi
+
+# —— bash 3.2 兼容（macOS 自带的那只 bash）——
+# 0.1.5 的 macOS 首装死在「变量名紧跟全角括号」：3.2 把 >=0x80 的字节当成变量名的一部分，
+# set -u 下当场 unbound variable。bash -n 和本机的 bash 5 都看不出来，只能静态扫。
+if [ -f "$ROOT/packaging/bash32-lint.sh" ]; then
+  if bash "$ROOT/packaging/bash32-lint.sh" "$SRC_INSTALL" >"$WORK/b32.out" 2>&1; then
+    ok "install.sh 兼容 macOS 自带的 bash 3.2"
+  else
+    bad "install.sh 有 bash 3.2 跑不了的写法：$(tr '\n' ' ' <"$WORK/b32.out" | cut -c1-200)"
+  fi
+else
+  skip "bash 3.2 兼容扫描" "找不到 packaging/bash32-lint.sh"
 fi
 
 printf '\n通过 %d，失败 %d，跳过 %d\n' "$PASS" "$FAIL" "$SKIP"

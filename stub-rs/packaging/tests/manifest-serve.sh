@@ -64,7 +64,7 @@ while read -r tgt f; do
     done
   fi
   l=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -r 0-0 "$BASE/satnet-stub-dist/$f")
-  case "$g" in skip) say_ok "release 资产 $tgt（STUB_SKIP_GH=1 跳过）";; 200|206|301|302) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
+  case "$g" in skip) say_ok "release 资产 ${tgt}（STUB_SKIP_GH=1 跳过）";; 200|206|301|302) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
   case "$l" in 200|206) say_ok "中心镜像可达 $tgt ($l)";; *) say_no "中心镜像 $tgt -> $l";; esac
 done < "$TMPD/pairs.txt"
 
@@ -84,9 +84,9 @@ if bad:
 raise SystemExit(1 if bad or len(sums) != len(d["artifacts"]) else 0)
 PY
 then
-  say_ok "镜像里的 SHA256SUMS.txt（$ver）与清单逐条一致"
+  say_ok "镜像里的 SHA256SUMS.txt（${ver}）与清单逐条一致"
 else
-  say_no "镜像里的 SHA256SUMS.txt 缺失或与清单不一致（HTTP $scode）"
+  say_no "镜像里的 SHA256SUMS.txt 缺失或与清单不一致（HTTP ${scode}）"
 fi
 # 真下载一个包回来重算哈希：清单里的 sha256 必须是这份字节
 first=$(head -1 "$TMPD/pairs.txt" | cut -d' ' -f2)
@@ -98,9 +98,9 @@ PY
 )
 curl -s -m 90 -o "$TMPD/pkg" "$BASE/satnet-stub-dist/$first"
 if [ -s "$TMPD/pkg" ] && [ "$(sha256sum "$TMPD/pkg" | cut -d' ' -f1)" = "$want" ]; then
-  say_ok "从中心下载的包重算 SHA-256 与清单一致（$first）"
+  say_ok "从中心下载的包重算 SHA-256 与清单一致（${first}）"
 else
-  say_no "从中心下载的包重算 SHA-256 与清单不符（$first）"
+  say_no "从中心下载的包重算 SHA-256 与清单不符（${first}）"
 fi
 
 # 中心地址现在只有一个来源：出厂默认烘在桩二进制里（config.rs 的 DEFAULT_CENTER_URL），
@@ -112,9 +112,9 @@ fi
 rm -rf "$TMPD/pkgx"; mkdir -p "$TMPD/pkgx"
 case "$first" in *.zip) unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;; *) tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;; esac
 if grep -arl 'x\.ei\.ac\.cn/satnet/tunnel' "$TMPD/pkgx" >/dev/null 2>&1; then
-  say_ok "下载的包里烘着出厂中心地址（$first），首页可以不带 --center"
+  say_ok "下载的包里烘着出厂中心地址（${first}），首页可以不带 --center"
 else
-  say_no "下载的包里找不到出厂中心地址（$first）：页面省略 --center 就不成立"
+  say_no "下载的包里找不到出厂中心地址（${first}）：页面省略 --center 就不成立"
 fi
 hard=$(cd "$WEB" && grep -rl 'x\.ei\.ac\.cn/satnet/tunnel' dist/static/js 2>/dev/null | head -1)
 [ -z "$hard" ] && say_ok "前端产物不写死中心地址（单一来源在桩二进制/清单里）" \
@@ -122,7 +122,7 @@ hard=$(cd "$WEB" && grep -rl 'x\.ei\.ac\.cn/satnet/tunnel' dist/static/js 2>/dev
 entry=$(curl -s -m 60 "$BASE/" | grep -oE 'static/js/index\.[a-f0-9]+\.js' | head -1)
 echunk=$(curl -s -m 90 "$BASE/$entry")
 printf '%s' "$echunk" | grep -q '<wss://your-center' && say_no "服务端产物里还有占位中心地址" \
-  || say_ok "服务端产物（$entry）里没有 <wss://your-center 占位符"
+  || say_ok "服务端产物（${entry}）里没有 <wss://your-center 占位符"
 
 n=$(wc -l < "$fails" | tr -d ' ')
 printf '\n检查失败: %s\n' "$n"

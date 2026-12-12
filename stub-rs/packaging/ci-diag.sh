@@ -92,5 +92,5 @@ git add -A
 git commit -qm "diag run ${GITHUB_RUN_ID:-?} job ${JOB}"
 git push -f origin "HEAD:refs/heads/$BR"
 rc=$?
-echo "推送诊断到 $BR：退出码 $rc"
+echo "推送诊断到 ${BR}：退出码 $rc"
 exit $rc

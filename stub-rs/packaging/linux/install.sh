@@ -251,7 +251,7 @@ if [ "$UNINSTALL" = "1" ]; then
   fi
   echo "[next] 配置和状态目录是故意留着的：$PROTECT_DIR / $STATE_DIR"
   echo "[next] 这台机器在中心的身份就是配置里的 link_secret（本机没有单独的 identity 文件）"
-  echo "[next] 真要彻底清除：rm -rf $PROTECT_DIR $STATE_DIR（先确认中心侧历史结算不再需要它）"
+  echo "[next] 真要彻底清除：rm -rf $PROTECT_DIR ${STATE_DIR}（先确认中心侧历史结算不再需要它）"
   exit 0
 fi
 
@@ -319,7 +319,7 @@ if [ -z "$ACCOUNT" ]; then
   } >&2
   exit 1
 fi
-is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
 
 SECRET_SRC="命令行"
 if [ -z "$SECRET" ]; then
@@ -350,22 +350,22 @@ if [ -z "$SECRET" ]; then
 fi
 # 显式给过短 / 带引号 / 带控制字符的值：报错退出，绝不「顺手换一个」。
 # 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
-[ "${#SECRET}" -ge "$SECRET_MIN_CHARS" ] || die_value "link_secret 太短（当前 ${#SECRET} 个字符，至少 $SECRET_MIN_CHARS；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 --secret <新令牌> 传进来。"
-is_safe_value "$SECRET" || die_value "link_secret 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+[ "${#SECRET}" -ge "$SECRET_MIN_CHARS" ] || die_value "link_secret 太短（当前 ${#SECRET} 个字符，至少 ${SECRET_MIN_CHARS}；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 --secret <新令牌> 传进来。"
+is_safe_value "$SECRET" || die_value "link_secret 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
 if LC_ALL=C printf '%s' "$SECRET" | LC_ALL=C grep -q '[^0-9a-fA-F]'; then
   printf '[warn] link_secret 不是纯十六进制：中心发的是 32 字节的十六进制串。带其它字符多半是粘贴时串了字符 —— 能装，但中心可能不认。\n' >&2
 fi
 # --center / --engine-base 合不合法必须在动手写文件之前判掉：带引号或控制字符会把配置写坏，
 # 而写坏配置等于丢令牌 = 丢这台机器在中心的身份。
 if [ -n "$CENTER" ]; then
-  is_safe_value "$CENTER" || die_value "center_url 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+  is_safe_value "$CENTER" || die_value "center_url 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
   case "$CENTER" in wss://* | ws://*) : ;; *) printf '[warn] center_url 不像 wss://…/satnet/tunnel：%s（自建中心才这样）\n' "$CENTER" >&2 ;; esac
 fi
 if [ -n "$ENGINE" ]; then
-  is_safe_value "$ENGINE" || die_value "engine_base 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+  is_safe_value "$ENGINE" || die_value "engine_base 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
 fi
 if [ -n "$API_KEY" ]; then
-  is_safe_value "$API_KEY" || die_value "api-key 不能含双引号、反斜杠或控制字符（当前值会写坏 $CFG）"
+  is_safe_value "$API_KEY" || die_value "api-key 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
   # 粘密钥最常见的错是把 "Bearer " 一起粘进来。桩加载时会自己摘掉，这里先说一句，
   # 免得配置文件里留下一条「看起来带前缀」的值，下次被人手工复制到别处就用错了。
   case "$API_KEY" in
@@ -510,9 +510,9 @@ if [ -n "$API_KEY" ]; then
   set_toml api_key "$API_KEY"
 fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
-echo "[i ] 身份参数已写入 $CFG（account 来源：$ACCOUNT_SRC；link_secret 来源：$SECRET_SRC）"
+echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
 if [ -n "$API_KEY" ]; then
-  echo "[i ] 引擎密钥已写入 $CFG（${#API_KEY} 个字符，值不回显）。只有「桩 → 引擎」这一跳会带上它。"
+  echo "[i ] 引擎密钥已写入 ${CFG}（${#API_KEY} 个字符，值不回显）。只有「桩 → 引擎」这一跳会带上它。"
 elif [ -n "$ENGINE" ]; then
   toml_get api_key "$CFG" >/dev/null 2>&1 || true
   if [ -z "${TOML_VAL:-}" ]; then
@@ -521,13 +521,13 @@ elif [ -n "$ENGINE" ]; then
   fi
 fi
 
-# 用包里这个刚解出来的二进制验一遍配置（用的是 $BIN，不是还没装的 DEST_BIN）：
+# 用包里这个刚解出来的二进制验一遍配置（用的是 ${BIN}，不是还没装的 DEST_BIN）：
 # 验的是「这台机器起不起得来」，不是「我手写猜的 key 对不对」—— 两边共用同一份解析器，
 # 脚本自己再校验一遍迟早和真代码分叉。这里失败就退出：仍然没有注册、没有 enable、没有启动。
 if [ -x "$BIN" ]; then
   if ! "$BIN" --config "$CFG" --print-paths >/dev/null; then
     echo "[err] 配置写完了，但 $BIN 读不通它（见上面它自己的报错）。没有注册、没有 enable、没有启动任何服务。" >&2
-    echo "[err] 检查 $CFG；必要时从 $EXAMPLE 重新复制一份，或用 --account/--secret 重跑。" >&2
+    echo "[err] 检查 ${CFG}；必要时从 $EXAMPLE 重新复制一份，或用 --account/--secret 重跑。" >&2
     exit 1
   fi
 fi
@@ -631,7 +631,7 @@ fi
 # ---------------- 7) 说明结果，并把「换 secret 等于换机器」这条讲清楚 ----------------
 if [ "$GENERATED" = "1" ]; then
   # 不打印明文：终端回滚缓冲、截图、CI 日志都留得住明文，而这就是一台机器的身份。
-  echo "[ok] 已现场生成 link_secret 并写入 $CFG（不打印明文；要自己确认就 cat 这个文件）"
+  echo "[ok] 已现场生成 link_secret 并写入 ${CFG}（不打印明文；要自己确认就 cat 这个文件）"
   {
     echo "[i ] link_secret 代表「一个推理引擎」这一个节点的身份，不是这台机器的硬件指纹："
     echo "[i ]   * 本机再生成一个新的 secret，中心就把它当成新节点接入、要重新开渠道；"
@@ -644,12 +644,12 @@ if [ "$GENERATED" = "1" ]; then
     echo "[i ]     on the center but are no longer linked to this machine (they are not deleted)."
     echo "[i ]   * an admin rotating the token of the same node on the center is a different operation:"
     echo "[i ]     the node itself is kept, only its token changes - pass that new token with --secret."
-    echo "[i ] 所以备份 = 备份 $CFG（外加状态目录 $STATE_DIR），别弄丢。"
+    echo "[i ] 所以备份 = 备份 ${CFG}（外加状态目录 ${STATE_DIR}），别弄丢。"
   }
 fi
 if [ "$INSTALLED" = "1" ]; then
   if [ "$SYSTEM" = "1" ]; then
-    echo "[ok] stubd 已开机常驻：配置 $CFG（权限 $(stat -c '%a %U:%G' "$CFG" 2>/dev/null || stat -f '%Sp %Su:%Sg' "$CFG")，含 link_secret，备份它）"
+    echo "[ok] stubd 已开机常驻：配置 ${CFG}（权限 $(stat -c '%a %U:%G' "$CFG" 2>/dev/null || stat -f '%Sp %Su:%Sg' "$CFG")，含 link_secret，备份它）"
     if [ "$(uname -s)" = "Darwin" ]; then
       # macOS 上没有 systemctl / journalctl：把用户指挥到不存在的命令上，只会让人以为没装好。
       echo "[next] 看服务真实状态：sudo launchctl print system/com.satnet.stubd | grep -E 'state|last exit code|pid'"

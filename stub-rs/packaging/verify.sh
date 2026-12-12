@@ -154,7 +154,7 @@ for f in stubd-*; do
           minfo=$(machinfo "$bin/bin/stubd")
           want=0x100000c; label=arm64
           case "$f" in *macos-x86_64*) want=0x1000007; label=x86-64 ;; esac
-          [ "${minfo%% *}" = "$want" ] && ok "$f 架构=$label（Mach-O thin）" || bad "$f 架构不是 $label（macho=$minfo）"
+          [ "${minfo%% *}" = "$want" ] && ok "$f 架构=${label}（Mach-O thin）" || bad "$f 架构不是 ${label}（macho=${minfo}）"
           # ad-hoc 签名就够本机跑（不签名的 arm64 直接不给执行）。签名在 Mach-O 里，
           # 但「Linux 上重新打包 mac 产物」这类操作能把它洗掉，所以每次发布都实测一遍。
           case "${minfo##* }" in
@@ -183,6 +183,14 @@ for f in stubd-*; do
           && ok "$f install.sh 给配置设 0640（服务用户可读）" \
           || bad "$f install.sh 没给 config 设 0640：User=stubd 会读不到配置"
         bash -n "$s" && ok "$f install.sh 语法过（bash -n）" || bad "$f install.sh 语法不过"
+        # macOS 的 /bin/bash 是 3.2：`$CFG` 紧跟全角括号会被吞进变量名，set -u 下当场
+        # unbound variable —— bash -n 与开发机的 bash 5 都看不出来（0.1.5 的 macOS 首装
+        # 就死在这，见 §29），所以这一层必须扫「包里的这份脚本」，不是仓库里的。
+        if "$HERE/bash32-lint.sh" "$s"; then
+          ok "$f install.sh 兼容 macOS 自带的 bash 3.2"
+        else
+          bad "$f install.sh 有 bash 3.2 跑不了的写法（上面列出行号）"
+        fi
         # 顺序闸门（mac）：清隔离位必须早于「执行包里的二进制」。0.1.1 是反的 —— 浏览器
         # 下载的包带 com.apple.quarantine，第一个撞上 Gatekeeper 的是 --print-paths 自检，
         # 脚本报的是「$BIN 读不通这份配置」，用户去查 config 什么都查不到，原因其实是隔离位。

@@ -23,8 +23,8 @@ MANIFEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
 MIRROR="$WEB_PUBLIC/satnet-stub-dist"
 BASE="${STUB_DOWNLOAD_BASE-https://x.ei.ac.cn/satnet-stub-dist/}"
 
-[ -f "$MANIFEST" ] || { echo "找不到清单 $MANIFEST（先跑 publish-manifest-from-github.sh 或 publish-manifest.sh）" >&2; exit 1; }
-[ -d "$MIRROR" ] || { echo "找不到镜像目录 $MIRROR：中心二进制里没有这批包，改了下载链接也是 404" >&2; exit 1; }
+[ -f "$MANIFEST" ] || { echo "找不到清单 ${MANIFEST}（先跑 publish-manifest-from-github.sh 或 publish-manifest.sh）" >&2; exit 1; }
+[ -d "$MIRROR" ] || { echo "找不到镜像目录 ${MIRROR}：中心二进制里没有这批包，改了下载链接也是 404" >&2; exit 1; }
 
 # 改清单之前先过一遍产物体检。这一轮 0.1.1 我就是跳过了 verify.sh 直接改清单发出去的，
 # 结果同一批包在 CI 上红了两次（红的原因是门禁自己写错，不是包坏了 —— 但「本地发布不体检」
@@ -52,15 +52,15 @@ if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
   [ -f "$vdist/SHA256SUMS.txt" ] && targets="$vdist"
   ls "$MIRROR"/stubd-*-SHA256SUMS.txt >/dev/null 2>&1 && targets="$targets $MIRROR"
   if [ -z "$targets" ]; then
-    echo "没有可体检的对象：既没有 $vdist/SHA256SUMS.txt，也没有 $MIRROR/stubd-*-SHA256SUMS.txt（清单版本 $mver）" >&2
+    echo "没有可体检的对象：既没有 $vdist/SHA256SUMS.txt，也没有 $MIRROR/stubd-*-SHA256SUMS.txt（清单版本 ${mver}）" >&2
     exit 1
   fi
   for t in $targets; do
     vlog="/tmp/stubd-mirror-verify-$(basename "$t").log"
     if bash "$HERE/verify.sh" "$t" >"$vlog" 2>&1; then
-      echo "  产物体检通过（$t）：$(grep -c '^  OK' "$vlog") 项"
+      echo "  产物体检通过（${t}）：$(grep -c '^  OK' "$vlog") 项"
     else
-      echo "verify.sh 没过，不改清单：$t（详情 $vlog）" >&2
+      echo "verify.sh 没过，不改清单：${t}（详情 ${vlog}）" >&2
       tail -15 "$vlog" >&2
       exit 1
     fi
@@ -143,7 +143,7 @@ for a in (m.get('artifacts') or m.get('targets') or []):
   copied=0
   for f in $names; do
     [ -n "$f" ] || continue
-    [ -f "$MIRROR/$f" ] || { echo "镜像目录里缺 $f，不写 $LIVE" >&2; exit 1; }
+    [ -f "$MIRROR/$f" ] || { echo "镜像目录里缺 ${f}，不写 $LIVE" >&2; exit 1; }
     cp -f "$MIRROR/$f" "$LIVE/dist/$f.tmp" && mv -f "$LIVE/dist/$f.tmp" "$LIVE/dist/$f"
     chmod 0644 "$LIVE/dist/$f"
     copied=$((copied + 1))
@@ -155,7 +155,7 @@ for a in (m.get('artifacts') or m.get('targets') or []):
   printf '%s\n' "$mver" > "$LIVE/VERSION"
   cp -f "$MANIFEST" "$LIVE/satnet-stub-manifest.json.tmp"
   mv -f "$LIVE/satnet-stub-manifest.json.tmp" "$LIVE/satnet-stub-manifest.json"
-  echo "  原地换版目录: $LIVE（$copied 个包，版本 $mver）"
+  echo "  原地换版目录: ${LIVE}（$copied 个包，版本 ${mver}）"
   echo "     上线：把 $LIVE/ 同步到中心 SATNET_STUB_DIR 指向的目录（清单要最后落）"
   echo "     中心：SATNET_STUB_DIR 只需设一次，且必须在卷上（中心 docs/07 §1.2、§2.1 有实际路径）"
 fi
