@@ -89,13 +89,19 @@ pub struct Cli {
     pub engine_timeout_ms: Option<u64>,
 
     // ---- 供给目录（默认全量广播，只允许 provider 自己收窄）----
-    /// 只广播这些引擎模型，逗号分隔，支持 * 通配
+    /// 只广播这些引擎模型，逗号分隔，支持 * 通配。
+    /// 引擎里的名字与上报用的名字都能匹配：`--model-deny x` 与
+    /// `--model-deny /root/models/x.gguf` 是同一件事。
     #[arg(long)]
     pub model_allow: Option<String>,
-    /// 永不广播这些引擎模型，逗号分隔，支持 * 通配
+    /// 永不广播这些引擎模型，逗号分隔，支持 * 通配（匹配规则同上）
     #[arg(long)]
     pub model_deny: Option<String>,
-    /// 改名广播：`引擎名=平台名`，逗号分隔（默认不改名，模型名透传）
+    /// 改名广播：`引擎名=平台名`，逗号分隔。左边写引擎里的名字或面板上的名字都行。
+    /// 默认只把「看起来是本地文件路径」的名字收成模型名（`/root/models/x.gguf` → `x`，
+    /// 见 modelname.rs）；ollama 的 `ns/name:tag`、HF 的 `org/repo:Q4_K_M`、带端口的
+    /// `host:5000/x` 全部透传。引擎自己严格校验模型名（vLLM 没加 --served-model-name、
+    /// LM Studio 开了校验）时，请在引擎侧给稳定名，别让桩去记原始路径。
     #[arg(long)]
     pub model_alias: Option<String>,
 

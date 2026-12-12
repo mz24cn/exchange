@@ -2,6 +2,7 @@
 // 所有出站帧投递到 writer 任务的 mpsc（单写者），seq 在每个会话内单调递增。
 use crate::engine::{Engine, ExecEvent, ExecOutcome, ExecRequest};
 use crate::frames::*;
+use crate::modelname::{self, Policy};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{json, Value};
@@ -24,6 +25,9 @@ pub struct Sessions {
     /// 模型 → 已披露的冷启动预算（ms）。冷启动不是故障：硬超时要在 engine_timeout_ms
     /// 之上再给这么多，否则「闲时卸载换显存」的节点第一次用就会被自己掐死。
     cold_ms: Arc<Mutex<HashMap<String, i64>>>,
+    /// 目录策略（规范化 + allow/deny + alias）。放在这里是为了让**所有**对外报模型的
+    /// 入口都走同一份逻辑：`models` 帧、隧道里的 `GET /v1/models`、`GET /api/tags`。
+    naming: Policy,
 }
 
 /// 被中心 cancel（任务 abort）时，桩本地台账也必须留下「被中断的尝试」，
@@ -100,6 +104,7 @@ impl Sessions {
         chunk_limit: usize,
         ledger_path: String,
         engine_timeout_ms: u64,
+        naming: Policy,
     ) -> Self {
         Sessions {
             engine,
@@ -111,7 +116,19 @@ impl Sessions {
             active_count: Arc::new(AtomicUsize::new(0)),
             max_concurrency: max_concurrency.max(1),
             cold_ms: Arc::new(Mutex::new(HashMap::new())),
+            naming,
         }
+    }
+
+    /// 对外报模型前的同一道工序：引擎原生名 → 规范名（`platform_model`）→ provider
+    /// 改名 → allow/deny → 去重。调用方：`advertise_models`（`models` 帧）与
+    /// `serve_models`（隧道里的 `GET /v1/models`、`GET /api/tags`）。
+    pub fn publish(&self, ms: Vec<EngineModel>) -> Vec<EngineModel> {
+        let (ms, notes) = self.naming.publish(ms);
+        for n in notes {
+            modelname::warn_once(&n);
+        }
+        ms
     }
 
     /// advertise 时刷新：哪些模型不在显存里、各需要多少冷启动预算
@@ -127,15 +144,18 @@ impl Sessions {
         }
     }
 
+    /// 中心回传的写法可能有四种：规范名（面板上那个）、引擎原生名（老渠道或手填的）、
+    /// 带 `ollama/`/`openai/` 前缀的历史写法，以及别名后的平台名。逐个试一遍：
+    /// 查不到就退化成「没有冷启动预算」，闲时卸载的模型会被 engine_timeout_ms 提前掐死。
     fn cold_ms_for(&self, model: &str) -> u64 {
-        self.cold_ms
-            .lock()
-            .ok()
-            .and_then(|m| {
-                m.get(model)
-                    .or_else(|| m.get(model.trim_start_matches("ollama/")))
-                    .copied()
-            })
+        let guard = match self.cold_ms.lock() {
+            Ok(m) => m,
+            Err(_) => return 0,
+        };
+        modelname::lookup_keys(model)
+            .iter()
+            .filter_map(|k| guard.get(k).copied())
+            .max()
             .unwrap_or(0)
             .max(0) as u64
     }
@@ -416,17 +436,23 @@ impl Sessions {
 
     /// GET /v1/models（OpenAI 语义）或 GET /api/tags（Ollama 语义）：
     /// 两个格式都带上「模型参数集披露」字段，面板与中心都能读到冷启动/SLA 声明。
+    ///
+    /// 这里必须先过 `publish`：这条路径是消费者/中心**看目录**的入口，如果它显示引擎
+    /// 原生名而 `models` 帧报的是规范名，就会出现「目录里有、请求时说不认识」。
+    /// 对外字段（`id`/`name`/`model`）用规范名，引擎原生名放 `native_name` 供排障。
     async fn serve_models(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, native_tags: bool) {
         let (status, payload) = match self.engine.models().await {
-            Ok(ms) => {
+            Ok(raw) => {
+                let ms = self.publish(raw);
                 self.note_models(&ms);
                 if native_tags {
                     let data: Vec<Value> = ms
                         .iter()
                         .map(|m| {
                             json!({
-                                "name": m.name,
-                                "model": m.name,
+                                "name": modelname::visible_name(m),
+                                "model": modelname::visible_name(m),
+                                "native_name": m.name,
                                 "size": m.vram_mb * 1024 * 1024,
                                 "details": {
                                     "quantization_level": m.quant,
@@ -444,7 +470,7 @@ impl Sessions {
                     .iter()
                     .map(|m| {
                         json!({
-                            "id": m.platform_model,
+                            "id": modelname::visible_name(m),
                             "object": "model",
                             "engine": self.engine.name(),
                             "owned_by": "stubd",
@@ -573,5 +599,72 @@ impl Sessions {
                 Err(e) => eprintln!("[stubd] 写 ledger {path} 失败: {e}"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Disclosure;
+
+    fn sessions(naming: Policy) -> Sessions {
+        Sessions::new(
+            Engine::OpenAI(crate::engine::openai::OpenAI {
+                base: "http://127.0.0.1:1/v1".to_string(),
+                disclosure: Disclosure::default(),
+                api_key: String::new(),
+            }),
+            1,
+            4096,
+            "/tmp/stubd-session-test-ledger.jsonl".to_string(),
+            1_000,
+            naming,
+        )
+    }
+
+    /// 引擎按路径报名、中心按规范名回传：冷启动预算必须还能查到。
+    /// 查不到 = 这一路按 engine_timeout_ms 硬超时，「闲时卸载换显存」的节点第一次用就被掐死。
+    #[test]
+    fn cold_budget_survives_the_name_change() {
+        let s = sessions(Policy::default());
+        let ms = vec![EngineModel {
+            name: "/root/models/UI-Venus-2-9B-Q6_K_L.gguf".into(),
+            platform_model: "UI-Venus-2-9B-Q6_K_L".into(),
+            cold_start_ms: 60_000,
+            ..Default::default()
+        }];
+        s.note_models(&ms);
+        for came_back in [
+            "UI-Venus-2-9B-Q6_K_L",                        // 中心/面板上的规范名
+            "/root/models/UI-Venus-2-9B-Q6_K_L.gguf",      // 老渠道里手填的引擎名
+            "ollama/UI-Venus-2-9B-Q6_K_L",                 // 历史前缀写法
+        ] {
+            assert_eq!(s.cold_ms_for(came_back), 60_000, "`{came_back}` 查不到冷启动预算");
+        }
+        assert_eq!(s.cold_ms_for("别的模型"), 0);
+    }
+
+    /// publish 是所有上报入口共用的那道工序：规范名进 platform_model、
+    /// 撞名只留一条、丢弃的要能说出来。
+    #[test]
+    fn publish_is_the_one_gate_every_report_goes_through() {
+        let s = sessions(Policy::default());
+        let out = s.publish(vec![
+            EngineModel {
+                name: "/root/models/UI-Venus-2-9B-Q6_K_L.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "/srv/other/UI-Venus-2-9B-Q6_K_L.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "qwen2.5:7b-instruct-q4_K_M".into(),
+                ..Default::default()
+            },
+        ]);
+        let names: Vec<&str> = out.iter().map(modelname::visible_name).collect();
+        assert_eq!(names, vec!["UI-Venus-2-9B-Q6_K_L", "qwen2.5:7b-instruct-q4_K_M"]);
+        assert_eq!(out[0].name, "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
     }
 }
