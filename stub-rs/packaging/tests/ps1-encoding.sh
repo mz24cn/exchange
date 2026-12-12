@@ -92,6 +92,25 @@ else
   bad "假 python3 时行为不对（rc=${RC}）：$(printf '%s' "$OUT" | head -2)"
 fi
 
+# —— 9. 第二个 BOM 落在正文里：必须拦。PowerShell 只认文件开头那一个 U+FEFF，多出来的
+#       当非法字符当场 parse 失败；来源通常是「给已带 BOM 的文件又补一次 EF BB BF」——
+#       本轮改脚本头注释的补丁脚本自己就补出过第二个，所以这条得是门禁而不是运气。
+python3 -c "
+import sys
+b = open(sys.argv[1], 'rb').read()
+if not b.startswith(b'\xef\xbb\xbf'):
+    b = b'\xef\xbb\xbf' + b
+open(sys.argv[2], 'wb').write(b'\xef\xbb\xbf' + b)
+" "$WORK/cn-bom.ps1" "$WORK/double-bom.ps1" || bad "造双 BOM 失败（python 出错了）"
+if run "$WORK/double-bom.ps1"; then
+  bad "双 BOM 竟然放过（PowerShell 5.1 会按非法字符报错）"
+else
+  grep -q 'U+FEFF' /tmp/ps1enc.out && ok "双 BOM → 拦下并点出 U+FEFF 在正文里" || bad "拦下了但没说 U+FEFF：$(cat /tmp/ps1enc.out)"
+fi
+
+# —— 10. 恰好一个 BOM 的正常文件不能被这条误伤 ——
+if run "$WORK/cn-bom.ps1"; then ok "单 BOM 正常文件仍过（新闸门不误伤）"; else bad "单 BOM 正常文件被误伤：$(cat /tmp/ps1enc.out)"; fi
+
 rm -f /tmp/ps1enc.out
 printf '\nps1-encoding: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1

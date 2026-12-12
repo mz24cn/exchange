@@ -176,6 +176,15 @@ while IFS='|' read -r name rt note osreq; do
   case "$rt" in
     *windows*)
       cp "$HERE/windows/install-service.ps1" "$HERE/windows/uninstall-service.ps1" "$D/"
+      # .cmd 启动器：cmd.exe 里敲 `.\install-service.ps1 ...`（或在资源管理器双击 .ps1）
+      # 不一定走 PowerShell —— 很多机器上 .ps1 的默认「打开」动词就是记事本，于是安装器
+      # 被当成文本打开：零输出、没报错、什么都没写、中心看不到节点（0.1.7 用户实测）。
+      # .cmd 自己写死 powershell -File，绕开文件关联。两个硬约束：纯 ASCII（cmd.exe 按控制台
+      # OEM 码页逐行读 .cmd，任何非 ASCII 都成 ?）、CRLF（LF-only 批处理的标签/GOTO 会走偏）。
+      for c in install-service uninstall-service; do
+        sed 's/$/\r/' "$HERE/windows/$c.cmd" > "$D/$c.cmd"
+        chmod 644 "$D/$c.cmd"    # 批处理不是可执行文件，zip 里别带执行位
+      done
       ;;
     *apple-darwin)
       # mac 没有 systemd：随包给 LaunchDaemon，install.sh 里走 launchctl 那一套。

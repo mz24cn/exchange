@@ -129,7 +129,7 @@ if (out === true) {
 // 安装命令之后的那一行是「看日志」（journalctl / launchctl print / Get-Content），不是安装动作，
 // 逐字跑会挂在 tail -f 上，所以 --run 到安装器那一行为止；--dump 里它还在，给 grep 用。
 const stop = lines.findIndex(
-  (l) => /install\.sh|install-service\.ps1/.test(l) && !/^\s*#/.test(l)
+  (l) => /install\.sh|install-service\.(ps1|cmd)/.test(l) && !/^\s*#/.test(l)
 )
 if (stop < 0) {
   console.error(`no installer invocation line found for platform '${platform}'`)
@@ -141,7 +141,7 @@ const shell = lines
     let s = l
       .replace(/<your center username>/g, account)
       .replace(/<engine key>/g, engineKey)
-    if (opts.engine && /install\.sh|install-service\.ps1/.test(s) && !/^\s*#/.test(s)) {
+    if (opts.engine && /install\.sh|install-service\.(ps1|cmd)/.test(s) && !/^\s*#/.test(s)) {
       s = s + ' ' + engineFlags.join(' ')
     }
     return s

@@ -1,6 +1,6 @@
 [package]
 name = "stubd"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "M0a local supply-side stub: exposes a local inference engine (Ollama native or OpenAI-compatible) to the center through a STun v0 WebSocket tunnel"
 license = "MIT"

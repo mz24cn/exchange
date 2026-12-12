@@ -60,7 +60,7 @@ if [ -z "${sums_list// /}" ]; then
 fi
 for SUMS in $sums_list; do
   if sha256sum -c "$SUMS" >/dev/null 2>&1; then
-    ok "$SUMS 全部匹配（$(wc -l < "$SUMS") 个文件)"
+    ok "$SUMS 全部匹配（$(wc -l < "$SUMS") 个文件）"
   else
     bad "$SUMS 校验失败"
   fi
@@ -297,7 +297,7 @@ PY
 import sys, zipfile, os
 z = zipfile.ZipFile(sys.argv[1])
 for n in z.namelist():
-    if n.endswith(".ps1"):
+    if n.endswith(".ps1") or n.endswith(".cmd"):
         open(os.path.join(sys.argv[2], os.path.basename(n)), "wb").write(z.read(n))
 PY
       if ! ls "$wtmp"/*.ps1 >/dev/null 2>&1; then
@@ -309,6 +309,35 @@ PY
         bad "$f 的 .ps1 在中文 Windows 上会被 GBK 误读（上面列出文件与原因）"
       else
         note "${f}：历史镜像包（${pkgver}）的 .ps1 没有 BOM —— 拿它首装 Windows 会死，留着只为老节点升级"
+      fi
+      # .cmd 启动器（0.1.8 起随包）：cmd.exe 里敲 `.\install-service.ps1` 不一定执行 PowerShell ——
+      # 很多机器 .ps1 的默认「打开」动词是记事本（资源管理器双击同理），于是安装器被当成文本打开：
+      # 零输出、无报错、什么都没写、中心看不到节点（0.1.7 用户实测）。.cmd 写死 powershell -File
+      # 绕开关联。它自己两条硬约束：纯 ASCII（cmd.exe 按控制台 OEM 码页逐行读 .cmd，非 ASCII 一律
+      # 变 ?）、CRLF（LF-only 批处理的标签/GOTO 会走偏）。历史镜像包没这文件只 note。
+      cmdmissing=""
+      for c in install-service uninstall-service; do
+        [ -f "$wtmp/$c.cmd" ] || cmdmissing="${cmdmissing} $c.cmd"
+      done
+      if [ -n "$cmdmissing" ]; then
+        if [ "$pkgver" = "$NEWEST_VER" ]; then
+          bad "$f 缺${cmdmissing}：没有它，cmd.exe 里跑 .ps1 会被文件关联接走（记事本打开 = 零输出 = 没装）"
+        else
+          note "${f}：历史镜像包（${pkgver}）没有 .cmd 启动器 —— 用它装 Windows 必须自己写 powershell -File"
+        fi
+      else
+        for c in install-service uninstall-service; do
+          cm="$wtmp/$c.cmd"
+          nonascii=$(python3 -c 'import sys;d=open(sys.argv[1],"rb").read();print("yes" if any(b>=0x80 for b in d) else "0")' "$cm")
+          [ "$nonascii" = "0" ] && ok "$f $c.cmd 纯 ASCII（cmd.exe 按 OEM 码页读也不会有 ?）" \
+            || bad "$f $c.cmd 含非 ASCII：cmd.exe 按控制台码页逐行读，那行会坏"
+          eol=$(python3 -c 'import sys;d=open(sys.argv[1],"rb").read();print("crlf" if b"\r\n" in d else "lf")' "$cm")
+          [ "$eol" = "crlf" ] && ok "$f $c.cmd 行尾 CRLF" || bad "$f $c.cmd 行尾是 LF：批处理的标签/GOTO 会走偏"
+          grep -q -- '-ExecutionPolicy Bypass -File' "$cm" && ok "$f $c.cmd 走 powershell -File（不吃 .ps1 文件关联）" \
+            || bad "$f $c.cmd 没有 powershell -File —— 起不到绕开关联的作用"
+          grep -q 'S-1-16-12288' "$cm" && ok "$f $c.cmd 按完整性级别 SID 查提权（不靠 net session/本地化文本）" \
+            || bad "$f $c.cmd 缺提权检查：注册计划任务需要管理员，缺了会装一半"
+        done
       fi
       rm -rf "$wtmp"
       ;;

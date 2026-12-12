@@ -147,32 +147,50 @@ sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，
 
 ## Windows
 
-在**有桌面会话的账户**或管理员 PowerShell 里：
+在**管理员**终端里（开始菜单右键 → 「终端(管理员)」/「命令提示符(管理员)」）：
 
-```powershell
-Unblock-File .\stubd.exe                     # 解除「来自internet」标记
-# 前台先验证（推荐）：
-.\stubd.exe --self-check --config .\etc\stubd\config.example.toml
-
-# 常驻（开机自启，走计划任务；需管理员 PowerShell）
-.\install-service.ps1 -Account <your center username>
-# -Secret 省略就现场生成一个写进配置（不打印明文），已有合法值不会被换掉；
-# -Center 也可省（默认连包烘好的中心），自建中心再传 -Center wss://你的中心/satnet/tunnel
-# -EngineBase http://127.0.0.1:8080 -ApiKey '<引擎密钥>'：引擎不在默认地址 / 开了鉴权才要
-Get-ScheduledTaskInfo -TaskName satnet-stubd
+```bat
+cd /d C:\stubd\stubd-<ver>-windows-x86_64
+install-service.cmd -Account <你的中心用户名> -Name win-4060-01 -Device "RTX 4060 8GB"
+schtasks /query /tn satnet-stubd /v /fo LIST
 ```
 
-要点：
-- `install-service.ps1` 会把可执行与配置放 `%ProgramData%\satnet\`，
-  并把**工作目录设为该目录** —— 计划任务不把工作目录设对时，节点身份会落到别处，
-  重启后中心会把它当新节点。
-- 随包生成 `run-stubd.cmd`，计划任务跑的是它：设 `STUB_CONFIG_DIR` / `STUB_STATE_DIR`
-  把身份目录钉在 `%ProgramData%\satnet\state`，并把 stdout/stderr 追加到
-  `%ProgramData%\satnet\logs\stubd.log`。计划任务既不能设环境变量也不留日志，
-  这两件事不做，Windows 节点出问题时基本无从下手。
+PowerShell 里同理（`.\install-service.cmd ...`）。要点：
+
+- **用 `.cmd`，别直接跑 `.\install-service.ps1`，也别双击 `.ps1`。** cmd.exe 执行一个 `.ps1`
+  走的是它的文件关联，而很多机器上 `.ps1` 的默认「打开」动词是**记事本**（双击弹记事本也是
+  这条）—— 于是安装器被当成文本打开：屏幕零输出、没报错、什么都没写、中心看不到节点，
+  看起来跟"静默装好了"一模一样（0.1.7 用户实测）。`.cmd` 里写死
+  `powershell -NoProfile -ExecutionPolicy Bypass -File`，绕开关联；非要手动跑脚本就用这条。
+- **要管理员。** 注册/删除开机计划任务需要提权，没提权时脚本会先打 `[err] 需要管理员权限…`
+  再退 1，什么都不动（`.cmd` 自己也会先按完整性级别 SID 拦一道，免得你在普通终端里看到
+  半截效果）。
+- 装到 `%ProgramData%\satnet\`（可执行 + `config.toml` + `state` + `logs`），**不是**解压目录：
+  解压目录只是脚本读 `bin\stubd.exe` 和 `etc\stubd\config.example.toml` 的地方，装完可删；
+  备份要备份 `%ProgramData%\satnet`，那里面的 `config.toml` 含 `link_secret`（这台节点的身份）。
+  zip 里已带一层同名目录，别自己再套一层（`C:\stubd\stubd-<ver>-windows-x86_64\stubd-...` 那种）。
+- `-Name` / `-Device` 在**中心建档那一刻**被取走，不传就按 account 名显示（实测三台机器全叫
+  `mike`，分不出谁是谁）；建完档再改配置不会刷新旧名字。引擎走 OpenAI 兼容地址时桩报不出
+  显存，`-Device` 是中心唯一能看到硬件的一行。
+- `-Secret` 省略就现场生成一个写进配置（不打印明文），已有合法值不会被换掉；
+  `-Center` 也可省（默认连包烘好的中心），自建中心再传 `-Center wss://你的中心/satnet/tunnel`；
+  `-EngineBase http://127.0.0.1:11434 -ApiKey '<引擎密钥>'`：引擎不在默认地址 / 开了鉴权才要。
+- 首次先验一下引擎连得通（可选，推荐）：
+
+```powershell
+Unblock-File .\bin\stubd.exe
+.\bin\stubd.exe --self-check --config .\etc\stubd\config.example.toml
+```
+
+- 随包生成的 `run-stubd.cmd`（装在 `%ProgramData%\satnet` 里）才是计划任务真正执行的入口：
+  它设 `STUB_CONFIG_DIR` / `STUB_STATE_DIR` 把身份目录钉在 `%ProgramData%\satnet\state`，
+  并把 stdout/stderr 追加到 `%ProgramData%\satnet\logs\stubd.log`。计划任务既不能设环境变量
+  也不留日志，这两件事不做，Windows 节点出问题时无从下手。
 - 钉死身份目录还有一层意义：以后把计划任务的运行账号从当前用户改成 `SYSTEM`，
-  配置（含 `link_secret`）与本地留底账本不会跟着账号搬走（搬走 = 中心侧变成另一台节点，通道与结算历史断链）。
-- 卸载：`.\uninstall-service.ps1`（保留配置，里面的 `link_secret` 就是这台机器的身份；`-Purge` 才删）。
+  配置（含 `link_secret`）与本地留底账本不会跟着账号搬走（搬走 = 中心侧变成另一台节点，
+  通道与结算历史断链）。
+- 卸载：`uninstall-service.cmd`（保留配置，里面的 `link_secret` 就是这台机器的身份；
+  `-Purge` 才删）。
 
 ## macOS
 

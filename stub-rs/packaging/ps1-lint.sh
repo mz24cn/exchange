@@ -70,6 +70,15 @@ except UnicodeDecodeError as e:
     errs.append(f"BOM 之后的字节不是合法 UTF-8：{e}")
     utf8_text = None
 
+# BOM 只许出现在文件开头一个。第二个 U+FEFF 会作为普通字符留在脚本里，PowerShell 5.1 按
+# 「表达式或语句中包含意外的标记」当场失败 —— 而且它是自己补出来的：给已经带 BOM 的文件
+# 再补一次 EF BB BF 是最常见的手滑（本轮改脚本头注释时就补出过第二个，门禁当场拦下）。
+if utf8_text is not None:
+    stray = utf8_text.count("\ufeff")
+    if stray:
+        errs.append(f"BOM 之外还有 {stray} 个 U+FEFF（第二个 BOM 落在脚本正文里）："
+                    "PowerShell 只认开头那一个，多出来的按非法字符报错")
+
 # 模拟「没 BOM 时被 ANSI 解码」的后果。ANSI 解码几乎不会抛（未知字节走 replace），
 # 所以真正要比的是：误读之后定界符 / 括号的数量有没有变。
 # 扫多个代码页而不是只扫 cp936 —— 这不是中文 Windows 独有的坑：UTF-8 三字节中文的

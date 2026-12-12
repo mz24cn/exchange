@@ -12,6 +12,12 @@
 #               就分不出谁是谁（用户实测三台都叫 mike）；建档后再改配置不会刷新旧名字。
 #               引擎走 OpenAI 兼容地址时桩报不出显存，-Device 是中心能看到硬件的唯一一行。
 #
+# 怎么跑：用同目录的 install-service.cmd（它写死 powershell -File），或在 PowerShell 里
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-service.ps1 ...
+#   都要在**管理员**终端里。别在 cmd.exe 里直接敲本文件、也别双击 .ps1：cmd 执行 .ps1 走
+#   的是文件关联，而很多机器上 .ps1 的默认「打开」动词是记事本 —— 那一下是「用记事本打开
+#   安装器」，零输出、没报错、什么都没写、中心看不到节点（0.1.7 用户实测）。
+#
 # 装到哪里、配置读哪里：
 #   可执行文件  $InstallDir\stubd.exe（默认 C:\ProgramData\satnet）
 #   配置        $InstallDir\config.toml（计划任务用 --config 写死这个路径，
