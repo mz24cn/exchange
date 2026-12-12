@@ -231,7 +231,10 @@ mod tests {
     }
 
     /// 用户实跑的那台机器：llama-server 用 `-m /root/models/UI-Venus-2-9B-Q6_K_L.gguf`
-    /// 起，/v1/models 就把这条路径当 id 报上来。上报帧里必须带规范名，引擎原名留着排障。
+    /// 起，/v1/models 就把这条路径当 id 报上来。上报帧里**两处模型名称都是规范名**
+    /// （中心把 name 写进 channel.Models 与定价 key，原样外发路径等于要求消费者照抄
+    /// `/root/models/...` 才能请求）；引擎原串只以 `native_id` = sha256(原串) 的形式出现，
+    /// 供中心把「我停过这个模型」那条按名字记的选择接上，不参与路由、也不出现在自助/消费侧。
     #[tokio::test]
     async fn reports_the_canonical_name_and_keeps_every_engine_name() {
         let fake = FakeEngine::start(&[(
@@ -258,10 +261,23 @@ mod tests {
         // 中心按 name→platform_model 这一对证据迁移供应选择，挤掉一条就把「本人停过那条」
         // 的证据丢了，停供就能被换目录/改名绕过。对外名字仍只有一个（中心按名字索引）。
         assert_eq!(models.len(), 2, "撞名的两条都该在帧里：{frame}");
-        assert_eq!(models[0]["name"], "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
+        assert_eq!(models[0]["name"], "UI-Venus-2-9B-Q6_K_L");
         assert_eq!(models[0]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
-        assert_eq!(models[1]["name"], "/srv/models/sub/UI-Venus-2-9B-Q6_K_L.gguf");
+        assert_eq!(models[1]["name"], "UI-Venus-2-9B-Q6_K_L");
         assert_eq!(models[1]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
+        for raw in ["/root/models/UI-Venus-2-9B-Q6_K_L.gguf", "/srv/models/sub/"] {
+            assert!(!frame.to_string().contains(raw), "上报帧里出现了本机路径 {raw}：{frame}");
+        }
+        // 撞名的两条靠 native_id 区分：sha256(引擎原串)，与中心 satnet/nodes.go::nativeModelID
+        // 同一算法。中心只拿它对「上一次登记的原串」作匹配来接旧选择，不拿它路由。
+        assert_eq!(
+            models[0]["native_id"],
+            "2fca38bb203d771d6dd2144c6924b8d94fe36ce53b48b0531a8a83a9081d0aad"
+        );
+        assert_eq!(
+            models[1]["native_id"],
+            "9a44e96caccd8a3a641967b31412b36da5f3680d7ee439fb0c62c5ad1b08e47f"
+        );
         // 中心 platformModelName 读的是 platform_model，缺了才退回 name
         assert_eq!(frame["models"][0]["context"], 4096);
     }
@@ -513,7 +529,12 @@ mod tests {
         let models = frame["models"].as_array().expect("数组");
         assert_eq!(models.len(), 1, "{frame}");
         assert_eq!(models[0]["platform_model"], "ui-venus");
-        assert_eq!(models[0]["name"], "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
+        assert_eq!(models[0]["name"], "ui-venus", "上报帧里 name 也是对外规范名");
+        assert_eq!(
+            models[0]["native_id"],
+            "2fca38bb203d771d6dd2144c6924b8d94fe36ce53b48b0531a8a83a9081d0aad",
+            "改过名：带引擎原串的确定性摘要，中心靠它接上旧登记名字上的供应选择"
+        );
     }
 }
 
@@ -837,6 +858,10 @@ async fn advertise(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>, tx: 
 
 /// 列模型 → 规范化/改名/过滤（与 `GET /v1/models`、`--self-check` 同一份逻辑）→ `models` 帧。
 /// 返回这一轮是否真的发了清单帧。
+///
+/// 帧里 `name` 与 `platform_model` **都是对外规范名**：中心把 `name` 写进 `channel.Models`
+/// 与定价 key，原样外发 `/root/models/x.gguf` 等于要求消费者照抄本机路径。改过名的条目带
+/// `native_id` = sha256(引擎原串)，中心只拿它对上一轮登记的原串作匹配来接旧选择。
 ///
 /// 「这一轮到底拿没拿到引擎的清单」只有一种情况可以不发帧：**列模型失败**
 /// （连不上引擎、401、超时）。那种时候中心维持已登记的清单比当场断供安全 ——

@@ -37,6 +37,13 @@ pub struct EngineModel {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub platform_model: String,
+    /// 引擎原串的确定性摘要（对**确切原串**作 sha256，小写 hex）。0.1.9 起上报帧里
+    /// `name` 与 `platform_model` 都是对外规范名，中心要靠这一个字段把「我停过这个模型」
+    /// 的供应选择从**上一次登记**的名字接到新名字上（它对旧登记的原串作同样的摘要）。
+    /// 它不是名字：不参与路由、不进目录、消费者与自助页看不到，只在中心管理端的
+    /// model_detail 诊断里露一面。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub native_id: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub context: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]

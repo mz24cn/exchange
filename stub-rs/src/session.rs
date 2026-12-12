@@ -150,6 +150,15 @@ impl Sessions {
                 if !e.platform_model.is_empty() {
                     m.insert(e.platform_model.clone(), v);
                 }
+                // 别名来源名也留一份：上报帧里两个名字字段都是规范名，本机原串不再外发，
+                // 但中心在升级前后仍可能按 --model-alias 之前的旧登记名字回传请求。查不到
+                // 冷启动预算 = 这一路按 engine_timeout_ms 硬超时，闲时卸载的模型第一次用就被掐死。
+                for (from, to) in &self.naming.alias {
+                    // 只补空位：真有另一个模型叫这个名字时，别拿别名把它顶掉。
+                    if (to == &e.name || to == &e.platform_model) && !m.contains_key(from) {
+                        m.insert(from.clone(), v);
+                    }
+                }
             }
         }
     }

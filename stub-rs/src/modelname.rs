@@ -23,9 +23,17 @@
 //!    `library/x:latest`、带端口的 `host:5000/x:latest`、HF 风格 `org/repo-GGUF:Q4_K_M`、
 //!    以及已经是规范名的，全部保持原样。**没有**「合法 id 也被截成 basename」的规则 ——
 //!    引擎 id 里的 `/` 是命名空间，不是目录。
-//! 5. 规范名撞车 → 只上报引擎顺序里的第一个，并点名「谁和谁撞了、留了哪个」。
+//! 5. 规范名撞车 → 隧道目录里只留引擎顺序里的第一个，并点名「谁和谁撞了、留了哪个」。
 //!    中心按名字索引模型（`model_detail`、冷启动预算、ability 索引），同一节点上留
-//!    两条同名只会让路由与预算二义，不会多卖出一份算力。
+//!    两条同名只会让路由与预算二义，不会多卖出一份算力。`models` 上报帧例外：撞名的
+//!    几条都留着（`Policy::publish_report`），中心才看得见「这几条共用一个对外名字」，
+//!    其中任何一条上的「停供」都不会被改名/换目录绕过。
+//! 6. **上报帧里 `name` 与 `platform_model` 都写规范名**（0.1.9 起的协议形态）：本机路径
+//!    不发到线上。中心把 `name` 写进 `channel.Models` 与定价 key，原样外发路径就等于要求
+//!    消费者照抄 `/root/models/x.gguf` 才能请求，provider 的目录结构也跟着外泄。
+//!    改名会扯断「我停过这个模型」那条**按名字**记的选择，所以每条同时带
+//!    `native_id` = 对确切引擎原串的 sha256（见 `native_id_of`）：它不是名字，不参与路由、
+//!    不进目录、自助页与消费者看不到，中心只对上一次登记的原串作同样摘要来接旧选择。
 //!
 //! 取舍（写在这里，别等到线上才发现）：
 //! - **不建「规范名 → 原始路径」的映射**。规范名就是请求里回传的名字，桩原样转给引擎。
@@ -38,8 +46,13 @@
 //! - 大小写、空格、Unicode 一律不动：`/models/文心-7B.gguf` → `文心-7B`。
 //! - 只去**一个**已知模型扩展名：`/m/x.tar.gz` → `x.tar.gz`（不是 `x`）。压缩过的
 //!   `.gguf.gz` 也保持原样 —— 猜扩展名比留一个略丑的名字更容易出错。
+//! - 引擎原串不留在上报帧里当「诊断字段」：中心读的是 `name`，留着它就会有「按路径路由」
+//!   这条路可走，用户明确要求去掉的东西会以另一种形式长回来。要看原串在桩本机看：
+//!   `stubd --self-check`、改名/丢名字的日志、撞名说明，以及中心管理端 model_detail 的 `name`
+//!   （新桩写的就是规范名）。跨版本接选择只靠 `native_id` 那个摘要。
 
 use crate::frames::EngineModel;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -191,6 +204,24 @@ pub fn visible_name(m: &EngineModel) -> &str {
     } else {
         m.platform_model.as_str()
     }
+}
+
+/// 引擎原串的确定性摘要：sha256（小写 hex）。
+///
+/// 为什么要有它：上报帧里的名字改成了规范名（`name` 与 `platform_model` 都写规范名），
+/// 而中心按**名字**记供应选择——「我停过这个模型」挂在旧登记的那个名字上。中心对**上一次
+/// 登记**的引擎原串作同样的摘要，两边对得上才把旧名字上的选择搬到新名字上；对不上就一个
+/// 字都不搬（新名字回落到节点默认）。中心那边见 `satnet/nodes.go::nativeModelID`。
+///
+/// 刻意只对**确切原串**作摘要，不做规范化、不看 basename 相似、不猜前缀：两个不同的路径
+/// 永远是两个不同的摘要，因此它只能证明「同一条引擎条目」，证明不了「大概同一个模型」。
+pub fn native_id_of(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    h.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `*` 通配匹配（`qwen2.5*`、`*embed*`）。`*` 之外的片段按顺序出现即可。
@@ -436,8 +467,30 @@ impl Policy {
         let (kept, dup) = drop_exact_duplicates(kept);
         notes.extend(dup);
         notes.extend(collision_notes(&kept));
-        (kept, notes)
+        (report_wire_names(kept), notes)
     }
+}
+
+/// 上报帧（`models` 帧）用的那一份：**两个名字字段都写规范名**。
+///
+/// 为什么不再外发引擎原串：`/root/models/UI-Venus-2-9B-Q6_K_L.gguf` 这种本机路径发到线上，
+/// 等于把 provider 机器上的目录结构发给别人；中心把它写进 `channel.Models` 后，消费者必须
+/// 照抄整条路径才能请求，自助页与定价 key 也全都长成路径（用户明确要求模型名本身去路径、去后缀）。
+///
+/// 改名不是免费的：中心按名字记供应选择。所以每条同时带 `native_id` = 对**确切引擎原串**的
+/// sha256（见 `native_id_of`），让中心能把「我停过这个模型」从旧登记名字接到规范名上。
+/// 规范名本来就等于原串时不带这个字段——那条选择行本来就挂在同一个名字上，没什么可搬的。
+fn report_wire_names(models: Vec<EngineModel>) -> Vec<EngineModel> {
+    let mut out = models;
+    for m in out.iter_mut() {
+        let raw = m.name.trim().to_string();
+        let shown = visible_name(m).to_string();
+        if raw != shown {
+            m.native_id = native_id_of(&raw);
+        }
+        m.name = shown;
+    }
+    out
 }
 
 /// 同一条说明只打一次。列模型每 `advertise_interval`（默认 15s）就跑一次，
@@ -602,8 +655,9 @@ mod tests {
     }
 
     /// 上报帧与目录的分工：目录里一个对外名字一条（同名的两条算力也卖不出两份），
-    /// 上报帧却留着每条引擎原名 —— 中心按名字迁移供应选择，撞名证据一旦被挤掉，
+    /// 上报帧却把撞名的几条都留着 —— 中心按名字迁移供应选择，撞名证据一旦被挤掉，
     /// 「本人停过其中某条」就只能按剩下的那条搬，停供等于被 basename 撞名绕过。
+    /// 0.1.9 起这些条目的**名字字段都是规范名**，各自靠 `native_id` 说清自己是谁。
     #[test]
     fn report_frame_keeps_collisions_and_drops_only_true_duplicates() {
         let ms = vec![
@@ -626,10 +680,16 @@ mod tests {
         let reported: Vec<&str> = report.iter().map(visible_name).collect();
         assert_eq!(reported, vec!["a", "a"], "撞名的两条都得上报：{report:?}");
         let raws: Vec<&str> = report.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(raws, vec!["a", "a"], "上报帧里 name 也是规范名：新桩不外发本机路径");
         assert_eq!(
-            raws,
-            vec!["/root/models/a.gguf", "/srv/models/a.gguf"],
-            "完全一样的那条只留一条"
+            report.iter().map(|m| m.native_id.as_str()).collect::<Vec<_>>(),
+            vec![
+                // sha256("/root/models/a.gguf") —— 与中心 satnet/nodes.go::nativeModelID 同一算法
+                "ba3de600ed2e8477f454c2dc8dca79576e4713fc7c986f114d55ad7542d1def7",
+                // sha256("/srv/models/a.gguf")
+                "548416e4fe003da8bd9be294ac1e05bd7873fd13fae6faf63838d3c084185e21",
+            ],
+            "撞名的两条各自带原生 ID：中心只认这个摘要接旧登记名字上的停供"
         );
         assert!(
             notes.iter().any(|n| n.contains("同一个对外名字") && n.contains("/srv/models/a.gguf")),
@@ -659,7 +719,78 @@ mod tests {
         let (report, _) = policy.publish_report(ms);
         assert_eq!(report.len(), 1);
         assert_eq!(visible_name(&report[0]), "public-x");
-        assert_eq!(report[0].name, "/m/x.gguf", "引擎原名留在 name，只作匹配与诊断");
+        assert_eq!(report[0].name, "public-x", "上报帧里 name 也是对外规范名");
+        assert_eq!(
+            report[0].native_id,
+            // sha256("/m/x.gguf")
+            "550c7035df523dc481c2bc9f0be6870dc712275efd3873b414328f0b438f2b85",
+            "改过名就带引擎原串的确定性摘要，接得上旧登记名字上的选择"
+        );
+        // allow/deny 仍按引擎原串匹配（匹配在改名之前）：provider 写的老路径不会失效
+        let p = Policy::new(vec![], vec!["/m/secret.gguf".into()], vec![]);
+        let (kept, _) = p.publish_report(vec![
+            EngineModel {
+                name: "/m/x.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "/m/secret.gguf".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(kept.len(), 1, "按引擎原串 deny 在上报帧里没生效");
+        assert_eq!(visible_name(&kept[0]), "x");
+    }
+
+    /// 用户明确要的那一条：**上报帧里两处模型名称都是规范名**，整帧不得出现本机路径；
+    /// 规范名本来就等于原串（ollama 的 `qwen2.5:1.5b`）的不带原生 ID —— 那条选择行本来就
+    /// 挂在同一个名字上，没有可搬的东西。摘要只对**确切原串**作，不猜、不算相似度。
+    #[test]
+    fn reported_frames_never_carry_the_engine_path() {
+        let ms = vec![
+            EngineModel {
+                name: "/root/models/a.gguf".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "qwen2.5:1.5b".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "D:\\models\\Bartender-7B.gguf".into(),
+                ..Default::default()
+            },
+        ];
+        let (report, _) = Policy::default().publish_report(ms);
+        let frame = serde_json::to_string(&report).expect("序列化上报帧");
+        for raw in ["/root/models/a.gguf", "D:\\models\\Bartender-7B.gguf"] {
+            assert!(!frame.contains(raw), "上报帧里出现了本机路径 {raw}：{frame}");
+        }
+        let names: Vec<&str> = report
+            .iter()
+            .flat_map(|m| [m.name.as_str(), m.platform_model.as_str()])
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "a",
+                "a",
+                "qwen2.5:1.5b",
+                "qwen2.5:1.5b",
+                "Bartender-7B",
+                "Bartender-7B"
+            ],
+            "name 与 platform_model 都必须是规范名"
+        );
+        assert_eq!(report[1].native_id, "", "规范名 == 引擎原串：没有要接的旧选择");
+        assert_eq!(report[0].native_id, native_id_of("/root/models/a.gguf"));
+        // 摘要确定、只对确切原串负责：路径不同 = 摘要不同，不做任何「像不像」的判断
+        assert_eq!(
+            native_id_of("/a/foo.gguf"),
+            "c5c4c42626217076cac3fb32ab784a5804e168f3ea1940aa9c40047be049b5b3"
+        );
+        assert_ne!(native_id_of("/a/foo.gguf"), native_id_of("/b/foo.gguf"));
+        assert_eq!(native_id_of("/a/foo.gguf").len(), 64);
     }
 
     /// 引擎原生名留在 `name`（诊断、allow/deny/alias 的匹配键），

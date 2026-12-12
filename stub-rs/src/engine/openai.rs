@@ -88,6 +88,9 @@ impl OpenAI {
                 out.push(EngineModel {
                     name: id.clone(),
                     platform_model: id.clone(),
+                    // 原生 ID 由 modelname::report_wire_names 在出线上报前填：
+                    // 那里才知道「引擎原串」与「对外名字」是否不同。
+                    native_id: String::new(),
                     context: ctx,
                     quant,
                     vram_mb: 0,
