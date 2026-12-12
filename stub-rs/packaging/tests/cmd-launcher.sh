@@ -79,6 +79,13 @@ grep -Eq "sed 's/\\\$\/\\\\r/' .*windows/\\\$c\\.cmd" "$BUILD" \
   && ok "build.sh 出包时把 .cmd 转成 CRLF（仓库里存 LF 是可 diff，包里必须是 CRLF）" \
   || bad "build.sh 没做 LF→CRLF 转换"
 
+# zip 结构：包内不带同名根目录，否则资源管理器「全部提取」再建一层 = 用户实测的套两层
+grep -q 'os.path.relpath(p, os.path.join(stage, tree))' "$BUILD" \
+  && ok "build.sh 的 zip 是平的（解压到哪，脚本就在那一层）" \
+  || bad "build.sh 又往 zip 里塞了一层同名目录（Windows 提取后必然套两层）"
+grep -q 'arc = os.path.relpath(p, stage)$' "$BUILD" \
+  && bad "build.sh 里还有旧的 zip 打包写法（arc 带根目录）" || ok "旧的 zip 打包写法已清干净"
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/stubd-cmdlaunch.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 for base in install-service uninstall-service; do

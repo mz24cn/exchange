@@ -202,6 +202,10 @@ while IFS='|' read -r name rt note osreq; do
   artifacts=""
   case "$rt" in
     *windows*)
+      # zip 里**不再套一层同名目录**：Windows 资源管理器「全部提取」会按 zip 名先建一层目录，
+      # 包内再带一层就是用户看到的 `stubd-0.1.7-windows-x86_64\stubd-0.1.7-windows-x86_64`
+      # （0.1.7 用户实测「安装路径也不对」）。tar.gz 那侧保持带根目录 —— tar 默认在当前目录
+      # 铺开 bin/etc/share，没有根目录会把人的解压目录弄脏。
       python3 - "$STAGE" "$ROOTDIR" "$OUT/stubd-$VERSION-$name.zip" <<'PY'
 import os, sys, time, zipfile
 stage, tree, dst = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -209,7 +213,7 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
     for base, _, files in os.walk(os.path.join(stage, tree)):
         for f in files:
             p = os.path.join(base, f)
-            arc = os.path.relpath(p, stage)
+            arc = os.path.relpath(p, os.path.join(stage, tree))
             info = zipfile.ZipInfo(arc, date_time=time.gmtime()[:6])
             mode = 0o100755 if f.endswith(".exe") or f.endswith(".ps1") else 0o100644
             info.external_attr = mode << 16

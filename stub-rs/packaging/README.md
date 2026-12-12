@@ -149,8 +149,15 @@ sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，
 
 在**管理员**终端里（开始菜单右键 → 「终端(管理员)」/「命令提示符(管理员)」）：
 
-```bat
-cd /d C:\stubd\stubd-<ver>-windows-x86_64
+```powershell
+# 下载（PowerShell 里别用 curl：PS 5.1 的 curl 是 Invoke-WebRequest 的别名，不认 -LO；
+# $ProgressPreference 那半句不是讲究，PS 5.1 的进度条能把几 MB 拖成几分钟）
+$ProgressPreference = 'SilentlyContinue'
+Invoke-WebRequest -Uri https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-windows-x86_64.zip -OutFile stubd-<ver>-windows-x86_64.zip
+
+# 解压：0.1.8 起 zip 是**平的**，-DestinationPath 就是你要 cd 进去的那一层
+Expand-Archive .\stubd-<ver>-windows-x86_64.zip -DestinationPath C:\stubd
+cd C:\stubd
 install-service.cmd -Account <你的中心用户名> -Name win-4060-01 -Device "RTX 4060 8GB"
 schtasks /query /tn satnet-stubd /v /fo LIST
 ```
@@ -168,7 +175,10 @@ PowerShell 里同理（`.\install-service.cmd ...`）。要点：
 - 装到 `%ProgramData%\satnet\`（可执行 + `config.toml` + `state` + `logs`），**不是**解压目录：
   解压目录只是脚本读 `bin\stubd.exe` 和 `etc\stubd\config.example.toml` 的地方，装完可删；
   备份要备份 `%ProgramData%\satnet`，那里面的 `config.toml` 含 `link_secret`（这台节点的身份）。
-  zip 里已带一层同名目录，别自己再套一层（`C:\stubd\stubd-<ver>-windows-x86_64\stubd-...` 那种）。
+  **0.1.8 起 zip 里不再带目录**：Windows 资源管理器「全部提取」会按 zip 名先建一层，包里再带一层
+  就成了 `stubd-0.1.7-windows-x86_64\stubd-0.1.7-windows-x86_64`（用户实测「安装路径也不对」）。
+  0.1.7 及更早的包确实是套一层的，用它们要先 `cd` 进那一层。tar.gz 那侧仍带根目录 ——
+  `tar xzf` 默认在当前目录铺开 bin/etc/share，没根目录会把解压目录弄脏。
 - `-Name` / `-Device` 在**中心建档那一刻**被取走，不传就按 account 名显示（实测三台机器全叫
   `mike`，分不出谁是谁）；建完档再改配置不会刷新旧名字。引擎走 OpenAI 兼容地址时桩报不出
   显存，`-Device` 是中心唯一能看到硬件的一行。

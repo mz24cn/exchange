@@ -293,6 +293,20 @@ PY
       # 门禁自己模拟那次误读（packaging/ps1-lint.sh）。历史镜像包只 note 不 bad。
       pkgver=$(printf '%s' "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
       wtmp=$(mktemp -d)
+      # zip 必须是**平的**（根层直接是 bin/ etc/ share/ *.ps1 *.cmd）：Windows 资源管理器
+      # 「全部提取」会按 zip 名先建一层目录，包内再自带一层就是用户实测的那个
+      # `stubd-0.1.7-windows-x86_64\stubd-0.1.7-windows-x86_64`（「安装路径也不对」，§33.3）。
+      # 只按最外层判断：老包（0.1.7 及更早）确实是套一层的，改了会误伤历史镜像，只 note。
+      nested=$(python3 -c 'import sys,zipfile;print("yes" if any(n.startswith("stubd-") for n in zipfile.ZipFile(sys.argv[1]).namelist()) else "0")' "$f" 2>/dev/null || echo unknown)
+      case "$nested" in
+        0) ok "$f 的 zip 是平的（解压到哪，脚本就在那一层）" ;;
+        unknown) bad "$f 读不出 zip 目录层级（python3 不可用或包损坏）" ;;
+        *) if [ "$pkgver" = "$NEWEST_VER" ]; then
+             bad "$f 的 zip 里套了一层 stubd-*：资源管理器会自动再建一层，用户永远多钻一层目录"
+           else
+             note "${f}：历史镜像包（${pkgver}）的 zip 带一层同名目录 —— 用它装 Windows 记得先 cd 进那一层"
+           fi ;;
+      esac
       python3 - "$f" "$wtmp" <<'PY'
 import sys, zipfile, os
 z = zipfile.ZipFile(sys.argv[1])
