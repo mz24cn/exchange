@@ -570,12 +570,20 @@ mod tests {
 /// 只有一份，所有上报入口共用：hello_ack 后的首次上报、`advertise_interval_secs`
 /// 的周期复述、隧道里的 `GET /v1/models` 与 `GET /api/tags`、以及 `--self-check`。
 /// 少接一处，就会出现「面板上的名字与消费者能请求的名字不一样」这类难查的分叉。
-fn naming(cfg: &Config) -> modelname::Policy {
-    modelname::Policy::new(
-        cfg.model_allow.clone(),
-        cfg.model_deny.clone(),
-        cfg.model_alias.clone(),
-    )
+/// 名单是三层 AND（引擎级、节点级、中心供应页），这里算前两层。
+///
+/// 收窄只减不加：allow 取交集（两边都允许才播），deny 取并集（任一边禁就不播）。
+/// 只按节点级那一份算的话，`[[engines]]` 里写的 `model_allow` 会静默失效 ——
+/// 「第三方那一路只播两个模型」写下去却没生效，是这类改造最容易出现的错。
+fn naming(cfg: &Config, e: &config::EngineSpec) -> modelname::Policy {
+    let allow = match (cfg.model_allow.as_slice(), e.model_allow.as_slice()) {
+        ([], b) => b.to_vec(),
+        (a, []) => a.to_vec(),
+        (a, b) => a.iter().filter(|m| b.contains(m)).cloned().collect(),
+    };
+    let mut deny = cfg.model_deny.clone();
+    deny.extend(e.model_deny.iter().cloned());
+    modelname::Policy::new(allow, deny, cfg.model_alias.clone())
 }
 
 #[tokio::main]
@@ -621,38 +629,74 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if cli.print_engines {
+        // 离线摊开引擎列表：连不上中心时第一步要排的就是配置。这个开关不碰网络、不起引擎，
+        // 配置完全起不来（没有可用引擎）时也能跑 —— 那正是需要它的时候。
+        println!("{}", version::version_string());
+        println!("config_loaded={}", cfg.config_path);
+        println!("engines={}", cfg.engines.len());
+        for e in &cfg.engines {
+            println!("  {}", e.describe());
+            if !e.model_allow.is_empty() || !e.model_deny.is_empty() {
+                println!("      allow={:?} deny={:?}", e.model_allow, e.model_deny);
+            }
+            if !e.model_alias.is_empty() {
+                println!("      alias={:?}", e.model_alias);
+            }
+        }
+        // 节点级一层只收窄目录，引擎级各有一份，两层的交集在 session.rs 里算：这里把两份都摊开。
+        println!("node_allow={:?} node_deny={:?}", cfg.model_allow, cfg.model_deny);
+        println!("merged_alias={:?}", cfg.model_alias);
+        if cfg.engines.len() > 1 {
+            eprintln!(
+                "[stubd] 提示：这一版只有排在最前那路（{}）接进隧道，其余是配好了等按模型分派。",
+                cfg.engines[0].id
+            );
+        }
+        return Ok(());
+    }
+    // 超时、并发、披露值都按「排在最前那一路」读：没写的那一路已在配置层继承过节点级标量。
+    // cfg.engines 在正常启动路径上不会是空的 —— resolve 对「一个能用的引擎都没有」直接报错。
+    let e0 = cfg
+        .engines
+        .first()
+        .expect("Config::resolve 保证至少有一路可用引擎");
     let disclosure = Disclosure {
-        cold_start_ms: cfg.cold_start_ms,
-        sla_ttft_ms: cfg.sla_ttft_ms,
+        cold_start_ms: e0.cold_start_ms,
+        sla_ttft_ms: e0.sla_ttft_ms,
     };
     // 模型名字规范化只有一份实现（modelname）。接进来的四处：周期性 models 上报、
     // 隧道里的 GET /v1/models 与 /api/tags、--self-check。少接一处就会出现
     // 「中心登记的名字」和「消费者实际能请求的名字」不一致。
-    let naming = naming(&cfg);
+    let naming = naming(&cfg, e0);
 
     // 引擎密钥：只用于「桩 → 引擎」这一跳（httpclient 里拼 Authorization）。
     // 探测也带上：引擎开了 --api-key 时，不带密钥的 /api/tags 返回 401，
     // auto 就会把 Ollama 误判成 OpenAI 引擎，中心侧渠道类型跟着配错。
-    let engine = match cfg.engine.as_str() {
+    let engine = match e0.kind.as_str() {
         "ollama" => Engine::Ollama(engine::ollama::Ollama {
-            base: cfg.engine_base.clone(),
+            base: e0.base.clone(),
             disclosure,
-            api_key: cfg.api_key.clone(),
+            api_key: e0.api_key.clone(),
         }),
         "openai" => Engine::OpenAI(engine::openai::OpenAI {
-            base: normalize_openai_base(&cfg.engine_base),
+            base: normalize_openai_base(&e0.base),
             disclosure,
-            api_key: cfg.api_key.clone(),
+            api_key: e0.api_key.clone(),
         }),
-        _ => Engine::detect(&cfg.engine_base, disclosure, &cfg.api_key).await,
+        _ => Engine::detect(&e0.base, disclosure, &e0.api_key).await,
     };
-    if should_warn_plaintext_key(&cfg.api_key, &cfg.engine_base) {
-        // 只有「密钥 + 明文 http + 非本机」这三件凑齐才警告：https 出站有 TLS 罩着
-        // （见 httpclient.rs），再警告就是误报，接第三方 API 的人会一直被冤枉。
-        eprintln!(
-            "[stubd] 警告：已配置 api-key，但引擎地址 {} 既不在 loopback 也不是 https —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。要么把地址写成 https://，要么在引擎那台机器上放一个反代由它做 TLS。",
-            cfg.engine_base
-        );
+    // 逐路检查：多引擎里最常出的事是一路本机（明文无所谓）一路第三方（明文=送 key）。
+    // 只看排在最前那一路的话，第二路的明文会被漏过去。
+    for e in &cfg.engines {
+        if should_warn_plaintext_key(&e.api_key, &e.base) {
+            // 只有「密钥 + 明文 http + 非本机」这三件凑齐才警告：https 出站有 TLS 罩着
+            // （见 httpclient.rs），再警告就是误报，接第三方 API 的人会一直被冤。
+            eprintln!(
+                "[stubd] 警告：引擎 {} 配了 api-key，但地址 {} 既不在 loopback 也不是 https —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。要么把地址写成 https://，要么在引擎那台机器上放一个反代由它做 TLS。",
+                e.id, e.base
+            );
+        }
     }
     // 引擎与渠道类型必须一致：Ollama 引擎 → 中心用内置 Ollama 类型（原生 /api/chat），
     // 只有真的会讲 OpenAI 语义的引擎才配 OpenAI 类型。
@@ -684,6 +728,12 @@ async fn main() -> Result<()> {
     }
 
     if cli.self_check {
+        // 自检先把解析出的各路引擎摊开再探：多引擎配置最常见的疑问是「这路到底配没配上、
+        // 名单里有没有它」，只看排在最前那一路的探活结果答不了。
+        println!("[stubd] 配置里的引擎：{} 路（本轮探活只探排在最前那一路）", cfg.engines.len());
+        for e in &cfg.engines {
+            println!("  {}", e.describe());
+        }
         match engine.models().await {
             Ok(raw) => {
                 let engine_len = raw.len();
@@ -716,12 +766,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 闸与超时按「这一路」取：第三方网关常按并发/RPM 限流，本机显卡不该跟它共用一个闸。
     let sessions = Arc::new(Sessions::new(
         engine.clone(),
-        cfg.max_concurrency,
+        e0.max_concurrency,
         cfg.body_chunk_bytes,
         cfg.ledger_path.clone(),
-        cfg.engine_timeout_ms,
+        e0.timeout_ms,
         naming.clone(),
     ));
 

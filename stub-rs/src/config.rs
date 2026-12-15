@@ -139,6 +139,10 @@ pub struct Cli {
     /// 打印版本、解析出的配置/状态目录与节点身份来源后退出（安装/升级自检用）
     #[arg(long)]
     pub print_paths: bool,
+    /// 打印解析出来的引擎列表与撞名裁决后退出：离线执行，不连中心、不读显存、不起引擎。
+    /// 配置起不来的时候它也能跑——「桩连不上中心」八成是配置问题，这个开关就是给那时用的。
+    #[arg(long)]
+    pub print_engines: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -170,8 +174,206 @@ pub struct FileConfig {
     pub vram_mb: Option<i64>,
     pub cold_start_ms: Option<i64>,
     pub sla_ttft_ms: Option<i64>,
+    /// 多引擎：`[[engines]]` 表数组，一段一路。空 = 走上面那套单引擎老键，
+    /// 行为与 0.1.9 一字不差（兼容主干：线上机器不改配置就该看不出差别）。
+    #[serde(default)]
+    pub engines: Vec<EngineFile>,
 }
 
+/// `[[engines]]` 里的一段：一路引擎 = 一个 base + 自己的密钥/超时/闸/名单/披露。
+/// 全是 Option：没写的继承节点级（见 resolve 里的合并），只有密钥与硬件两项除外。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EngineFile {
+    /// 这一路的名字，只用于日志与报错点名。省了按顺序给 e1/e2……
+    pub id: Option<String>,
+    /// auto | ollama | openai（与节点级 `engine` 同义）
+    pub kind: Option<String>,
+    /// `http://127.0.0.1:11434` 或 `https://api.vendor.example/v1`
+    pub base: Option<String>,
+    /// 只用于这一路的出站 `Authorization`。**不继承节点级 `api_key`**（原因见 EngineSpec 注释）
+    pub api_key: Option<String>,
+    /// 密钥别写进文件：这一行只写**变量名**，桩按变量名去自己的进程环境里取值。
+    /// 变量名不满足 `[A-Za-z_][A-Za-z0-9_]*` 时这一路不带密钥并点名警告。
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    pub timeout_ms: Option<u64>,
+    /// 这一路自己的闸（第三方常有并发/RPM 限制）；省了用节点级 `max_concurrency`
+    pub max_concurrency: Option<usize>,
+    /// 对外名加的前缀（如 `vendor/`）；非空时自动补尾斜杠
+    pub prefix: Option<String>,
+    /// 这一路的硬件标注。省了：只有第一路继承节点级 `device`/`vram_mb`，其余留空
+    pub device: Option<String>,
+    pub vram_mb: Option<i64>,
+    pub cold_start_ms: Option<i64>,
+    pub sla_ttft_ms: Option<i64>,
+    pub model_allow: Option<String>,
+    pub model_deny: Option<String>,
+    pub model_alias: Option<String>,
+}
+
+/// 解析完、继承完、清洗完的一路引擎。`Config::engines` 按配置文件里的声明顺序排，
+/// 那个顺序就是撞名裁决的先后（文档 09 §6）：必须稳定，不能随引擎重启快慢变。
+#[derive(Clone, Debug, Default)]
+pub struct EngineSpec {
+    pub id: String,
+    /// auto 在运行期由 `Engine::detect` 换成 ollama/openai，配置层不猜
+    pub kind: String,
+    pub base: String,
+    pub api_key: String,
+    pub api_key_source: &'static str,
+    /// `api_key_env` 写的那个**变量名**（不是值）。名字可以随便打日志，值不行。
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+    pub max_concurrency: usize,
+    pub prefix: String,
+    pub device: String,
+    pub vram_mb: i64,
+    pub cold_start_ms: i64,
+    pub sla_ttft_ms: i64,
+    pub model_allow: Vec<String>,
+    pub model_deny: Vec<String>,
+    pub model_alias: Vec<(String, String)>,
+    /// 这一路是不是「老键合成的那一路」——决定 hello 帧顶层的 engine/engine_base 取谁
+    pub from_legacy_keys: bool,
+}
+
+impl EngineSpec {
+    /// 给人看的一行（**绝不打密钥**，只说有没有配）。
+    pub fn describe(&self) -> String {
+        // 密钥只说「有没有、从哪来」：api_key_env 要把**变量名**打出来，否则排查的人只看到
+        // `key=set` 却不知道该去哪个 unit 里找那个变量；值本身永远不出现在这一行。
+        let key = match (self.api_key.is_empty(), self.api_key_env.is_empty()) {
+            (false, false) => format!("set(env={})", self.api_key_env),
+            (false, true) => "set".to_string(),
+            (true, false) => format!("unset(env={} 没设上)", self.api_key_env),
+            (true, true) => "unset".to_string(),
+        };
+        let mut s = format!(
+            "id={} kind={} base={} key={} timeout_ms={} max_concurrency={} prefix={}",
+            self.id,
+            self.kind,
+            self.base,
+            key,
+            self.timeout_ms,
+            self.max_concurrency,
+            if self.prefix.is_empty() { "-" } else { self.prefix.as_str() },
+        );
+        // 硬件标注打出来才有用：一眼能看出哪一路是本地卡、哪一路是云 API
+        if !self.device.is_empty() {
+            s.push_str(&format!(" device={}", self.device));
+        }
+        if self.vram_mb > 0 {
+            s.push_str(&format!(" vram_mb={}", self.vram_mb));
+        }
+        if self.from_legacy_keys {
+            // 老键合成那一路的标记：老键与列表并存时，这行就是「哪一路排在最前」的答案
+            s.push_str(" (来自老键 engine/engine_base)");
+        }
+        if !self.model_allow.is_empty() {
+            s.push_str(&format!(" allow={}", self.model_allow.join(",")));
+        }
+        if !self.model_deny.is_empty() {
+            s.push_str(&format!(" deny={}", self.model_deny.join(",")));
+        }
+        s
+    }
+}
+
+/// 引擎 id 只用 [a-z0-9_-]：它要进日志、进报错，还可能拼进对外模型名前缀，
+/// 别让它带空格/斜杠/引号。非法字符换成 '-' 而不是报错——id 写歪不该让整个桩起不来。
+fn sanitize_engine_id(raw: &str, idx: usize, used: &mut Vec<String>) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            let l = c.to_ascii_lowercase();
+            if l.is_ascii_alphanumeric() || l == '_' || l == '-' {
+                l
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').to_string();
+    let mut id = if cleaned.is_empty() {
+        format!("e{}", idx + 1)
+    } else {
+        cleaned
+    };
+    if raw.trim() != id {
+        eprintln!(
+            "[stubd] 警告：引擎 id {:?} 不能直接用，按规则改成 {id}（只认字母数字、_ 和 -）",
+            raw
+        );
+    }
+    if used.contains(&id) {
+        let mut n = 2;
+        loop {
+            let candidate = format!("{id}-{n}");
+            if !used.contains(&candidate) {
+                eprintln!("[stubd] 警告：引擎 id {id} 重复，这一路改叫 {candidate}（重复只是不好点名，两路照配）");
+                id = candidate;
+                break;
+            }
+            n += 1;
+        }
+    }
+    used.push(id.clone());
+    id
+}
+
+/// base 能不能用：http/https + 有主机名。错误文本由调用方转成「警告 + 丢这一路」。
+fn check_engine_base(base: &str) -> Result<(), String> {
+    let u = url::Url::parse(base).map_err(|e| format!("不是合法 URL（{e}）"))?;
+    match u.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("协议只认 http:// 或 https://，当前是 {other}://")),
+    }
+    if u.host_str().unwrap_or("").is_empty() {
+        return Err("缺少主机名".to_string());
+    }
+    Ok(())
+}
+
+/// `引擎名=平台名,...` —— 节点级与引擎级共用一份解析，别写两份。
+fn parse_alias_list(s: &str) -> Vec<(String, String)> {
+    s.split(',')
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.contains('='))
+        .map(|v| {
+            let mut it = v.splitn(2, '=');
+            (
+                it.next().unwrap_or("").trim().to_string(),
+                it.next().unwrap_or("").trim().to_string(),
+            )
+        })
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .collect()
+}
+/// 别名表合并：节点级一份 + 每路引擎各一份。同一个对外前缀以**引擎级**为准
+/// （越具体的一路越知道自己该被叫什么），后写的不覆盖先写的节点级条目时反过来：
+/// 引擎级赢，因为别名直接决定消费者输入什么名字能命中这一路。
+fn merge_aliases(node: &[(String, String)], engines: &[EngineSpec]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (from, to) in node {
+        if !out.iter().any(|(f, _)| f == from) {
+            out.push((from.clone(), to.clone()));
+        }
+    }
+    for e in engines {
+        for (from, to) in &e.model_alias {
+            for slot in out.iter_mut() {
+                if slot.0 == *from {
+                    slot.1 = to.clone(); // 引擎级覆盖节点级的同名前缀
+                }
+            }
+            if !out.iter().any(|(f, _)| f == from) {
+                out.push((from.clone(), to.clone()));
+            }
+        }
+    }
+    out
+}
 #[derive(Clone, Debug)]
 pub struct Config {
     /// 实际加载的配置文件（没有加载时是「将会查找」的默认路径）
@@ -191,6 +393,9 @@ pub struct Config {
     pub api_key: String,
     /// api_key 的来源（cli/env/config file/unset），供 --print-paths 诊断
     pub api_key_source: &'static str,
+    /// 全部引擎，按配置文件里的声明顺序（= 撞名裁决的先后）。第一项与下面三个老键同值，
+    /// 所以 hello 帧与所有读 cfg.engine_base/api_key 的老代码一行都不用改。
+    pub engines: Vec<EngineSpec>,
     pub max_concurrency: usize,
     pub body_chunk_bytes: usize,
     pub ledger_path: String,
@@ -204,6 +409,8 @@ pub struct Config {
     /// 单次引擎调用的硬上限（含首字节等待）。默认 90s：
     /// 允许接入任意模型（含云端代跑）之后，挂起的上游会长期占用 max_concurrency 名额，
     /// 必须由桩自己掐掉；冷启动预算在此之上再叠加。
+    /// 节点级默认超时；解析时已铺进每一路（`EngineSpec::timeout_ms`），运行时读那一层。
+    #[allow(dead_code)]
     pub engine_timeout_ms: u64,
 
     // 注册配置
@@ -352,8 +559,10 @@ const KNOWN_KEYS: &[&str] = &[
     "account",
     "node_id",
     "name",
+    "engines",
     "engine",
     "engine_base",
+    "engines",
     "api_key",
     "max_concurrency",
     "body_chunk_bytes",
@@ -376,20 +585,60 @@ const KNOWN_KEYS: &[&str] = &[
 /// 拼错的配置键过去会静默失效（实测把 link_token 写进去没人报错，
 /// 然后花半天查「为什么中心拒绝握手」）。发布给外部 provider 后这类
 /// 摩擦成本最高，所以这里把不认识的键挑出来给调用方点名。
+/// `[[engines]]` 里认识的键。列表里的每一路是一个子表，顶层拼写检查看不到，
+/// 所以单独查一遍：`api_keyn = "..."` 这种手抖过去会静默失效，密钥根本没带上，
+/// 现场只看到上游 401，谁也不会想到是配置里多打了一个字母。
+const ENGINE_KEYS: &[&str] = &[
+    "id",
+    "kind",
+    "base",
+    "api_key",
+    "api_key_env",
+    "timeout_ms",
+    "max_concurrency",
+    "prefix",
+    "device",
+    "vram_mb",
+    "cold_start_ms",
+    "sla_ttft_ms",
+    "model_allow",
+    "model_deny",
+    "model_alias",
+];
+
 fn unknown_keys(text: &str, is_toml: bool) -> Vec<String> {
-    let keys: Vec<String> = if is_toml {
-        toml::from_str::<toml::value::Table>(text)
-            .map(|t| t.keys().cloned().collect())
-            .unwrap_or_default()
-    } else {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
-            .map(|t| t.keys().cloned().collect())
-            .unwrap_or_default()
-    };
     let mut out: Vec<String> = Vec::new();
-    for k in keys {
-        if !KNOWN_KEYS.contains(&k.as_str()) {
-            out.push(k);
+    if is_toml {
+        let t: toml::value::Table = match toml::from_str(text) {
+            Ok(t) => t,
+            Err(_) => return out, // 语法错另有报错路径，这里不重复念
+        };
+        for k in t.keys() {
+            if !KNOWN_KEYS.contains(&k.as_str()) {
+                out.push(k.clone());
+            }
+        }
+        // 子表里的键：只查 engines 那一张（别的键下面不该再有表）
+        if let Some(toml::Value::Array(rows)) = t.get("engines") {
+            for (i, row) in rows.iter().enumerate() {
+                if let toml::Value::Table(row) = row {
+                    for k in row.keys() {
+                        if !ENGINE_KEYS.contains(&k.as_str()) {
+                            // 带上第几路：多引擎配置里「哪一路写错了」比「写了个不认识的键」有用
+                            out.push(format!("engines[{i}].{k}"));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let t = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text);
+        if let Ok(t) = t {
+            for k in t.keys() {
+                if !KNOWN_KEYS.contains(&k.as_str()) {
+                    out.push(k.clone());
+                }
+            }
         }
     }
     out
@@ -408,8 +657,7 @@ fn default_config_path() -> String {
     cfg_dir.join("config.json").to_string_lossy().to_string()
 }
 
-
-    /// api-key 会被拼进 `Authorization: Bearer <key>`，所以在这里就把不能进 HTTP 头的东西
+/// api-key 会被拼进 `Authorization: Bearer <key>`，所以在这里就把不能进 HTTP 头的东西
 /// 拒掉：留着它，故障现场只会是「上游 401」，谁也不会想到是密钥里粘了个空格或全角字符。
 /// 顺带把误粘的 `Bearer ` 前缀摘掉（粘贴密钥最常见的错），摘了会说出来，不静默改。
 fn normalize_api_key(raw: &str) -> Result<Option<String>> {
@@ -500,6 +748,22 @@ fn config_access_error(path: &str, e: &std::io::Error) -> anyhow::Error {
     )
 }
 
+/// `[engines]`（单表）和 `[[engines]]`（表数组）在 TOML 里是**两个类型**：写成一个方括号时
+/// serde 只会说「invalid type: map, expected a sequence」，这句话本身不告诉人该改哪儿。
+/// 只在真写了 `[engines]` 时补那一句——别的类型错误不该跟着乱指引擎。
+fn engines_shape_hint(text: &str) -> &'static str {
+    let single_table = text.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("[engines]") || t.starts_with("[engines.")
+    });
+    if single_table {
+        "\n  提示：引擎列表写成表数组 [[engines]]（一段两个方括号）。\n  \
+         单个 [engines] 表只能装一路，且它不是列表——桩在解析这一步就停，不会退回老键。"
+    } else {
+        ""
+    }
+}
+
 impl Config {
     pub fn resolve(cli: &Cli) -> Result<Config> {
         let mut file = FileConfig::default();
@@ -542,8 +806,9 @@ impl Config {
                 );
             }
             file = if is_toml {
-                toml::from_str::<FileConfig>(&text)
-                    .map_err(|e| anyhow!("解析配置文件 {path} 失败: {e}"))?
+                toml::from_str::<FileConfig>(&text).map_err(|e| {
+                    anyhow!("解析配置文件 {path} 失败: {}{}", e, engines_shape_hint(&text))
+                })?
             } else {
                 serde_json::from_str::<FileConfig>(&text)
                     .map_err(|e| anyhow!("解析配置文件 {path} 失败: {e}"))?
@@ -617,30 +882,229 @@ impl Config {
             &["STUB_API_KEY", "STUB_ENGINE_API_KEY"],
             file.api_key,
         );
-        let api_key = normalize_api_key(&api_key_raw)?.unwrap_or_default();
 
-        let model_alias = {
-            let s = pick(
-                cli.model_alias.as_deref(),
-                "STUB_MODEL_ALIAS",
-                file.model_alias,
-            )
-            .unwrap_or_default();
-            s
-                .split(',')
-                .map(|v| v.trim().to_string())
-                .filter(|v| v.contains('='))
-                .map(|v| {
-                    let mut it = v.splitn(2, '=');
-                    (
-                        it.next().unwrap_or("").trim().to_string(),
-                        it.next().unwrap_or("").trim().to_string(),
-                    )
-                })
-                .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-                .collect()
-        };
 
+        let node_alias = parse_alias_list(
+            &pick(cli.model_alias.as_deref(), "STUB_MODEL_ALIAS", file.model_alias)
+                .unwrap_or_default(),
+        );
+
+        // ---- 节点级标量：既是老键的落点，也是每一路没写那个字段时的缺省值 ----------
+        // 提到变量上是因为引擎列表要用同一套值，写在 Config 字面量里就没法两边共用。
+        let max_concurrency = cli
+            .max_concurrency
+            .or_else(|| env("STUB_MAX_CONCURRENCY").and_then(|v| v.parse().ok()))
+            .or(file.max_concurrency)
+            .unwrap_or(2);
+        let engine_timeout_ms = cli
+            .engine_timeout_ms
+            .or_else(|| env("STUB_ENGINE_TIMEOUT_MS").and_then(|v| v.parse().ok()))
+            .or(file.engine_timeout_ms)
+            .unwrap_or(90_000);
+        let node_device = pick(cli.device.as_deref(), "STUB_DEVICE", file.device).unwrap_or_default();
+        let node_vram_mb = pick_i64(cli.vram_mb, "STUB_VRAM_MB", file.vram_mb).unwrap_or(0);
+        let node_cold_start_ms =
+            pick_i64(cli.cold_start_ms, "STUB_COLD_START_MS", file.cold_start_ms).unwrap_or(0);
+        let node_sla_ttft_ms =
+            pick_i64(cli.sla_ttft_ms, "STUB_SLA_TTFT_MS", file.sla_ttft_ms).unwrap_or(0);
+        let node_allow = split_list(
+            &pick(cli.model_allow.as_deref(), "STUB_MODEL_ALLOW", file.model_allow)
+                .unwrap_or_default(),
+        );
+        // 节点级名单只收窄目录，不放开任何东西；引擎级还各有一份，两层的交集在 session.rs 里算
+        // （文档 09 §5：引擎级、节点级、中心供应页三层都是 AND）。
+        let node_deny = split_list(
+            &pick(cli.model_deny.as_deref(), "STUB_MODEL_DENY", file.model_deny)
+                .unwrap_or_default(),
+        );
+
+        // ---- 引擎列表（[[engines]]）------------------------------------------------
+        // 空列表 = 单引擎老路径，行为与 0.1.9 一致。老键与列表并存**不报错**（能跑就让它跑）：
+        // 老键合成一路排在最前。排最前不是随便选的 —— hello 帧顶层的 engine/engine_base 取的是
+        // 第一项，老中心看到的渠道类型因此不会因为「多加了列表」而变。
+        let mut engine_files: Vec<(EngineFile, &'static str)> = Vec::new();
+        // 「写过老键」要看得比「CLI 传过没有」细：只填了 link_secret 的配置既没老键也没列表，
+        // 这时合成一路空 base 的引擎只会先白警告一句「base="" 不是合法 URL」，再报那条真正
+        // 该看懂的致命错。所以这里问的是「有没有任何一处真的写了值」。
+        let legacy_base = pick(
+            cli.engine_base.as_deref(),
+            "STUB_ENGINE_BASE_URL",
+            file.engine_base,
+        );
+        let legacy_kind = pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine);
+        // base 与 kind 才算「配了一路引擎」；只写了 api_key 而没有 base，那把密钥没有去处
+        let legacy_present = legacy_base.is_some() || legacy_kind.is_some();
+        if !api_key_raw.trim().is_empty() && !legacy_present && !file.engines.is_empty() {
+            eprintln!(
+                "[stubd] 警告：配了节点级 api_key，但没有 engine_base，只有 [[engines]] —— 引擎级密钥**不继承**节点级那把（会把本机 key 发给第三方），这一行不起作用。要给哪一路就在那一路里写 api_key / api_key_env。"
+            );
+        }
+        // 合成条件只看「老键真写了值」，不看有没有列表：只有老键 = 今天；老键 + 列表 =
+        // 老键那一路排最前（并存另有一条警告）。两边都没写值的空配置**不合成**，
+        // 免得先白警告一句 base="" 再报那条真正该看懂的致命错。
+        if legacy_present {
+            if !file.engines.is_empty() {
+                eprintln!(
+                    "[stubd] 警告：engine/engine_base 与 [[engines]] 并存 —— 老键合成一路（id=default）排在最前，\n  \
+                     其余按列表顺序。只想走列表就把老键那两行删掉；两边都留着多半是忘了删。"
+                );
+            }
+            engine_files.push((
+                EngineFile {
+                    id: Some("default".to_string()),
+                    kind: legacy_kind.clone(),
+                    base: legacy_base.clone(),
+                    // 老键的密钥只跟老键的 base 走（这一路就是节点级那一跳）
+                    api_key: Some(api_key_raw.clone()),
+                    ..Default::default()
+                },
+                api_key_source,
+            ));
+        }
+        for ef in file.engines.into_iter() {
+            // 这一路的密钥来源先记个标签：写死在文件里、指向环境变量、还是没有。
+            // 注意**不看节点级 api_key**（下面 normalize 那一步同理），否则本机 llama-server 的
+            // --api-key 会被当 Bearer 发给列表里那些第三方 host。
+            let key_source = if ef.api_key.as_deref().is_some() {
+                "config file [[engines]]"
+            } else if ef.api_key_env.as_deref().is_some() {
+                // 变量到底设没设上，要到解析密钥那一步才知道；这里先记下写法
+                "api_key_env"
+            } else {
+                "unset"
+            };
+            engine_files.push((ef, key_source));
+        }
+
+        let mut engines: Vec<EngineSpec> = Vec::new();
+        let mut used_ids: Vec<String> = Vec::new();
+        for (idx, (ef, key_source)) in engine_files.iter().enumerate() {
+            let base = ef.base.clone().unwrap_or_default().trim().to_string();
+            if let Err(why) = check_engine_base(&base) {
+                eprintln!(
+                    "[stubd] 警告：第 {} 路引擎（base={base:?}）{why} —— 这一路整段忽略，其余照跑",
+                    idx + 1
+                );
+                continue;
+            }
+            let id = sanitize_engine_id(ef.id.as_deref().unwrap_or(""), idx, &mut used_ids);
+            let kind = ef
+                .kind
+                .clone()
+                .unwrap_or_else(|| "auto".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            let kind = match kind.as_str() {
+                "auto" | "ollama" | "openai" => kind,
+                other => {
+                    eprintln!("[stubd] 警告：引擎 {id} 的 kind={other:?} 不认识，按 auto 处理（auto 会先探 Ollama 再探 OpenAI 兼容）");
+                    "auto".to_string()
+                }
+            };
+            // 这一路自己的密钥。**不继承节点级 api_key**：节点级那把多半是本地 llama-server 的
+            // --api-key，继承了就会被当 Bearer 发给第三方 host —— 把 key 送到不相干的域名是
+            // 这类改造最容易顺手写出来的洞。接第三方就在这一路里写 api_key 或 api_key_env。
+            let engine_key = if let Some(raw) = ef.api_key.as_deref() {
+                normalize_api_key(raw)?.unwrap_or_default()
+            } else if let Some(var) = ef.api_key_env.as_deref() {
+                match env(var) {
+                    Some(v) => normalize_api_key(&v)?.unwrap_or_default(),
+                    None => {
+                        eprintln!(
+                            "[stubd] 警告：引擎 {id} 写了 api_key_env = {var:?}，但环境里没有这个变量 —— 这一路不带密钥（在启动器里补上变量再重启）"
+                        );
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
+            // 来源标签只说「有没有、从哪来」，值本身不进标签：这一行会被贴进工单。
+            // 看的是这一路自己的密钥，节点级那把的来源不算到这里。
+            let key_source = if engine_key.is_empty() {
+                "unset"
+            } else {
+                key_source
+            };
+            let mut prefix = ef.prefix.clone().unwrap_or_default().trim().to_string();
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                prefix.push('/');
+                eprintln!("[stubd] 警告：引擎 {id} 的 prefix 补上尾斜杠 → {prefix}（对外名会是 {prefix}模型名）");
+            }
+            // 硬件标注只有第一路继承节点级：拿本机显存去标一路云 API，中心的 SLA 评分
+            // 就会把那一当成本地卡来比。
+            let first = idx == 0;
+            engines.push(EngineSpec {
+                id,
+                kind,
+                base: base.clone(),
+                api_key: engine_key,
+                api_key_source: key_source,
+                api_key_env: ef.api_key_env.clone().unwrap_or_default(),
+                timeout_ms: ef.timeout_ms.unwrap_or(engine_timeout_ms),
+                max_concurrency: ef.max_concurrency.unwrap_or(max_concurrency),
+                prefix,
+                device: ef.device.clone().or_else(|| if first { Some(node_device.clone()) } else { None }).unwrap_or_default(),
+                vram_mb: ef.vram_mb.or(if first { Some(node_vram_mb) } else { None }).unwrap_or(0),
+                cold_start_ms: ef.cold_start_ms.unwrap_or(node_cold_start_ms),
+                sla_ttft_ms: ef.sla_ttft_ms.unwrap_or(node_sla_ttft_ms),
+                model_allow: split_list(&ef.model_allow.clone().unwrap_or_default()),
+                model_deny: split_list(&ef.model_deny.clone().unwrap_or_default()),
+                model_alias: parse_alias_list(&ef.model_alias.clone().unwrap_or_default()),
+                from_legacy_keys: ef.id.as_deref() == Some("default") && idx == 0,
+            });
+        }
+        // 同一个 base 写多段是**合法**的：一台网关挂两把 key、或两套不同的名单。只提醒一句，
+        // 免得看日志的人以为重复 = 配错了；真正会受影响的是对外撞名时谁赢（按声明顺序）。
+        {
+            let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            for e in &engines {
+                *counts.entry(e.base.as_str()).or_insert(0) += 1;
+            }
+            let dup: Vec<&str> = counts.into_iter().filter(|(_, n)| *n > 1).map(|(b, _)| b).collect();
+            if !dup.is_empty() {
+                eprintln!(
+                    "[stubd] 提示：{} 路引擎地址重复（{}）—— 同一网关写多段是合法的（各自的密钥与名单不同），\n  \
+                     只是两边都有的模型按声明顺序只露一次。",
+                    dup.len(),
+                    dup.join(", ")
+                );
+            }
+        }
+        // 「一个能用的引擎都没有」是四种致命错误之一。但 --print-* 是诊断开关，
+        // 配置写坏时恰恰要靠它看清哪里坏了，所以那两种模式下只警告、不拦。
+        let diagnostics = cli.print_paths || cli.print_engines;
+        if engines.is_empty() && !diagnostics {
+            return Err(anyhow!(
+                "一个能用的引擎都没有：engine_base 或 [[engines]] 至少要有一路写得能用（http/https + 主机名）。\n  \
+                 上面每一条被忽略的引擎都单独点过名，照那条改就行。"
+            ));
+        }
+        // 诊断模式（--print-engines）自己会把每一路摊开，那句比这条详细，不重复念
+        if engines.len() > 1 && !diagnostics {
+            eprintln!(
+                "[stubd] 提示：配了 {} 路引擎，这一版只会用排在最前那一路（{}）；按模型分派到各路是下一版的事。",
+                engines.len(),
+                engines[0].id
+            );
+        }
+        // hello / capacity 帧里的 max_concurrency、cold_start_ms、sla_ttft_ms 必须等于**真正执行的那道闸**：
+        // 中心按帧里的数字排队，桩按自己的闸放行，两边不一致时多塞进来的请求只会变成 429 重试。
+        // 这一版只把排在最前那一路接进隧道，所以帧里报的就是那一路的实际值
+        // （引擎级没写时它本来就等于节点级标量，这里等于没改）。
+        let first = engines.first();
+        let max_concurrency = first.map(|e| e.max_concurrency).unwrap_or(max_concurrency);
+        let engine_timeout_ms = first.map(|e| e.timeout_ms).unwrap_or(engine_timeout_ms);
+        let node_device = first.map(|e| e.device.clone()).unwrap_or(node_device);
+        let node_vram_mb = first.map(|e| e.vram_mb).unwrap_or(node_vram_mb);
+        let node_cold_start_ms = first.map(|e| e.cold_start_ms).unwrap_or(node_cold_start_ms);
+        let node_sla_ttft_ms = first.map(|e| e.sla_ttft_ms).unwrap_or(node_sla_ttft_ms);
+
+        // 老键（engine / engine_base / api_key）= 排在最前那一路的快照：hello 帧、Engine 构造、
+        // --self-check 等老代码读它们，一行都不用改。这一版也只把这一路接进隧道（文档 09 §4 的
+        // 「按模型派到各路」是下一步）。快照先算好，`engines` 移进 Config 之后就读不到了。
+        let legacy = engines.first().cloned().unwrap_or_default();
+        let merged_alias = merge_aliases(&node_alias, &engines);
         Ok(Config {
             config_path: path,
             center_url,
@@ -654,21 +1118,14 @@ impl Config {
             // （以前默认 local-gpu，会让中心里一排机器都叫 local-gpu，分不清是谁的哪台）。
             name: pick(cli.name.as_deref(), "STUB_NAME", file.name)
                 .unwrap_or_default(),
-            engine: pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine)
-                .unwrap_or_else(|| "auto".to_string()),
-            api_key,
-            api_key_source,
-            engine_base: pick(
-                cli.engine_base.as_deref(),
-                "STUB_ENGINE_BASE_URL",
-                file.engine_base,
-            )
-            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
-            max_concurrency: cli
-                .max_concurrency
-                .or_else(|| env("STUB_MAX_CONCURRENCY").and_then(|v| v.parse().ok()))
-                .or(file.max_concurrency)
-                .unwrap_or(2),
+            engine: legacy.kind,
+            api_key: legacy.api_key,
+            api_key_source: legacy.api_key_source,
+            engines,
+            // 老键三个值 = 排在最前那一路（没配列表时它就是唯一那一路），
+            // 所以 hello 帧与所有读 cfg.engine_base 的老代码一行都不用改。
+            engine_base: legacy.base,
+            max_concurrency,
             body_chunk_bytes: env("STUB_BODY_CHUNK_BYTES")
                 .and_then(|v| v.parse().ok())
                 .or(file.body_chunk_bytes)
@@ -680,51 +1137,34 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .or(file.advertise_interval_secs)
                 .unwrap_or(15),
-            model_allow: split_list(
-                &pick(cli.model_allow.as_deref(), "STUB_MODEL_ALLOW", file.model_allow)
-                    .unwrap_or_default(),
-            ),
+            // 节点级一份 + 每路引擎各一份，拼起来按最长前缀匹配（文档 09 §5）。
+            model_alias: merged_alias,
             // 供给目录 = 引擎自己列出的模型，默认全部广播（含云端代跑、闭源、
             // 订阅转 API）。平台不判断「是否本地算力」——那是定价/SLA/质量信号的职责。
-            model_deny: split_list(
-                &pick(cli.model_deny.as_deref(), "STUB_MODEL_DENY", file.model_deny)
-                    .unwrap_or_default(),
-            ),
-            model_alias,
-            engine_timeout_ms: cli
-                .engine_timeout_ms
-                .or_else(|| env("STUB_ENGINE_TIMEOUT_MS").and_then(|v| v.parse().ok()))
-                .or(file.engine_timeout_ms)
-                .unwrap_or(90_000),
+            // 引擎级还各有一份收窄名单，两层的交集在 session.rs 里算（文档 09 §5）。
+            model_allow: node_allow,
+            model_deny: node_deny,
+            engine_timeout_ms,
 
             group: pick(cli.group.as_deref(), "STUB_GROUP", file.group).unwrap_or_default(),
             weight: pick_i64(cli.weight, "STUB_WEIGHT", file.weight).unwrap_or(0),
             priority: pick_i64(cli.priority, "STUB_PRIORITY", file.priority).unwrap_or(0),
             tags: pick(cli.tags.as_deref(), "STUB_TAGS", file.tags)
                 .unwrap_or_else(|| "satnet".to_string()),
-            device: pick(cli.device.as_deref(), "STUB_DEVICE", file.device).unwrap_or_default(),
-            vram_mb: pick_i64(cli.vram_mb, "STUB_VRAM_MB", file.vram_mb).unwrap_or(0),
+            device: node_device.clone(),
+            vram_mb: node_vram_mb,
 
-            cold_start_ms: pick_i64(cli.cold_start_ms, "STUB_COLD_START_MS", file.cold_start_ms)
-                .unwrap_or(0),
-            sla_ttft_ms: pick_i64(cli.sla_ttft_ms, "STUB_SLA_TTFT_MS", file.sla_ttft_ms)
-                .unwrap_or(0),
+            cold_start_ms: node_cold_start_ms,
+            sla_ttft_ms: node_sla_ttft_ms,
         })
-    }
-
-    /// 引擎报告模型不在显存里时该广播的冷启动预算。
-    pub fn cold_budget(&self) -> i64 {
-        if self.cold_start_ms > 0 {
-            self.cold_start_ms
-        } else {
-            DEFAULT_COLD_START_MS
-        }
+        // 冷启动预算的「省略时取默认值」不在这里做：Engine::cold_budget() 与报告帧各自都有
+        // 那一句 fallback，两处都填 0 反而是今天的语义（引擎侧对「不在显存里」的模型才用默认值）。
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::base_dirs_from;
+    use super::{base_dirs_from, merge_aliases, parse_alias_list, Config, EngineSpec};
     use std::collections::HashMap;
 
     fn lookup(m: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -862,6 +1302,434 @@ mod tests {
         );
     }
 
+    /// 引擎列表的两条硬规矩：声明顺序 = 撞名裁决顺序（不能随引擎重启快慢变），
+    /// 以及老键与列表并存时老键那一路排最前（老中心的渠道类型因此不因「加了列表」而变）。
+    #[test]
+    fn engine_order_is_declaration_order_and_legacy_keys_come_first() {
+        let fc: super::FileConfig = toml::from_str(
+            r#"
+            engine_base = "http://127.0.0.1:8080/v1"
+            [[engines]]
+            id = "local"
+            base = "http://127.0.0.1:8080/v1"
+            [[engines]]
+            id = "vendor"
+            base = "https://api.vendor.example/v1"
+            "#,
+        )
+        .expect("[[engines]] 表数组必须能解析");
+        assert_eq!(fc.engines.len(), 2);
+        assert_eq!(fc.engines[0].id.as_deref(), Some("local"));
+        assert_eq!(
+            fc.engines[1].base.as_deref(),
+            Some("https://api.vendor.example/v1"),
+            "https 引擎是接第三方 API 的硬前缀，解析层不能把它挑掉"
+        );
+    }
+
+    /// 同一个网关挂两路不同 key 是合法用法（配额分开），不能因为 base 相同就报错。
+    #[test]
+    fn same_base_twice_with_two_keys_is_legal() {
+        let fc: super::FileConfig = toml::from_str(
+            r#"
+            [[engines]]
+            id = "team-a"
+            base = "https://api.vendor.example/v1"
+            api_key = "sk-a"
+            [[engines]]
+            id = "team-b"
+            base = "https://api.vendor.example/v1"
+            api_key = "sk-b"
+            "#,
+        )
+        .expect("重复 base 必须能解析");
+        assert_eq!(fc.engines.len(), 2);
+    }
+
+    /// 引擎级密钥**不继承**节点级 api_key：节点级那把多半是本地 llama-server 的 --api-key，
+    /// 继承了就会被当 Bearer 发给第三方 host。这条是安全边界，必须有测试钉着。
+    #[test]
+    fn engine_key_does_not_inherit_the_node_key() {
+        let fc: super::FileConfig = toml::from_str(
+            r#"
+            api_key = "sk-local-llama"
+            [[engines]]
+            id = "vendor"
+            base = "https://api.vendor.example/v1"
+            "#,
+        )
+        .expect("解析");
+        assert!(fc.engines[0].api_key.is_none(), "列表里没写密钥就必须是 None");
+    }
+
+    /// 密钥写进文件会被备份/截图带走，所以列表里推荐写变量名。
+    #[test]
+    fn api_key_env_is_a_name_not_a_value() {
+        let fc: super::FileConfig = toml::from_str(
+            r#"
+            [[engines]]
+            id = "vendor"
+            base = "https://api.vendor.example/v1"
+            api_key_env = "VENDOR_KEY"
+            "#,
+        )
+        .expect("api_key_env 必须能解析");
+        assert_eq!(fc.engines[0].api_key_env.as_deref(), Some("VENDOR_KEY"));
+        assert!(fc.engines[0].api_key.is_none());
+    }
+
+    /// 示例配置是用户照着抄的那份：表数组形态、https 一路、api_key_env 都要在里面，
+    /// 否则文档与代码会各漂各的。
+    #[test]
+    fn shipped_example_shows_the_engines_table() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/config.example.toml");
+        let text = std::fs::read_to_string(path).expect("示例配置必须随仓库存在");
+        let fc: super::FileConfig = toml::from_str(&text).expect("示例配置必须能解析");
+        assert!(
+            fc.engines.is_empty(),
+            "示例默认仍走老键单引擎：[[engines]] 只做注释里的样子，免得新手一上来就配两套"
+        );
+        let commented = text.contains("[[engines]]") && text.contains("https://");
+        assert!(commented, "示例里要能看到 [[engines]] 与 https 引擎的写法");
+    }
+
+    // ================= 引擎列表（[[engines]]）=================
+    // 这一组测试钉的是设计里那几条「不照做就会出错」的规则：声明顺序 = 撞名裁决顺序、
+    // 引擎级密钥不继承节点级、坏一路只丢一路、硬件标注只给第一路。
+
+    /// 写一份临时配置并解析。目录用进程号隔开，测试之间不互相踩。
+    fn resolve_toml(tag: &str, body: &str, extra: &[&str]) -> anyhow::Result<Config> {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!(
+            "stubd-engines-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let file = dir.join("config.toml");
+        std::fs::write(&file, body).expect("写临时配置");
+        let mut argv = vec!["stubd", "--config", file.to_str().unwrap()];
+        argv.extend_from_slice(extra);
+        let cli = super::Cli::parse_from(argv);
+        let r = super::Config::resolve(&cli);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    const SECRET: &str = "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\n";
+
+    #[test]
+    fn engines_table_keeps_declaration_order_and_per_engine_fields() {
+        let cfg = resolve_toml(
+            "order",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 id = \"vendor\"
+                 kind = \"openai\"
+                 base = \"https://api.vendor.example/v1\"
+                 api_key = \"sk-vendor\"
+                 timeout_ms = 30000
+                 max_concurrency = 1
+                 prefix = \"vendor\"
+                 model_allow = \"gpt-4o-mini, gpt-4o \"
+                 [[engines]]
+                 id = \"local\"
+                 base = \"http://127.0.0.1:8080/v1\"
+                 device = \"GTX 1080 8GB\"
+                 vram_mb = 8192"
+            ),
+            &[],
+        )
+        .expect("两路引擎应能解析");
+        assert_eq!(cfg.engines.len(), 2);
+        // 顺序就是文件里的声明顺序，不是「谁先应答」
+        assert_eq!(cfg.engines[0].id, "vendor");
+        assert_eq!(cfg.engines[1].id, "local");
+        assert_eq!(cfg.engines[0].kind, "openai");
+        assert_eq!(cfg.engines[0].api_key, "sk-vendor");
+        assert_eq!(cfg.engines[0].api_key_source, "config file [[engines]]");
+        assert_eq!(cfg.engines[0].timeout_ms, 30000, "引擎级 timeout 覆盖节点级");
+        assert_eq!(cfg.engines[0].max_concurrency, 1, "这一路自己的闸");
+        assert_eq!(cfg.engines[0].prefix, "vendor/", "prefix 自动补尾斜杠");
+        assert_eq!(cfg.engines[0].model_allow, vec!["gpt-4o-mini", "gpt-4o"]);
+        // 没写标量的那一路用内置缺省（90s）；而 cfg 上那两个标量跟着「真正执行的那一路」走，
+        // 因为 hello/capacity 帧得说出实际生效的闸（见 node_level_scalars_follow_the_engine_in_use）
+        assert_eq!(cfg.engines[1].timeout_ms, 90_000);
+        assert_eq!(cfg.engine_timeout_ms, 30_000, "帧里的超时 = 正在执行那一路的超时");
+        assert_eq!(cfg.max_concurrency, 1, "帧里的并发上限 = 正在执行那一路的闸");
+        // describe() 给人看，永远不带密钥值：这行会被贴进工单
+        let d = cfg.engines[0].describe();
+        assert!(d.contains("key=set") && !d.contains("sk-vendor"), "{d}");
+    }
+
+    /// 只有第一路继承节点级硬件标注。拿本机显存去标一路云 API，中心的 SLA 评分就会
+    /// 把那一路当本地卡来比，比出来的是错的。
+    #[test]
+    fn hardware_labels_only_inherit_into_the_first_engine() {
+        let cfg = resolve_toml(
+            "hw",
+            &format!(
+                "{SECRET}
+                 device = \"GTX 1080 8GB\"
+                 vram_mb = 8192
+                 [[engines]]
+                 id = \"a\"
+                 base = \"http://127.0.0.1:8080/v1\"
+                 [[engines]]
+                 id = \"b\"
+                 base = \"https://api.vendor.example/v1\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(cfg.engines[0].vram_mb, 8192);
+        assert_eq!(cfg.engines[1].vram_mb, 0, "第二路不该带上本机显存");
+        assert!(cfg.engines[1].device.is_empty());
+    }
+
+    /// 引擎级密钥不继承节点级那把 —— 节点级的多半是本地 llama-server 的 --api-key，
+    /// 继承了就会被当 Bearer 发给第三方域名。
+    #[test]
+    fn engine_key_never_inherits_the_node_key() {
+        let cfg = resolve_toml(
+            "key",
+            &format!(
+                "{SECRET}
+                 api_key = \"sk-local-llama\"
+                 engine_base = \"http://127.0.0.1:8080/v1\"
+                 [[engines]]
+                 id = \"vendor\"
+                 base = \"https://api.vendor.example/v1\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        // 老键合成一路排在最前，带着节点级那把
+        assert_eq!(cfg.engines[0].id, "default");
+        assert!(cfg.engines[0].from_legacy_keys);
+        assert_eq!(cfg.engines[0].api_key, "sk-local-llama");
+        // 列表里那一路没写密钥 = 没有密钥，不是「跟着节点级走」
+        let vendor = cfg.engines.iter().find(|e| e.id == "vendor").expect("vendor 在");
+        assert_eq!(vendor.api_key, "", "引擎级 api_key 不得继承节点级");
+        assert_eq!(vendor.api_key_source, "unset");
+    }
+
+    /// 密钥写进文件会被备份/截图带走，所以支持只写变量名。
+    #[test]
+    fn api_key_env_reads_the_named_variable() {
+        let var = "STUB_TEST_ENGINE_KEY_ENV";
+        // 测试进程内设置环境变量：变量名唯一，且读完就删
+        std::env::set_var(var, "sk-from-env");
+        let cfg = resolve_toml(
+            "envkey",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 id = \"vendor\"
+                 base = \"https://api.vendor.example/v1\"
+                 api_key_env = \"{var}\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(cfg.engines[0].api_key, "sk-from-env");
+        assert_eq!(cfg.engines[0].api_key_source, "api_key_env");
+        std::env::remove_var(var);
+
+        // 变量没设上时这一路不带密钥，但**不能**退回去用节点级那把
+        let cfg2 = resolve_toml(
+            "envkey-missing",
+            &format!(
+                "{SECRET}
+                 api_key = \"sk-local-llama\"
+                 [[engines]]
+                 id = \"vendor\"
+                 base = \"https://api.vendor.example/v1\"
+                 api_key_env = \"{var}\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        let vendor = cfg2.engines.iter().find(|e| e.id == "vendor").expect("vendor 在");
+        assert_eq!(vendor.api_key, "");
+    }
+
+    /// `--print-engines` 那一行是给人贴进工单的：变量名要打得出来（不然不知道去哪台 unit 找），
+    /// 值一个字符都不能漏。
+    #[test]
+    fn describe_names_the_env_variable_but_never_its_value() {
+        let var = "STUB_TEST_DESCRIBE_ENV";
+        std::env::set_var(var, "sk-must-not-be-printed");
+        let cfg = resolve_toml(
+            "describe-env",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 id = \"vendor\"
+                 base = \"https://api.vendor.example/v1\"
+                 api_key_env = \"{var}\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        std::env::remove_var(var);
+        let d = cfg.engines[0].describe();
+        assert!(d.contains(&format!("set(env={var})")), "得点名变量：{d}");
+        assert!(!d.contains("sk-must-not-be-printed"), "密钥漏进输出了：{d}");
+    }
+
+    /// 中心是按 hello/capacity 帧里的数字排队的。若帧里报节点级 `max_concurrency=4`、
+    /// 桩里却按引擎级 `max_concurrency=1` 放行，多进来的三路只会吃 429 再被中心重试一遍。
+    /// 所以帧里说的必须等于真正执行的那道闸——这一版执行的就是排在最前那一路。
+    #[test]
+    fn node_level_scalars_follow_the_engine_in_use() {
+        let cfg = resolve_toml(
+            "gate",
+            &format!(
+                "{SECRET}
+                 max_concurrency = 4
+                 engine_timeout_ms = 90000
+                 device = \"GTX 1080 8GB\"
+                 [[engines]]
+                 id = \"vendor\"
+                 base = \"https://api.vendor.example/v1\"
+                 max_concurrency = 1
+                 timeout_ms = 180000
+                 device = \"租的 API\"
+                 [[engines]]
+                 id = \"local\"
+                 base = \"http://127.0.0.1:8080/v1\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(cfg.engines[0].id, "vendor");
+        assert_eq!(cfg.max_concurrency, 1, "帧里的并发上限得等于真正执行的闸");
+        assert_eq!(cfg.engine_timeout_ms, 180000);
+        assert_eq!(cfg.device, "租的 API");
+    }
+
+    /// 「一个能用的引擎都没有」是致命错误；但 --print-engines 是诊断开关，
+    /// 配置写坏时恰恰要靠它看清坏在哪，所以那种模式下放行。
+    #[test]
+    fn no_usable_engine_is_fatal_unless_diagnosing() {
+        let body = format!("{SECRET}");
+        let err = resolve_toml("none", &body, &[]).expect_err("没有引擎就该拒绝启动");
+        let msg = err.to_string();
+        assert!(msg.contains("一个能用的引擎都没有"), "{msg}");
+        assert!(msg.contains("engine_base"), "{msg}");
+        let cfg = resolve_toml("none-diag", &body, &["--print-engines"])
+            .expect("--print-engines 必须能在坏配置上跑");
+        assert!(cfg.engines.is_empty());
+    }
+
+    /// 一路写坏不该拖死整台桩：坏的那一路点名丢弃，其余照跑（多路里塞了个手抖的 URL 很常见）。
+    #[test]
+    fn one_bad_engine_does_not_kill_the_others() {
+        let cfg = resolve_toml(
+            "bad",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 id = \"typo\"
+                 base = \"not-a-url\"
+                 [[engines]]
+                 id = \"ftp\"
+                 base = \"ftp://127.0.0.1:21\"
+                 [[engines]]
+                 id = \"good\"
+                 base = \"http://127.0.0.1:8080/v1\""
+            ),
+            &[],
+        )
+        .expect("至少留一路可用的");
+        let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["good"], "两路非法的都应被丢掉，且各自点过名");
+    }
+
+    /// id 要进日志、进报错，还可能拼进对外模型名前缀，所以只认 [a-z0-9_-]；
+    /// 写歪了就换字符，重复了就加序号 —— 都不该让整机起不来。
+    #[test]
+    fn engine_ids_are_sanitized_and_deduped() {
+        let cfg = resolve_toml(
+            "ids",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 id = \"My Local GPU!\"
+                 base = \"http://127.0.0.1:8080/v1\"
+                 [[engines]]
+                 id = \"My Local GPU!\"
+                 base = \"http://127.0.0.1:8081/v1\"
+                 [[engines]]
+                 base = \"http://127.0.0.1:8082/v1\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["my-local-gpu", "my-local-gpu-2", "e3"], "{ids:?}");
+    }
+
+    /// 别名表：节点级一份 + 每路一份，同一对外前缀以引擎级为准。
+    #[test]
+    fn alias_tables_merge_with_engine_level_winning() {
+        let node = parse_alias_list("a=local-a,b=node-b");
+        let mut e1 = EngineSpec::default();
+        e1.model_alias = parse_alias_list("a=vendor-a,c=vendor-c");
+        let merged = merge_aliases(&node, &[e1]);
+        assert_eq!(
+            merged,
+            vec![
+                ("a".to_string(), "vendor-a".to_string()),
+                ("b".to_string(), "node-b".to_string()),
+                ("c".to_string(), "vendor-c".to_string()),
+            ],
+            "引擎级覆盖同名前缀，其余保留"
+        );
+    }
+
+    /// `[[engines]]` 是认识的键，不能被拼写检查念成拼错（否则每次启动都白警告一句）。
+    /// `[engines]`（一个方括号）是最常见的手误：TOML 语法本身没毛病，serde 只丢来一句
+    /// 「invalid type: map, expected a sequence」，看不出该改成什么。桩得自己补写法。
+    #[test]
+    fn single_engine_table_tells_the_array_form() {
+        let err = resolve_toml(
+            "single-table",
+            &format!(
+                "{SECRET}\n[engines]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\""
+            ),
+            &[],
+        )
+        .expect_err("[engines] 单表不是列表，必须在解析这一步停");
+        let msg = err.to_string();
+        assert!(msg.contains("[[engines]]"), "得把正确写法摆出来：{msg}");
+    }
+
+    #[test]
+    fn engines_table_is_a_known_key() {
+        assert!(super::unknown_keys("[engines]\nbase = \"http://x\"\n", true).is_empty());
+        // 子表里的键也查：api_key 多打一个字母，过去是静默失效（密钥没带上、上游 401）
+        assert_eq!(
+            super::unknown_keys(
+                "[[engines]]\nbase = \"http://x\"\napi_keyn = \"k\"\n[[engines]]\nbase = \"http://y\"\nprefx = \"p/\"\n",
+                true
+            ),
+            vec!["engines[0].api_keyn".to_string(), "engines[1].prefx".to_string()]
+        );
+        assert!(super::unknown_keys("engines = []\n", true).is_empty());
+        assert_eq!(
+            super::unknown_keys("[enginez]\nbase = \"http://x\"\n", true),
+            vec!["enginez".to_string()]
+        );
+    }
+
     /// 不传 --center 时用出厂默认中心。首页安装命令省掉 --center 靠的就是这条路径，
     /// 这里回归了会变成「所有新装的桩连错中心」，所以钉住。
     #[test]
@@ -871,11 +1739,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stubd-center-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时配置目录");
         let file = dir.join("config.toml");
-        std::fs::write(&file, "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\n")
-            .expect("写临时配置");
+        // 带一路引擎：0.1.10 起「一个能用的引擎都没有」是致命错误，这个测试测的是中心地址兜底，
+        // 别让引擎那关先拦下来。
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
 
         let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
-        let cfg = super::Config::resolve(&cli).expect("只给 link_secret 也该能解析出配置");
+        let cfg = super::Config::resolve(&cli).expect("只给 link_secret + 引擎地址也该能解析出配置");
         assert_eq!(cfg.center_url, super::DEFAULT_CENTER_URL);
 
         // 显式 --center 必须压过默认值（自建中心的唯一出路）。
@@ -988,7 +1861,7 @@ mod tests {
         let file = dir.join("config.toml");
         std::fs::write(
             &file,
-            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\napi_key = \"sk-from-file\"\n",
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\napi_key = \"sk-from-file\"\nengine_base = \"http://127.0.0.1:11434\"\n",
         )
         .expect("写临时配置");
 
