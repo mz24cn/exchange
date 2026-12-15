@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use clap::Parser;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// stubd 的全部可配置项。优先级：CLI 参数 > 环境变量 > 配置文件 > 默认值。
@@ -208,7 +209,36 @@ pub struct EngineFile {
     pub sla_ttft_ms: Option<i64>,
     pub model_allow: Option<String>,
     pub model_deny: Option<String>,
-    pub model_alias: Option<String>,
+    /// 两种写法都收：字符串版（与节点级那个标量同格式，`"a=b,c=d"`）和 TOML 表版
+    /// （`model_alias = { "gpt-4o-mini" = "vendor-4o-mini" }`）。只收字符串时，写成表的
+    /// 用户会拿到一句 `invalid type: map, expected a string`——而「别名写成表」恰恰最自然。
+    #[serde(default)]
+    pub model_alias: Option<AliasField>,
+}
+
+/// `model_alias` 的两种形状：`untagged` 按哪个匹配得上自动选，所以 `"a=b"` 与
+/// `{ "a" = "b" }` 都进得来，报出来的错也只跟这两类形状有关。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AliasField {
+    Str(String),
+    Map(BTreeMap<String, String>),
+}
+
+/// 两种形状统一成 `[(原名, 对外名)]`。TOML 的表保证 key 不重复且已排序（`BTreeMap`）；
+/// 字符串那种保留写的顺序，同名条目后写的覆盖先写的。
+fn alias_pairs(field: &Option<AliasField>) -> Vec<(String, String)> {
+    match field.as_ref() {
+        None => Vec::new(),
+        Some(AliasField::Str(v)) => parse_alias_list(v),
+        Some(AliasField::Map(m)) => m
+            .iter()
+            .filter_map(|(from, to)| {
+                let (f, t) = (from.trim(), to.trim());
+                (!f.is_empty() && !t.is_empty()).then(|| (f.to_string(), t.to_string()))
+            })
+            .collect(),
+    }
 }
 
 /// 解析完、继承完、清洗完的一路引擎。`Config::engines` 按配置文件里的声明顺序排，
@@ -1050,7 +1080,7 @@ impl Config {
                 sla_ttft_ms: ef.sla_ttft_ms.unwrap_or(node_sla_ttft_ms),
                 model_allow: split_list(&ef.model_allow.clone().unwrap_or_default()),
                 model_deny: split_list(&ef.model_deny.clone().unwrap_or_default()),
-                model_alias: parse_alias_list(&ef.model_alias.clone().unwrap_or_default()),
+                model_alias: alias_pairs(&ef.model_alias),
                 from_legacy_keys: ef.id.as_deref() == Some("default") && idx == 0,
             });
         }
@@ -1678,6 +1708,60 @@ mod tests {
     }
 
     /// 别名表：节点级一份 + 每路一份，同一对外前缀以引擎级为准。
+    /// 引擎级别名两种写法都得收。只认字符串时，写成 TOML 表会得到
+    /// `invalid type: map, expected a string`，而那恰恰是最自然的写法。
+    #[test]
+    fn engine_alias_accepts_both_the_string_and_the_table_form() {
+        let via_table = resolve_toml(
+            "alias_table",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 base = \"http://127.0.0.1:8080/v1\"
+                 model_alias = {{ \"gpt-4o-mini\" = \"vendor-4o-mini\", \"llama3:8b\" = \"l3\" }}"
+            ),
+            &[],
+        )
+        .expect("表形状的别名应能解析");
+        assert_eq!(
+            via_table.engines[0].model_alias,
+            vec![
+                ("gpt-4o-mini".to_string(), "vendor-4o-mini".to_string()),
+                ("llama3:8b".to_string(), "l3".to_string())
+            ]
+        );
+        let via_string = resolve_toml(
+            "alias_str",
+            &format!(
+                "{SECRET}
+                 [[engines]]
+                 base = \"http://127.0.0.1:8080/v1\"
+                 model_alias = \"gpt-4o-mini=vendor-4o-mini, llama3:8b=l3\""
+            ),
+            &[],
+        )
+        .expect("字符串形状的别名应能解析");
+        assert_eq!(via_string.engines[0].model_alias, via_table.engines[0].model_alias);
+
+        // 引擎级别名压过节点级同名条目（两种形状一样）
+        let both = resolve_toml(
+            "alias_both",
+            &format!(
+                "{SECRET}
+                 model_alias = \"gpt-4o-mini=cheap-node-level\"
+                 [[engines]]
+                 base = \"http://127.0.0.1:8080/v1\"
+                 model_alias = {{ \"gpt-4o-mini\" = \"vendor-4o-mini\" }}"
+            ),
+            &[],
+        )
+        .expect("两层别名应能合并");
+        assert_eq!(
+            both.model_alias,
+            vec![("gpt-4o-mini".to_string(), "vendor-4o-mini".to_string())]
+        );
+    }
+
     #[test]
     fn alias_tables_merge_with_engine_level_winning() {
         let node = parse_alias_list("a=local-a,b=node-b");

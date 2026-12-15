@@ -114,6 +114,10 @@ engine_base = "http://127.0.0.1:11434"
 # max_concurrency = 1                      # 第三方常按并发/RPM 限流
 # model_allow = "gpt-4o-mini,gpt-4o"       # 这一路只播这两个（网关会列一堆，你不一定想都供）
 # prefix = "vendor/"                       # 对外改名：撞名的另一种解法，消费者看得见来源
+# model_alias = { "gpt-4o-mini" = "vendor-4o-mini" }
+#                                          # 单个模型改名。两种写法收到的是同一份：TOML 表（上面这行，
+#                                          # 一眼看清配对）或字符串 "gpt-4o-mini=vendor-4o-mini,l3=l3"
+#                                          # （与节点级那个标量同格式）。同一个原名，引擎级压过节点级。
 #
 # 同一个网关挂两路不同 key 是合法用法（配额分开），base 写两遍不算错。
 # 老的 engine / engine_base / api_key 与 [[engines]] 并存时不报错：老键合成一路（id=default）

@@ -50,6 +50,11 @@ fn main() {
     println!("cargo:rustc-env=STUB_BUILD_TIME={time}");
     println!("cargo:rustc-env=STUB_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=STUB_DEFAULT_CENTER_URL={center}");
+    // 只盯 build.rs 的话，改了 src/ 却不改 build.rs 时这份三元组会留着上一次的 commit 和时间戳
+    // ——`--version` 说出的是一个还包含旧代码的 commit，排查时正好把人带偏。
+    // （packaging/build.sh 里那句 `touch build.rs` 就是这个坑的旧绕法，留着无害。）
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=STUB_CENTER_URL");
 }

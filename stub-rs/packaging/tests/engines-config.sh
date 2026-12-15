@@ -121,7 +121,7 @@ has "好的一路在" "id=good"
 step "一个能用的引擎都没有 → 启动拒绝，--print-engines 仍可跑"
 printf 'link_secret = "0123456789abcdef0123"\naccount = "t"\n' > "$D/none.toml"
 OUT=$("$BIN" --config "$D/none.toml" 2>&1); RC=$?
-[ $RC -ne 0 ] && ok "启动退出非 0（$RC）" || bad "没引擎却退出 0"
+[ $RC -ne 0 ] && ok "启动退出非 0（${RC}）" || bad "没引擎却退出 0"
 has "报错说清缺什么" "一个能用的引擎都没有"
 hasnt "不该先白警告一句空 base" 'base=""'
 OUT=$("$BIN" --config "$D/none.toml" --print-engines 2>&1); RC=$?
@@ -177,7 +177,7 @@ id = "local"
 base = "http://127.0.0.1:8080/v1"
 EOF
 OUT=$("$BIN" --config "$D/single.toml" --print-engines 2>&1); RC=$?
-[ $RC -ne 0 ] && ok "单表不当列表用（退出 $RC）" || bad "单表被当列表收下了（退出 0）"
+[ $RC -ne 0 ] && ok "单表不当列表用（退出 ${RC}）" || bad "单表被当列表收下了（退出 0）"
 has "补出正确写法" "[[engines]]"
 
 
@@ -266,6 +266,24 @@ OUT=$(timeout 20 "$BIN" --config "$D/self.toml" --self-check 2>&1)
 has "列出第一路" "id=local"
 has "列出第二路" "id=vendor"
 has "说明这一版只用排在最前那路" "排在最前那一路（local）"
+
+# --------------------------- 10) 引擎级别名：表形状与字符串形状都得收
+step "model_alias 写成 TOML 表（最自然的写法）不能再报 invalid type: map"
+cat > "$D/alias.toml" <<'EOF'
+link_secret = "0123456789abcdef0123"
+account = "t"
+center_url = "ws://127.0.0.1:1/satnet/tunnel"
+model_alias = "gpt-4o-mini=cheap-node-level"
+
+[[engines]]
+id = "local"
+base = "http://127.0.0.1:8080/v1"
+model_alias = { "gpt-4o-mini" = "vendor-4o-mini", "llama3:8b" = "l3" }
+EOF
+OUT=$("$BIN" --config "$D/alias.toml" --print-engines 2>&1)
+has "别名表形状被接受" 'alias=[("gpt-4o-mini", "vendor-4o-mini"), ("llama3:8b", "l3")]'
+has "合并后引擎级压过节点级" 'merged_alias=[("gpt-4o-mini", "vendor-4o-mini"), ("llama3:8b", "l3")]'
+hasnt "不该再冒出 serde 那句 map/string" "invalid type: map"
 
 printf '\n\033[1m小结：%d 条通过，%d 条失败\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
