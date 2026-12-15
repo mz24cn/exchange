@@ -47,12 +47,39 @@ fn is_loopback_base(base: &str) -> bool {
     }
 }
 
+/// 引擎地址是不是 https。只服务于上面那条警告：https 出站走 TLS，密钥不算明文上网。
+fn is_https_base(base: &str) -> bool {
+    url::Url::parse(base)
+        .map(|u| u.scheme() == "https")
+        .unwrap_or(false)
+}
+
+/// 密钥会在网络上明文出现吗：有密钥、且出站既不是本机也不是 https。上面那条警告的全部判据。
+fn should_warn_plaintext_key(api_key: &str, base: &str) -> bool {
+    !api_key.is_empty() && !is_loopback_base(base) && !is_https_base(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_plaintext_key_warning_only_fires_when_all_three_hold() {
+        // 三件凑齐才警告：有密钥、非本机、非 https。逐个拆开验，防止把该警告的那例改成不警告。
+        assert!(should_warn_plaintext_key("sk-1", "http://192.168.1.20:11434"));
+        assert!(should_warn_plaintext_key("sk-1", "http://api.vendor.example/v1"));
+        // https：TLS 罩着，不该再吓人。
+        assert!(!should_warn_plaintext_key("sk-1", "https://api.vendor.example/v1"));
+        assert!(!should_warn_plaintext_key("sk-1", "https://10.0.0.9:8443/v1"));
+        // 本机：不出网卡。
+        assert!(!should_warn_plaintext_key("sk-1", "http://127.0.0.1:11434"));
+        assert!(!should_warn_plaintext_key("sk-1", "http://localhost:8080/v1"));
+        // 没配密钥：根本没东西可泄。
+        assert!(!should_warn_plaintext_key("", "http://api.vendor.example/v1"));
+    }
 
     #[test]
     fn loopback_hosts_are_recognized() {
@@ -619,11 +646,11 @@ async fn main() -> Result<()> {
         }),
         _ => Engine::detect(&cfg.engine_base, disclosure, &cfg.api_key).await,
     };
-    if !cfg.api_key.is_empty() && !is_loopback_base(&cfg.engine_base) {
-        // 出站到引擎这一段目前只有明文 http（见 httpclient.rs）。密钥不在本机 loopback
-        // 上跑，就等于在网络上裸奔一次；这事必须说出来，不能等 provider 自己被偷了才想起。
+    if should_warn_plaintext_key(&cfg.api_key, &cfg.engine_base) {
+        // 只有「密钥 + 明文 http + 非本机」这三件凑齐才警告：https 出站有 TLS 罩着
+        // （见 httpclient.rs），再警告就是误报，接第三方 API 的人会一直被冤枉。
         eprintln!(
-            "[stubd] 警告：已配置 api-key，但引擎地址 {} 不在 loopback —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。引擎侧请只监听可信网络，或在本机放一个明文反代由它做 TLS。",
+            "[stubd] 警告：已配置 api-key，但引擎地址 {} 既不在 loopback 也不是 https —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。要么把地址写成 https://，要么在引擎那台机器上放一个反代由它做 TLS。",
             cfg.engine_base
         );
     }

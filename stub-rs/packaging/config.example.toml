@@ -70,6 +70,11 @@ engine = "auto"
 # vLLM:   http://127.0.0.1:8000/v1
 engine_base = "http://127.0.0.1:11434"
 
+# 第三方 API 写成 https:// 就行：桩会做完整 TLS 握手，验证书链也验主机名。
+# 信任锚是 webpki 内置根证书（跟连中心那条 TLS 同一个来源），**不读系统信任库，也没有
+# 「跳过校验」这个开关**——自签或内网 CA 签的引擎证书连不上，报错里会写清出路。
+#engine_base = "https://api.vendor.example/v1"
+
 # 引擎开了鉴权才填（llama-server --api-key <k> / vLLM --api-key <k>）。桩只会在
 # 「桩 → 引擎」这一跳上带 `Authorization: Bearer <k>`；不填就一个鉴权头都不发。
 # 注意别和另外两个 key 混：link_secret 是这台节点连中心的凭证，中心发的 sk-xxx 是你

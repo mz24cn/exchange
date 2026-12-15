@@ -754,9 +754,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "toml",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

@@ -1,20 +1,30 @@
-// 最小 HTTP/1.1 客户端（仅 http://，面向本地引擎）：
+// 最小 HTTP/1.1 客户端：http://（本地引擎）与 https://（第三方 API、或自己开了 TLS 的引擎）
+// 两条出站路共用同一套手写报文：
 //   - 不引入 reqwest/hyper，保持桩的依赖与体积可控
 //   - 支持 chunked 与 EOF 两种结束方式；行读取适配 NDJSON(Ollama) 与 SSE(OpenAI)
-// 说明：M0 的本地引擎都是 loopback/http；若引擎启用 TLS，请在引擎侧放本地反代，
-//       或等 M1 把这段换成 rustls 版本。
+//   - https 用 rustls + webpki 内置根证书，验链 + 验主机名，一条都不放宽，也没有「跳过校验」开关。
+//     接第三方必须走 https：同一个 `Authorization: Bearer …`，明文发到 443 就等于把 key 送出去。
 use anyhow::{anyhow, Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use url::Url;
+
+/// 明文 TCP 与 TCP+rustls 在这里抹平成同一对接口语：`Body` 里只放 reader、`Response` 里只放
+/// writer，上层（engine/ollama/openai）不需要知道对面是不是 TLS。
+type Reader = Box<dyn AsyncRead + Unpin + Send>;
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Body,
-    /// 必须持有写半端：一旦 OwnedWriteHalf 被 drop，tokio 会关闭写方向（FIN），
-    /// 服务端会把它当成客户端断连并取消请求上下文 —— 流式响应会立刻中断。
-    _writer: tokio::net::tcp::OwnedWriteHalf,
+    /// 写方向的所有权必须留在 Response 里：一旦被 drop，tokio 就关掉写方向（FIN），
+    /// 服务端把它当成客户端断连并取消请求上下文 —— 流式响应会立刻中断。
+    _writer: Writer,
 }
 
 #[derive(PartialEq)]
@@ -26,7 +36,7 @@ enum State {
 }
 
 pub struct Body {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: BufReader<Reader>,
     chunked: bool,
     state: State,
     want: usize,
@@ -134,6 +144,76 @@ impl Body {
     }
 }
 
+/// `Host:` 头：端口正好是该协议默认端口时不带端口。
+///
+/// 写 `https://api.x/` 时发 `Host: api.x`，不是 `Host: api.x:443`：对面按 SNI + Host 做虚拟
+/// 主机路由，多带一个默认端口就有被挑头的可能（本地引擎无所谓，第三方服务未必）。
+fn host_header(host: &str, port: u16, tls: bool) -> String {
+    let default = if tls { 443 } else { 80 };
+    if port == default {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// 进程级 TLS 配置：根证书只装一次。webpki 内置根一百多条，每帧重新解析一遍是白给的延迟
+/// （桩每次请求都新建连接、本来没有会话复用，不缓存就成了每帧固定多花几十毫秒）。
+static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+fn tls_config() -> Arc<ClientConfig> {
+    if let Some(c) = TLS_CONFIG.get() {
+        return c.clone();
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // builder() 取进程级默认加密后端，没装上会 panic（0.1.0 的包连 wss 就是这么炸的）：先显式装一次。
+    crate::tls::install_crypto_provider();
+    let cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TLS_CONFIG.get_or_init(|| Arc::new(cfg)).clone()
+}
+
+/// 建到引擎的出站流。`tls = true` 时做完整握手：验链、验主机名，任何一步不过**都不回退明文**。
+async fn connect(host: &str, port: u16, tls: bool, cfg: Arc<ClientConfig>) -> Result<(Reader, Writer)> {
+    let sock = TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("连接 {host}:{port} 失败（引擎是否在跑？地址或端口写错也走到这句）"))?;
+    sock.set_nodelay(true).ok();
+    if !tls {
+        let (r, w) = sock.into_split();
+        return Ok((Box::new(r), Box::new(w)));
+    }
+    // SNI 与证书主机名核对都用这个名字；写成 IP 也能走（rustls 按证书里的 IP SAN 验）。
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|_| anyhow!("engine base 的主机名没法用作 TLS 目标：{host}"))?;
+    let stream = TlsConnector::from(cfg)
+        .connect(name, sock)
+        .await
+        .map_err(|e| anyhow!("与 {host}:{port} 建立 TLS 失败：{e}\n  {}", tls_help(&e)))?;
+    // TLS 流没有 into_split（加解密有状态），用 tokio::io::split 让读写共用同一个流对象。
+    let (r, w) = tokio::io::split(stream);
+    Ok((Box::new(r), Box::new(w)))
+}
+
+/// 握手失败时把出路写进错误，别让 provider 去猜。桩只认 webpki 内置根证书：不读系统信任库，
+/// 也不提供任何「跳过校验」——那种开关一旦存在，总有一天会被写进别人的配置里。
+fn tls_help(e: &std::io::Error) -> &'static str {
+    let s = e.to_string();
+    if s.contains("NotValidForName") {
+        "证书里的名字与 engine base 的主机名不一致（换域名、走 CDN 时常见）：把 base 写成证书覆盖的那个名字"
+    } else if s.contains("Expired") || s.contains("expired") {
+        "引擎证书已过期：先续证书，桩这边不放宽校验"
+    } else if s.contains("invalid peer certificate") || s.contains("UnknownIssuer") || s.contains("unknown issuer") {
+        "证书链验不过：桩只认 webpki 内置根证书（不读系统信任库，也没有跳过校验的开关）。\n  \
+         自签或内网 CA 签的证书认不出——要么给引擎配一张公网可信 CA 的证书，\n  \
+         要么在引擎那台机器上放个明文反代做 TLS 终止，桩只连本机那一段"
+    } else {
+        "对端不像 TLS 服务（端口指到明文 HTTP 服务上了？），或握手被中间设备打断"
+    }
+}
+
 /// 最后一个参数是引擎的 api-key（空 = 不带 `Authorization`）。
 ///
 /// 为什么密钥在桩这边、而不是中心把 key 发过来：隧道那一跳的鉴权用的是 link_secret，
@@ -155,14 +235,33 @@ async fn request(
     body: Option<&str>,
     api_key: &str,
 ) -> Result<Response> {
+    request_with(method, base, path, body, api_key, tls_config()).await
+}
+
+/// 同一套报文，信任锚由调用方给。生产路径只有上面那一个调用点（webpki 内置根）；
+/// 测试要拿自签证书跑完整握手，就自己造配置——不去改进程级的默认配置，
+/// 否则「默认配置连不上自签证书」这条就测不到了。
+async fn request_with(
+    method: &str,
+    base: &str,
+    path: &str,
+    body: Option<&str>,
+    api_key: &str,
+    cfg: Arc<ClientConfig>,
+) -> Result<Response> {
     let u = Url::parse(base).with_context(|| format!("bad engine base {base:?}"))?;
-    if u.scheme() != "http" {
-        return Err(anyhow!(
-            "引擎地址只支持 http://（当前 {}）：引擎开了 TLS 就在本机放个明文反代指过去，\n  \
-             或者等把这段换成 rustls 版本；--api-key 只影响出站头，不改变这一点",
-            u.scheme()
-        ));
-    }
+    // http = 本地引擎；https = 第三方 API / 自己开了 TLS 的引擎。其它协议（ws://、socks5://…）
+    // 在这里没有语义，直接拒——不然会被当 http 连上去，报出一条对不上号的错。
+    let tls = match u.scheme() {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(anyhow!(
+                "引擎协议只认 http://（本地引擎）与 https://（第三方 API）：当前是 {other}://。\n  \
+                 --api-key 只加出站 Authorization 头，不改变协议本身"
+            ))
+        }
+    };
     // 密钥会被拼进 HTTP 请求头，CRLF 就是「请求头注入」：宁可直接拒了，也不让一行
     // 多余的头 / 一个伪造的请求体从配置里溜出去（配置来自文件、env 或命令行）。
     if api_key
@@ -175,19 +274,16 @@ async fn request(
         .host_str()
         .ok_or_else(|| anyhow!("engine base 缺少 host: {base}"))?
         .to_string();
-    let port = u.port_or_known_default().unwrap_or(80);
+    let port = u.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
     let base_path = u.path().trim_end_matches('/').to_string();
     let req_path = format!("{base_path}{path}");
 
-    let stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("连接 {host}:{port} 失败（本地引擎是否已启动？）"))?;
-    stream.set_nodelay(true).ok();
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = connect(host.as_str(), port, tls, cfg).await?;
 
     let payload = body.unwrap_or("");
     let mut head = format!(
-        "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: */*\r\nConnection: close\r\n"
+        "{method} {req_path} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n",
+        host_header(&host, port, tls)
     );
     // provider 自己配的引擎密钥（--api-key / STUB_API_KEY / 配置文件 api_key）。
     // 只加在出站请求上：中心送进来的帧里没有也不该有引擎密钥（见上面的注释）。
@@ -259,6 +355,190 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- https 引擎：接第三方 API 走的就是这条路 ---------------------------------------
+    //
+    // 第三方的 key 跟本地引擎的 key 用的是同一个 `Authorization` 头，所以 https 必须是真 TLS：
+    // 握手不成只能报错，绝不能退回明文。下面四条分别钉住：Host 头只省默认端口、
+    // 协议白名单、对面是明文服务时发出去的是 ClientHello 而不是 GET、
+    // 以及一次完整的 TLS 往返（验链 + 验主机名，且 key 确实在密文里）。
+    // 证书是 tests/fixtures/ 里那张自签的（SAN=localhost，见该目录 README）。
+    use rustls::pki_types::pem::PemObject;
+    const TEST_ENGINE_CERT_PEM: &str = include_str!("../tests/fixtures/engine-localhost.crt");
+    const TEST_ENGINE_KEY_PEM: &str = include_str!("../tests/fixtures/engine-localhost.key");
+
+    /// 只信这张自签证书的客户端配置：**只换信任锚**，验链与验主机名照常。
+    fn client_config_trusting(cert_pem: &str) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        let der = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .next()
+            .expect("测试证书 PEM 里没找到证书")
+            .expect("测试证书 PEM 解析失败");
+        roots.add(der).expect("测试证书加不进信任库");
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    /// 起一个真 TLS 引擎：自签证书、回一条 /v1/models，返回监听地址与服务端抓到的请求原文。
+    async fn spawn_tls_engine() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        crate::tls::install_crypto_provider();
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(TEST_ENGINE_CERT_PEM.as_bytes())
+                .map(|c| c.expect("测试证书 PEM"))
+                .collect();
+        let key = rustls::pki_types::PrivateKeyDer::pem_slice_iter(TEST_ENGINE_KEY_PEM.as_bytes())
+            .next()
+            .expect("测试私钥 PEM 里没找到私钥")
+            .expect("测试私钥 PEM 解析失败");
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("TLS 服务端配置");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let handle = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            // 对面不信任这张证书时，握手断在这里 —— 服务端一个字都读不到，也就没有明文可回。
+            let mut tls = match acceptor.accept(sock).await {
+                Ok(t) => t,
+                Err(_) => return String::new(),
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = tokio::io::AsyncReadExt::read(&mut tls, &mut buf)
+                .await
+                .unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = "{\"models\":[\"tls-only\"]}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut tls, head.as_bytes())
+                .await
+                .expect("写响应头");
+            tokio::io::AsyncWriteExt::write_all(&mut tls, body.as_bytes())
+                .await
+                .expect("写响应体");
+            // 主动 shutdown（发 close_notify）：桩这边才看得到干净的 EOF，而不是「连接被硬切」。
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+            req
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn host_header_only_drops_the_default_port() {
+        assert_eq!(host_header("api.x", 443, true), "api.x");
+        assert_eq!(host_header("api.x", 8443, true), "api.x:8443");
+        assert_eq!(host_header("127.0.0.1", 80, false), "127.0.0.1");
+        assert_eq!(host_header("127.0.0.1", 11434, false), "127.0.0.1:11434");
+    }
+
+    #[tokio::test]
+    async fn schemes_other_than_http_and_https_are_refused_before_connecting() {
+        // ws:// / socks5:// 在这里没有语义：当 http 连出去只会报出一条对不上号的错。
+        for base in ["ws://127.0.0.1:11434", "socks5://127.0.0.1:1080"] {
+            match get(base, "/v1/models", "").await {
+                Ok(_) => panic!("{base} 不该被当成 http 连出去"),
+                Err(e) => assert!(
+                    e.to_string().contains("只认 http://"),
+                    "{base} 的报错没说要什么：{e}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn https_against_a_plain_engine_sends_hello_not_a_plaintext_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                .await
+                .unwrap_or(0);
+            // 像明文 HTTP 服务那样回一句：桩应当当成握手失败，而不是把这句当响应解析。
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 400 Bad Request\r\n\r\n",
+            )
+            .await;
+            buf[..n].to_vec()
+        });
+        let base = format!("https://localhost:{}", addr.port());
+        let err = match get(&base, "/v1/models", "sk-x").await {
+            Ok(_) => panic!("对面不是 TLS 服务，必须失败"),
+            Err(e) => e,
+        };
+        let hello = server.await.expect("假引擎任务");
+        assert_eq!(
+            hello.first(),
+            Some(&0x16),
+            "出站第一个字节不是 TLS 记录（0x16）：{}",
+            String::from_utf8_lossy(&hello)
+        );
+        assert!(
+            !hello.starts_with(b"GET "),
+            "https 出站里出现了明文请求：{}",
+            String::from_utf8_lossy(&hello)
+        );
+        assert!(
+            hello.windows(9).any(|w| w == b"localhost"),
+            "ClientHello 里没带 SNI=localhost，虚拟主机路由会挑错站点"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("建立 TLS 失败"), "没说清是 TLS 的事：{msg}");
+        assert!(msg.contains("不像 TLS 服务"), "没给出路：{msg}");
+    }
+
+    #[tokio::test]
+    async fn builtin_roots_reject_a_self_signed_engine_cert() {
+        // 默认信任锚（webpki 内置根）连自签 TLS 引擎必须失败——这条钉的是「桩没有偷偷放宽校验」，
+        // 也是给运维的那条错：报错里必须写清自签证书该怎么办。
+        let (addr, _server) = spawn_tls_engine().await;
+        let base = format!("https://localhost:{}", addr.port());
+        let msg = match get(&base, "/v1/models", "sk-x").await {
+            Ok(_) => panic!("自签证书不该被默认信任锚接受"),
+            Err(e) => e.to_string(),
+        };
+        assert!(msg.contains("证书链验不过"), "报错没点到证书链：{msg}");
+        assert!(msg.contains("反代") || msg.contains("公网可信 CA"), "没给出路：{msg}");
+    }
+
+    #[tokio::test]
+    async fn https_round_trip_keeps_verification_and_sends_the_key() {
+        let (addr, server) = spawn_tls_engine().await;
+        let base = format!("https://localhost:{}", addr.port());
+        // 信任锚换成那张自签证书，其它一切照常：验链、验主机名、TLS 里跑请求。
+        let cfg = client_config_trusting(TEST_ENGINE_CERT_PEM);
+        let mut resp = match request_with("GET", &base, "/v1/models", None, "sk-tls", cfg).await {
+            Ok(r) => r,
+            Err(e) => panic!("完整 TLS 往返应成功：{e}"),
+        };
+        assert_eq!(resp.status, 200);
+        let body = resp.body.read_all_text().await.expect("响应体");
+        assert!(body.contains("tls-only"), "响应体不对：{body}");
+        let req = server.await.expect("TLS 引擎任务");
+        assert!(req.contains("GET /v1/models"), "请求行不对：{req}");
+        assert!(
+            req.contains("Authorization: Bearer sk-tls"),
+            "key 没在 TLS 里发出去：{req}"
+        );
+        // 端口是随机高位端口，Host 必须带上它；换成 443 那种默认端口就不该带（见上面纯函数用例）。
+        assert!(
+            req.contains(&format!("Host: localhost:{}\r\n", addr.port())),
+            "Host 头不对：{req}"
+        );
+    }
 
     /// 起一个只回 200 的假引擎，把桩真正发出去的请求头原样抓回来。
     /// 「密钥有没有真的加上」只能这么验，读代码看不出来。
