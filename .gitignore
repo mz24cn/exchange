@@ -5,9 +5,16 @@
 docs/
 new-api/
 
+# 闭源边界（用户明确：卫星不开源、桩开源）
+# satnet-rs/ 是**卫星侧实现**，不得进这个带 github remote 的仓库：
+# 它在 satnet-rs/.git 里单独做本地版本化（无 remote、不推送）。
+# 这一条同时挡住"顺手 git add -A"把闭源实现暂存出来的路。
+satnet-rs/
+
 # Rust 构建产物与本地缓存
 stub-rs/target/
 stub-rs/dist/
+satnet-rs/target/
 
 # 出包产物（由 CI / packaging/build.sh 生成，不入库）
 *.tar.gz

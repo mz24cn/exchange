@@ -35,3 +35,32 @@
   现网一个窗口的读数（含「107 笔全结算」其实是 49 跑完 / 49 客户端取消 / 9 引擎超时）、
   `usage_source='none'` 对「按 token 重算价格」的后果、以及「谁在调」为什么只能问 nginx。
   配套两个只读脚本在 `new-api/scripts/satnet-prod/`：`sla-report.sh`、`traffic-attribution.sh`。
+- `satnet-v1-requirements-and-decisions.md` —— **当前生效需求（十条逐字）+ 与 `docs/01/02/04/05`
+  的冲突合并 + 裁定记录**。凡与旧稿冲突，以本文为准；旧稿只作历史脉络
+- `satnet-v1-protocol-and-data-plane.md` —— v1 数据面：19191 单端口双工面、stun/0 兼容基线
+  （照抄中心现网行为）、增量帧（`drain`/`revoke`/`usage_signed`）、请求生命周期、
+  额度与离线租约、本地账本与批量上报、排空迁移、错误码、每批要跑的测试
+- `satnet-v1-trust-and-certificates.md` —— 信任边界、身份/密钥分层、证书方案（自建 CA + 长周期
+  叶子 + SPKI pin；**不用** 90 天公共 CA）、降级语义、密钥运维、与现网 `link_secret`/公共 CA 的衔接
+
+## 卫星侧（闭源）的实施状态
+
+用户明确：**桩开源、卫星不开源**。所以卫星侧的实施状态**正文不写进本仓库**——它在 satnet-rs 仓库的
+`docs/satnet-v1-implementation-status.md`（闭源树，本仓库不跟踪、也不该跟踪）。这里只留可公开的口径：
+
+- 本仓库根 `.gitignore` 忽略整个 `satnet-rs/`；外圈跟踪文件里该目录 0 个文件；`satnet-rs/.git` 没有 remote，
+  不推送。CI 只有桩出包（`stubd-release.yml`，只碰 `stub-rs/dist/*`），不引用 satnetd。
+- 当日实测口径（命令照抄在闭源文档里）：satnet-rs `cargo test --workspace` **129** 项通过
+  （其中 19191 消费入口集成 21 项、供给隧道集成 16 项）；桩侧 `cd stub-rs && cargo test` **73** 项通过。
+- **模式声明**：卫星侧现在只有 `local-test`——没有向中心提交结算、没有验证桩的签名用量，
+  因此"已计费""可生产接单"这类说法不成立；桩侧多卫星也还没做。
+
+## 与 `docs/` 的关系（别再踩同一个坑）
+
+根 `.gitignore` 的 `docs/`（`.gitignore:5`）匹配**任意层级**的 `docs` 目录，所以 `docs/01..06`
+那批设计稿从未进过版本库；仓库里能看到的只有 `new-api/docs`（被 `!**/docs/` 白名单放行）那批部署文档。
+因此：
+
+- **新的设计文档只写进 `design/`**，`docs/` 那批不再改、不再作为实现依据；
+- 需要进版本库的测试向量跟着代码走：STun v0 冻结向量的受版本控制副本在
+  `stub-rs/tests/vectors/stun-v0.json` 与 `satnet-rs/tests/vectors/stun-v0.json`。
