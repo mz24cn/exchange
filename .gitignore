@@ -1,5 +1,7 @@
 # 设计文档与 new-api（上游 fork + 本地改动）不随本仓库跟踪：
 # docs/ 是 SatNet 设计文档，new-api/ 是带自己 git 历史的 fork 工作副本。
+# 注意：这条 `docs/` 匹配的是任意层级名叫 docs 的目录（stub-rs/docs/ 也被它吞掉，
+# 那里的桩文档已经丢过一次且 git 里没副本）。要版本化的设计文档写进 design/。
 docs/
 new-api/
 
