@@ -31,3 +31,7 @@
   配置形态（`[[engines]]`）、继承与撞名裁决、多实例与配置根、刀 A–E 的切分与落地状态
   （A + B 已随桩 `0.1.10` 发版）、留给中心的那一刀。原来在 `new-api/docs/` 下带 09 编号，
   那个路径现在只剩一条指路。
+- `satnet-sla-observation.md` —— 渠道 × 模型的 SLA 怎么算：哪张表有什么、三条分母为什么互相矛盾、
+  现网一个窗口的读数（含「107 笔全结算」其实是 49 跑完 / 49 客户端取消 / 9 引擎超时）、
+  `usage_source='none'` 对「按 token 重算价格」的后果、以及「谁在调」为什么只能问 nginx。
+  配套两个只读脚本在 `new-api/scripts/satnet-prod/`：`sla-report.sh`、`traffic-attribution.sh`。
