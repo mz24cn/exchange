@@ -79,6 +79,14 @@ impl Engine {
         }
     }
 
+    /// 这一路引擎的 base。scope（并发闸的记账键）与 self-check 展示都要用它。
+    pub fn base(&self) -> &str {
+        match self {
+            Engine::Ollama(e) => &e.base,
+            Engine::OpenAI(e) => &e.base,
+        }
+    }
+
     pub async fn models(&self) -> Result<Vec<EngineModel>> {
         match self {
             Engine::Ollama(e) => e.models().await,

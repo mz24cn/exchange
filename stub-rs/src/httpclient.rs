@@ -5,7 +5,7 @@
 //   - https 用 rustls + webpki 内置根证书，验链 + 验主机名，一条都不放宽，也没有「跳过校验」开关。
 //     接第三方必须走 https：同一个 `Authorization: Bearer …`，明文发到 443 就等于把 key 送出去。
 use anyhow::{anyhow, Context, Result};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -161,16 +161,82 @@ fn host_header(host: &str, port: u16, tls: bool) -> String {
 /// （桩每次请求都新建连接、本来没有会话复用，不缓存就成了每帧固定多花几十毫秒）。
 static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
-fn tls_config() -> Arc<ClientConfig> {
+/// 额外信任根（`ca_file`）：PEM bundle 的路径，启动时登记一次。
+///
+/// 为什么要有这一条（需求 9 的长期证书口径）：卫星的 19191 和桩自己机器上的引擎常常是
+/// **自建 satnet CA / 内网 CA** 签的长期证书，不在 webpki 公共根里。只认公共根的话，
+/// provider 要么去搞公网域名+公共 CA（多数没有），要么偷偷退回明文——两条都不是我们要的。
+///
+/// 语义是**追加**，不是替换，也不是放宽：
+/// * 装完之后仍然完整验链、验主机名（`ServerName`）；
+/// * 没有 `danger`/`accept_invalid`/跳过校验的任何开关；
+/// * 解析不出来的证书**计入日志并继续**（坏的一行不该让整份 bundle 失效），
+///   但「一条都没装进去」会被明确说出来——否则后面全是 UnknownIssuer，排查成本全在运维身上。
+static EXTRA_CA: OnceLock<String> = OnceLock::new();
+
+/// 启动时登记额外信任根文件。空串 = 不登记（行为与 0.1.10 一致：只认 webpki 内置根）。
+pub fn register_extra_ca(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let _ = EXTRA_CA.set(path.trim().to_string());
+}
+
+/// 当前信任根的数量（诊断/自检用）。
+pub fn trust_root_count() -> usize {
+    build_roots().len()
+}
+
+fn build_roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = EXTRA_CA.get() {
+        match std::fs::File::open(path)
+            .map_err(|e| format!("读 {path} 失败：{e}"))
+            .and_then(|f| {
+                // rustls 没开 pem feature（桩的依赖面刻意保持小），PEM 用 localapi 那套自己切块，
+                // 再逐条塞进 RootCertStore。切不出来的块**计数继续**，不让一行坏数据废掉整份 bundle。
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::BufReader::new(f), &mut text)
+                    .map_err(|e| format!("读 {path} 失败：{e}"))?;
+                let blocks = crate::localapi::pem_blocks(&text)
+                    .map_err(|e| format!("解析 {path} 失败：{e}"))?;
+                let mut valid = 0usize;
+                for (label, der) in &blocks {
+                    if label != "CERTIFICATE" {
+                        continue;
+                    }
+                    if roots.add(CertificateDer::from(der.as_slice())).is_ok() {
+                        valid += 1;
+                    }
+                }
+                Ok((blocks.len(), valid))
+            }) {
+            Ok((total, valid)) => {
+                let base = webpki_roots::TLS_SERVER_ROOTS.len();
+                eprintln!(
+                    "[stubd] 额外信任根 {path}：{valid}/{total} 条装入（信任根合计 {} 条）",
+                    base + valid
+                );
+            }
+            Err(e) => eprintln!(
+                "[stubd] 额外信任根**没装进去**：{e}\n  \
+                 后面连卫星/引擎若报 UnknownIssuer 就是这里：ca_file 里要是 CA 证书本身（PEM），\n  \
+                 不是叶子证书、也不是私钥；桩不接受私钥，也不会因此跳过校验。"
+            ),
+        }
+    }
+    roots
+}
+
+pub fn tls_config() -> Arc<ClientConfig> {
     if let Some(c) = TLS_CONFIG.get() {
         return c.clone();
     }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // builder() 取进程级默认加密后端，没装上会 panic（0.1.0 的包连 wss 就是这么炸的）：先显式装一次。
     crate::tls::install_crypto_provider();
     let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(build_roots())
         .with_no_client_auth();
     TLS_CONFIG.get_or_init(|| Arc::new(cfg)).clone()
 }
@@ -179,7 +245,7 @@ fn tls_config() -> Arc<ClientConfig> {
 async fn connect(host: &str, port: u16, tls: bool, cfg: Arc<ClientConfig>) -> Result<(Reader, Writer)> {
     let sock = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("连接 {host}:{port} 失败（引擎是否在跑？地址或端口写错也走到这句）"))?;
+        .with_context(|| format!("连接 {host}:{port} 失败（对端没起、地址或端口写错、或中间设备拦了，都走到这句）"))?;
     sock.set_nodelay(true).ok();
     if !tls {
         let (r, w) = sock.into_split();
@@ -199,7 +265,7 @@ async fn connect(host: &str, port: u16, tls: bool, cfg: Arc<ClientConfig>) -> Re
 
 /// 握手失败时把出路写进错误，别让 provider 去猜。桩只认 webpki 内置根证书：不读系统信任库，
 /// 也不提供任何「跳过校验」——那种开关一旦存在，总有一天会被写进别人的配置里。
-fn tls_help(e: &std::io::Error) -> &'static str {
+pub fn tls_help(e: &std::io::Error) -> &'static str {
     let s = e.to_string();
     if s.contains("NotValidForName") {
         "证书里的名字与 engine base 的主机名不一致（换域名、走 CDN 时常见）：把 base 写成证书覆盖的那个名字"

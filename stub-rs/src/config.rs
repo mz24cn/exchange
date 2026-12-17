@@ -135,6 +135,61 @@ pub struct Cli {
     #[arg(long)]
     pub sla_ttft_ms: Option<i64>,
 
+    // ---- 中心签名的卫星目录（satdir/1，需求 2）----
+    /// 信任的目录签名公钥：`kid=base64url(Ed25519 公钥)`，多把用逗号分隔。
+    /// 不填 = 不消费目录，桩只连 --center 那一个地址。填了才去中心取目录并按目录选卫星，
+    /// 而「填了」意味着这份目录必须验得过 —— 没有「先连上再说」这条路。
+    #[arg(long)]
+    pub dir_trust_keys: Option<String>,
+    /// 目录本地缓存路径（中心不可达时按 exp+宽限继续用，需求 6 的「缓存后持续连接」）。
+    /// 启用目录时必填，且必须是绝对路径：缓存放当前目录等于换个目录跑就变成另一台节点。
+    #[arg(long)]
+    pub dir_cache: Option<String>,
+    /// 取目录用的中心 HTTP(S) 地址。默认从 --center 推（wss→https / ws→http，去掉隧道路径）。
+    #[arg(long)]
+    pub dir_center_base: Option<String>,
+    /// 目录过期后的宽限秒数（默认 300）：中心不可达时旧目录还能用这么久，过了就当不认识现在的网络。
+    #[arg(long)]
+    pub dir_stale_grace_secs: Option<i64>,
+    /// 目录刷新周期秒数（默认 300，最小 10）。
+    #[arg(long)]
+    pub dir_refresh_secs: Option<u64>,
+
+    // ---- 本机直连入口（需求 1）----
+    /// 本机消费入口监听地址，默认 `127.0.0.1:19191`（需求 9：对外端口就是 19191）。
+    /// 测试/多实例用 `--local-listen 127.0.0.1:19401` 覆盖，**默认值不变**。
+    #[arg(long)]
+    pub local_listen: Option<String>,
+    /// 本机入口的 TLS 证书（PEM，含 SAN）。没配就用 `<状态目录>/local-tls/leaf.crt`；
+    /// 两处都没有 = 本机入口不起（日志里给出长期证书的签发命令）。
+    #[arg(long)]
+    pub local_cert: Option<String>,
+    /// 本机入口的 TLS 私钥（PEM/PKCS#8，权限 0600）。
+    #[arg(long)]
+    pub local_key: Option<String>,
+    /// 本机入口访问令牌所在的**环境变量名**（默认 `STUB_LOCAL_TOKEN`）。
+    /// 绑定到非回环地址时必须有令牌，否则启动失败——这一条不做「先开着再说」。
+    #[arg(long)]
+    pub local_token_env: Option<String>,
+    /// 显式关闭本机直连入口（只想当纯供给节点时用）。
+    #[arg(long)]
+    pub no_local: bool,
+    /// 本机证书到期预警天数（默认 30）：剩余寿命低于这个值就在启动日志里点名。
+    #[arg(long)]
+    pub local_warn_days: Option<i64>,
+    /// 同时挂几条卫星隧道（需求 2；默认 3，上限 8）。1 = 退回「只连一台」的旧行为。
+    #[arg(long)]
+    pub sat_max_connections: Option<usize>,
+    /// 额外信任根（PEM bundle）：追加进 webpki 内置根，用来连**私有长期 CA**（自建 satnet CA、
+    /// 内网 CA）签的卫星与引擎。只追加、不替换、不放宽：仍然完整验链 + 验主机名，
+    /// 桩这边没有任何「跳过校验」开关。
+    #[arg(long)]
+    pub ca_file: Option<String>,
+    /// 打印目录状态（信任哪些 kid、缓存里的 epoch 水位、当前选路顺序）后退出：
+    /// 不连中心、不起引擎 —— 「卫星名单一条都拿不到」的时候先跑这个。
+    #[arg(long)]
+    pub print_dir: bool,
+
     #[arg(long)]
     pub self_check: bool,
     /// 打印版本、解析出的配置/状态目录与节点身份来源后退出（安装/升级自检用）
@@ -175,6 +230,19 @@ pub struct FileConfig {
     pub vram_mb: Option<i64>,
     pub cold_start_ms: Option<i64>,
     pub sla_ttft_ms: Option<i64>,
+    // 中心签名目录（satdir/1）。空 = 不消费目录。
+    pub dir_trust_keys: Option<String>,
+    pub dir_cache: Option<String>,
+    pub dir_center_base: Option<String>,
+    pub dir_stale_grace_secs: Option<i64>,
+    pub dir_refresh_secs: Option<u64>,
+    pub local_listen: Option<String>,
+    pub local_cert: Option<String>,
+    pub local_key: Option<String>,
+    pub local_token_env: Option<String>,
+    pub local_warn_days: Option<i64>,
+    pub sat_max_connections: Option<usize>,
+    pub ca_file: Option<String>,
     /// 多引擎：`[[engines]]` 表数组，一段一路。空 = 走上面那套单引擎老键，
     /// 行为与 0.1.9 一字不差（兼容主干：线上机器不改配置就该看不出差别）。
     #[serde(default)]
@@ -454,6 +522,107 @@ pub struct Config {
     // 模型参数集披露
     pub cold_start_ms: i64,
     pub sla_ttft_ms: i64,
+
+    // ---- 中心签名目录（satdir/1，需求 2）----
+    /// 信任公钥原文（`kid=b64url[,kid=b64url…]`）。空 = 目录功能关闭。
+    pub dir_trust_keys: String,
+    /// 目录缓存路径（绝对路径）。启用目录时非空。
+    pub dir_cache: String,
+    /// 取目录用的中心 http(s) 基址。
+    pub dir_center_base: String,
+    pub dir_stale_grace_secs: i64,
+    pub dir_refresh_secs: u64,
+    /// 是否消费目录：`dir_trust_keys` 与 `dir_cache` 都配了才为 true。
+    /// 关掉时桩维持 0.1.10 的行为：只连 center_url，不读任何「名单」。
+    pub dir_enabled: bool,
+
+    // ---- 本机直连入口（需求 1；端口口径见需求 9）----
+    /// 本机入口是否启用。关了就是纯供给节点。
+    pub local_enabled: bool,
+    /// 监听地址，默认 `127.0.0.1:19191`（测试可覆盖，默认值不改）。
+    pub local_listen: String,
+    pub local_cert: String,
+    pub local_key: String,
+    /// 令牌所在**环境变量名**（令牌本身不进配置文件）。
+    pub local_token_env: String,
+    /// 解析出来的令牌明文（空 = 不鉴权，只允许回环绑定）。
+    pub local_token: String,
+    /// 证书剩余寿命低于这个天数就在启动日志点名。
+    pub local_warn_days: i64,
+    /// 同时挂几条卫星隧道（需求 2）。
+    pub sat_max_connections: usize,
+    /// 额外的信任根（PEM CA bundle），给自建 CA 的卫星/中心用（需求 8）。
+    /// 只**追加**：webpki 根照常生效，链与主机名照常校验，不加任何
+    /// 「跳过校验」的开关。
+    pub ca_file: Option<PathBuf>,
+}
+
+/// 本机入口默认监听：需求 9 说对外端口是 19191，桩这边绑回环（不同机器/不同绑定，
+/// 与卫星的 19191 不冲突）。测试要换端口用 `--local-listen`，**默认值不动**。
+pub const DEFAULT_LOCAL_LISTEN: &str = "127.0.0.1:19191";
+/// 本机入口令牌所在环境变量的默认名字。
+pub const DEFAULT_LOCAL_TOKEN_ENV: &str = "STUB_LOCAL_TOKEN";
+/// 同时挂几台卫星。连多台的前提是并发闸按引擎记账（`enginepool`），
+/// 否则 `max_concurrency=1` 的机器会被每台卫星各超卖一份。
+pub const DEFAULT_SAT_MAX_CONNECTIONS: usize = 3;
+pub const MAX_SAT_CONNECTIONS: usize = 8;
+
+/// `host:port` 拆解。IPv6 用 `[::1]:19191` 写法。
+pub fn split_host_port(s: &str) -> Option<(String, u16)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (host, port) = if s.starts_with('[') {
+        let (h, rest) = s[1..].split_once(']')?;
+        let p = rest.strip_prefix(':')?;
+        (h.to_string(), p)
+    } else {
+        let (h, p) = s.rsplit_once(':')?;
+        (h.to_string(), p)
+    };
+    if host.trim().is_empty() {
+        return None;
+    }
+    let port: u16 = port.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.trim().to_string(), port))
+}
+
+/// 是不是回环地址（只服务本机入口的鉴权判断，不参与任何身份判断）。
+pub fn host_is_loopback(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h.starts_with("127.")
+}
+
+/// 目录过期后的默认宽限秒数。中心不可达时旧目录还能用这么久；
+/// 再旧就等于「不认识现在的网络」，不猜。
+pub const DEFAULT_DIR_STALE_GRACE: i64 = 300;
+/// 目录刷新默认周期（秒）。目录 TTL 中心侧默认 3600，取 1/12 保证过期前多轮刷新。
+pub const DEFAULT_DIR_REFRESH_SECS: u64 = 300;
+
+/// 从隧道地址推中心取目录用的 http(s) 基址：`wss://h:443/satnet/tunnel` → `https://h:443`。
+///
+/// 推不出来（协议不是 ws/wss/http/https）就原样返回 —— 真正去取目录时会得到
+/// 「协议只认 http/https」这条指名错误，比在这里静默换成别的地方好。
+fn http_base_of(center_url: &str) -> String {
+    let Ok(mut u) = url::Url::parse(center_url) else {
+        return center_url.to_string();
+    };
+    let scheme = match u.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" => "http",
+        _ => return center_url.to_string(),
+    };
+    if u.set_scheme(scheme).is_err() {
+        return center_url.to_string();
+    }
+    let _ = u.set_path("");
+    let _ = u.set_query(None);
+    let _ = u.set_fragment(None);
+    u.to_string().trim_end_matches('/').to_string()
 }
 
 /// 引擎报告 unloaded/sleeping 而 provider 没显式声明冷启动预算时的兜底值。
@@ -610,6 +779,18 @@ const KNOWN_KEYS: &[&str] = &[
     "vram_mb",
     "cold_start_ms",
     "sla_ttft_ms",
+    "dir_trust_keys",
+    "dir_cache",
+    "dir_center_base",
+    "dir_stale_grace_secs",
+    "dir_refresh_secs",
+    "local_listen",
+    "local_cert",
+    "local_key",
+    "local_token_env",
+    "local_warn_days",
+    "sat_max_connections",
+    "ca_file",
 ];
 
 /// 拼错的配置键过去会静默失效（实测把 link_token 写进去没人报错，
@@ -1103,7 +1284,7 @@ impl Config {
         }
         // 「一个能用的引擎都没有」是四种致命错误之一。但 --print-* 是诊断开关，
         // 配置写坏时恰恰要靠它看清哪里坏了，所以那两种模式下只警告、不拦。
-        let diagnostics = cli.print_paths || cli.print_engines;
+        let diagnostics = cli.print_paths || cli.print_engines || cli.print_dir;
         if engines.is_empty() && !diagnostics {
             return Err(anyhow!(
                 "一个能用的引擎都没有：engine_base 或 [[engines]] 至少要有一路写得能用（http/https + 主机名）。\n  \
@@ -1135,6 +1316,168 @@ impl Config {
         // 「按模型派到各路」是下一步）。快照先算好，`engines` 移进 Config 之后就读不到了。
         let legacy = engines.first().cloned().unwrap_or_default();
         let merged_alias = merge_aliases(&node_alias, &engines);
+        // ---- 中心签名的卫星目录（satdir/1，需求 2）----
+        // 默认关闭：不配信任公钥就完全不看任何「名单」，行为与 0.1.10 一字不差。
+        // 配了公钥 = 承诺「只按验得过的名单连节点」，所以这一路上解不开/不绝对/越界都在
+        // 启动时点名报错，而不是运行时静默退化成「连一个不认识的地方」。
+        let dir_trust_keys = pick(
+            cli.dir_trust_keys.as_deref(),
+            "SATNET_DIR_TRUST_KEYS",
+            file.dir_trust_keys,
+        )
+        .unwrap_or_default();
+        let dir_cache = pick(cli.dir_cache.as_deref(), "SATNET_DIR_CACHE", file.dir_cache)
+            .unwrap_or_default();
+        let dir_enabled = !dir_trust_keys.trim().is_empty();
+        if dir_enabled {
+            // 解不开就退出：带着一份「谁都验不过」的白名单启动，症状是「卫星名单永远拿不到」，
+            // 现场得猜半天；不如在这里把写错的那一把点名。
+            let keys = crate::satdir::TrustKeys::parse(&dir_trust_keys)
+                .map_err(|e| anyhow!("dir_trust_keys 不可用：{e}"))?;
+            if dir_cache.trim().is_empty() {
+                return Err(anyhow!(
+                    "配了 dir_trust_keys（启用目录）但没配 dir_cache：\n  \
+                     目录要落到一个固定路径，中心不可达时才谈得上「缓存后持续连接」。"
+                ));
+            }
+            if !std::path::Path::new(dir_cache.trim()).is_absolute() {
+                return Err(anyhow!(
+                    "dir_cache 必须是绝对路径（当前 {dir_cache}）：\n  \
+                     缓存放相对路径 = 换个目录跑就读到另一份名单。"
+                ));
+            }
+            eprintln!(
+                "[stubd] 目录：信任 {} 把签名公钥（{}）",
+                keys.len(),
+                keys.kids().join(", ")
+            );
+        } else if !dir_cache.trim().is_empty() {
+            eprintln!(
+                "[stubd] 提示：配了 dir_cache 但没配 dir_trust_keys —— 目录不启用（没有信任公钥等于一份都不认），\n  \
+                 桩继续只连 center_url。要按目录选卫星，请配 dir_trust_keys = \"kid=base64url公钥\"。"
+            );
+        }
+        let dir_center_base = match pick(
+            cli.dir_center_base.as_deref(),
+            "SATNET_DIR_CENTER_BASE",
+            file.dir_center_base,
+        ) {
+            Some(v) => v,
+            // 没单独配就从隧道地址推：wss→https / ws→http，并把隧道路径去掉。
+            None => http_base_of(&center_url),
+        };
+        let dir_stale_grace_secs = cli
+            .dir_stale_grace_secs
+            .or_else(|| env("SATNET_DIR_STALE_GRACE_SECS").and_then(|v| v.trim().parse().ok()))
+            .or(file.dir_stale_grace_secs)
+            .unwrap_or(DEFAULT_DIR_STALE_GRACE);
+        if !(0..=86_400).contains(&dir_stale_grace_secs) {
+            return Err(anyhow!(
+                "dir_stale_grace_secs={dir_stale_grace_secs} 越界（0..=86400）：\n  \
+                 宽限比一天还长等于「永远用旧名单」，那正是目录签名要防的事。"
+            ));
+        }
+        let dir_refresh_secs = cli
+            .dir_refresh_secs
+            .or_else(|| env("SATNET_DIR_REFRESH_SECS").and_then(|v| v.trim().parse().ok()))
+            .or(file.dir_refresh_secs)
+            .unwrap_or(DEFAULT_DIR_REFRESH_SECS)
+            .max(10);
+
+        // ---- 本机直连入口（需求 1；19191 是对外端口口径，桩绑回环）----
+        let local_listen = pick(cli.local_listen.as_deref(), "STUB_LOCAL_LISTEN", file.local_listen)
+            .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN.to_string());
+        let (local_host, local_port) = match split_host_port(&local_listen) {
+            Some(v) => v,
+            None => {
+                return Err(anyhow!(
+                    "local_listen={local_listen:?} 不是 host:port（默认 {}）：\n  \
+                     例：127.0.0.1:19191 / [::1]:19191 / 0.0.0.0:19191",
+                    DEFAULT_LOCAL_LISTEN
+                ))
+            }
+        };
+        let local_tls_dir = state_dir().join("local-tls");
+        let local_cert = pick(cli.local_cert.as_deref(), "STUB_LOCAL_CERT", file.local_cert)
+            .unwrap_or_else(|| local_tls_dir.join("leaf.crt").to_string_lossy().to_string());
+        let local_key = pick(cli.local_key.as_deref(), "STUB_LOCAL_KEY", file.local_key)
+            .unwrap_or_else(|| local_tls_dir.join("leaf.key").to_string_lossy().to_string());
+        let local_token_env = pick(
+            cli.local_token_env.as_deref(),
+            "STUB_LOCAL_TOKEN_ENV",
+            file.local_token_env,
+        )
+        .unwrap_or_else(|| DEFAULT_LOCAL_TOKEN_ENV.to_string());
+        // 令牌只从环境变量读：配置文件会被面板读/导出，本机入口的钥匙不该落盘。
+        let local_token = if local_token_env.trim().is_empty() {
+            String::new()
+        } else {
+            env(local_token_env.trim()).unwrap_or_default().trim().to_string()
+        };
+        let local_warn_days = cli
+            .local_warn_days
+            .or_else(|| env("STUB_LOCAL_WARN_DAYS").and_then(|v| v.trim().parse().ok()))
+            .or(file.local_warn_days)
+            .unwrap_or(30)
+            .clamp(0, 3650);
+        let sat_max_connections = cli
+            .sat_max_connections
+            .or_else(|| env("STUB_SAT_MAX_CONNECTIONS").and_then(|v| v.trim().parse().ok()))
+            .or(file.sat_max_connections)
+            .unwrap_or(DEFAULT_SAT_MAX_CONNECTIONS)
+            .clamp(1, MAX_SAT_CONNECTIONS);
+        // 追加信任根：只接受绝对路径（与隧道/引擎里「少用相对路径」的规矩一致，
+        // 桩常被 systemd 以不同 WorkingDirectory 拉起）
+        let ca_file = match cli
+            .ca_file
+            .as_deref()
+            .or(env("STUB_CA_FILE").as_deref())
+            .or(file.ca_file.as_deref())
+        {
+            None => None,
+            Some(p) => {
+                let p = PathBuf::from(p.trim());
+                if !p.is_absolute() {
+                    return Err(anyhow!(
+                        "ca_file 必须是绝对路径（给的是 `{}`）：桩的工作目录不由你定，相对路径迟早指错文件",
+                        p.display()
+                    ));
+                }
+                if !p.exists() {
+                    return Err(anyhow!(
+                        "ca_file `{}` 不存在：追加信任根这件事容不得拼错路径",
+                        p.display()
+                    ));
+                }
+                Some(p)
+            }
+        };
+        let local_enabled = !cli.no_local
+            && env("STUB_LOCAL_DISABLE").map(|v| v.trim() != "1").unwrap_or(true);
+        if local_enabled && !host_is_loopback(&local_host) && local_token.is_empty() {
+            return Err(anyhow!(
+                "本机入口绑到非回环地址 {local_host}:{local_port}，但没有访问令牌：\n  \
+                 设 {}=\"<一段足够长的随机串>\"，或把 local_listen 改回 127.0.0.1:19191。\n  \
+                 （0.0.0.0 绑定的桩同网段谁都能花这台机器的引擎；这一条不能「先开着再说」。）",
+                if local_token_env.trim().is_empty() {
+                    DEFAULT_LOCAL_TOKEN_ENV
+                } else {
+                    local_token_env.trim()
+                }
+            ));
+        }
+        if local_enabled && local_host.parse::<std::net::IpAddr>().is_ok() {
+            // 绑 0.0.0.0/:: 时令牌必须有——上面已判过，这里只挡「令牌有了但绑全网」的
+            // 提醒：日志里说清楚哪些地址能连进来。
+            if local_host == "0.0.0.0" || local_host == "::" {
+                eprintln!(
+                    "[stubd] 本机入口绑 {local_host}:{local_port}（全网卡）：\
+                     已启用令牌鉴权（{}），请确认只有可信网段可达。",
+                    local_token_env
+                );
+            }
+        }
+
         Ok(Config {
             config_path: path,
             center_url,
@@ -1186,6 +1529,21 @@ impl Config {
 
             cold_start_ms: node_cold_start_ms,
             sla_ttft_ms: node_sla_ttft_ms,
+            dir_trust_keys,
+            dir_cache,
+            dir_center_base,
+            dir_stale_grace_secs,
+            dir_refresh_secs,
+            dir_enabled,
+            local_enabled,
+            local_listen: format!("{local_host}:{local_port}"),
+            local_cert,
+            local_key,
+            local_token_env,
+            local_token,
+            local_warn_days,
+            sat_max_connections,
+            ca_file,
         })
         // 冷启动预算的「省略时取默认值」不在这里做：Engine::cold_budget() 与报告帧各自都有
         // 那一句 fallback，两处都填 0 反而是今天的语义（引擎侧对「不在显存里」的模型才用默认值）。
@@ -1995,6 +2353,204 @@ mod tests {
             base_dirs_from("windows", &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]));
         assert_eq!(src, "cwd");
         assert!(fb);
+    }
+
+    /// 本机直连入口（需求 1/9）：默认必须钉在 `127.0.0.1:19191`，
+    /// 但测试/多实例要能换端口 —— 两条都得测，缺一条就会把「默认」和「可覆盖」
+    /// 其中一个悄悄改掉。
+    #[test]
+    fn local_entry_defaults_to_19191_and_is_overridable() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("stubd-local-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+        let p = file.to_str().unwrap().to_string();
+
+        let cfg = super::Config::resolve(&super::Cli::parse_from(["stubd", "--config", &p]))
+            .expect("默认配置应能解析");
+        assert_eq!(cfg.local_listen, super::DEFAULT_LOCAL_LISTEN);
+        assert_eq!(cfg.local_listen, "127.0.0.1:19191", "对外端口口径就是 19191");
+        assert!(cfg.local_enabled, "默认开本机入口：桩的主用途是自用");
+        assert_eq!(cfg.sat_max_connections, super::DEFAULT_SAT_MAX_CONNECTIONS);
+        assert!(cfg.ca_file.is_none(), "默认不追加任何私有根");
+        // 证书默认落状态目录，而不是仓库里某个固定文件（打包/多实例都靠这个）
+        assert!(cfg.local_cert.ends_with("local-tls/leaf.crt"), "{}", cfg.local_cert);
+        assert!(cfg.local_key.ends_with("local-tls/leaf.key"), "{}", cfg.local_key);
+
+        // 覆盖：冒烟测试用临时端口，默认值本身不动
+        let cfg2 = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--local-listen",
+            "127.0.0.1:19401",
+        ]))
+        .expect("--local-listen 应能覆盖默认端口");
+        assert_eq!(cfg2.local_listen, "127.0.0.1:19401");
+
+        // 文件里的值也要生效（装成服务时没人敲命令行）
+        let file2 = dir.join("config2.toml");
+        std::fs::write(
+            &file2,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\nengine_base = \"http://127.0.0.1:11434\"\nlocal_listen = \"127.0.0.1:19502\"\nsat_max_connections = 2\nca_file = \"/etc/ssl/certs/ca-certificates.crt\"\n",
+        )
+        .expect("写第二份配置");
+        let p2 = file2.to_str().unwrap().to_string();
+        let cfg3 = super::Config::resolve(&super::Cli::parse_from(["stubd", "--config", &p2]))
+            .expect("文件里的 local_listen/sat_max_connections 应能解析");
+        assert_eq!(cfg3.local_listen, "127.0.0.1:19502");
+        assert_eq!(cfg3.sat_max_connections, 2);
+        assert_eq!(
+            cfg3.ca_file,
+            Some(std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt"))
+        );
+        // CLI 压过文件（同一台机器上临时改一次不必动配置）
+        let cfg4 = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p2,
+            "--local-listen",
+            "127.0.0.1:19603",
+            "--sat-max-connections",
+            "1",
+        ]))
+        .expect("CLI 应能压过文件");
+        assert_eq!(cfg4.local_listen, "127.0.0.1:19603");
+        assert_eq!(cfg4.sat_max_connections, 1, "1 = 退回「只连一台」的旧行为");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本机入口的三类配置错误必须**响**，不能被默认值悄悄吞掉：
+    /// 拼错的 listen、绑全网段却没令牌、越界的隧道数。
+    #[test]
+    fn local_entry_rejects_dangerous_or_broken_settings() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("stubd-local-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+        let p = file.to_str().unwrap().to_string();
+
+        // 1) 不是 host:port：以前这种会被默默当默认值，绑到没人预期的端口上
+        let e = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--local-listen",
+            "19191",
+        ]))
+        .err()
+        .expect("`19191` 不是 host:port，必须报错");
+        assert!(e.to_string().contains("host:port"), "错误要说清缺什么：{e}");
+
+        // 2) 绑到非回环却没令牌：同网段谁都能花这台机器的引擎，不能「先开着再说」。
+        //    token_env 指到一个必然不存在的变量名，避免被本机环境变量碰巧喂到。
+        let e2 = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--local-listen",
+            "0.0.0.0:19191",
+            "--local-token-env",
+            "STUB_LOCAL_TOKEN_DEFINITELY_UNSET_IN_TEST",
+        ]))
+        .err()
+        .expect("绑 0.0.0.0 且无令牌必须拒绝启动");
+        assert!(e2.to_string().contains("令牌"), "错误要指向缺令牌：{e2}");
+
+        // 3) 显式关掉本机入口：绑全网段就不是问题（纯供给节点）
+        let cfg = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--no-local",
+            "--local-listen",
+            "0.0.0.0:19191",
+        ]))
+        .expect("--no-local 时不该再要求令牌");
+        assert!(!cfg.local_enabled);
+
+        // 4) 隧道数越界：钳到 1..=8，而不是让配置里手抖的 99 真的去连 99 台
+        let cfg2 = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--sat-max-connections",
+            "99",
+        ]))
+        .expect("越界的 --sat-max-connections 应被钳住而不是报错");
+        assert_eq!(cfg2.sat_max_connections, super::MAX_SAT_CONNECTIONS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ca_file`（需求 8）：追加信任根这件事容不得拼错路径 —— 相对路径与不存在的
+    /// 文件都必须当场报错，不能启动后「连不上卫星」再让人猜。
+    #[test]
+    fn ca_file_must_be_absolute_and_exist() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("stubd-ca-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"0123456789abcdef0123\"\naccount = \"t\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+        let p = file.to_str().unwrap().to_string();
+
+        let e = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--ca-file",
+            "ca.pem",
+        ]))
+        .err()
+        .expect("相对路径必须报错");
+        assert!(e.to_string().contains("绝对路径"), "错误要说清要绝对路径：{e}");
+
+        let missing = dir.join("nope.pem");
+        let e2 = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--ca-file",
+            missing.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("不存在的 ca_file 必须报错");
+        assert!(e2.to_string().contains("不存在"), "错误要说清文件不存在：{e2}");
+
+        let real = dir.join("ca.pem");
+        std::fs::write(&real, "-----BEGIN CERTIFICATE-----\nxxxx\n-----END CERTIFICATE-----\n")
+            .expect("写假 CA");
+        let cfg = super::Config::resolve(&super::Cli::parse_from([
+            "stubd",
+            "--config",
+            &p,
+            "--ca-file",
+            real.to_str().unwrap(),
+        ]))
+        .expect("存在的绝对路径应能解析");
+        assert_eq!(cfg.ca_file, Some(real.clone()));
+
+        // 配了的键不该被当成拼错（否则每次加功能都要顺手补 KNOWN_KEYS）
+        let text = format!("link_secret = \"0123456789abcdef0123\"\nlocal_listen = \"127.0.0.1:19191\"\nlocal_cert = \"/x/y\"\nlocal_key = \"/x/z\"\nlocal_token_env = \"T\"\nlocal_warn_days = 30\nsat_max_connections = 3\nca_file = \"{}\"\n", real.display());
+        assert!(
+            super::unknown_keys(&text, true).is_empty(),
+            "本机入口/CA 这些键必须都在 KNOWN_KEYS 里：{:?}",
+            super::unknown_keys(&text, true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 装包/排障的人只会去读 --help。帮助里必须自己讲清楚：配置文件按什么顺序找、

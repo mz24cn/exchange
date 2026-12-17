@@ -16,6 +16,9 @@ pub const T_RESP_BODY: &str = "resp_body";
 pub const T_RESP_END: &str = "resp_end";
 pub const T_CANCEL: &str = "cancel";
 pub const T_ERR: &str = "err";
+/// 卫星/中心要退役这条隧道时发的帧（需求 4：排空要通知已连上的桩）。
+/// 与 `satnet-rs/crates/satnet-stun/src/frames.rs` 的 `T_DRAIN` 同名同义。
+pub const T_DRAIN: &str = "drain";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -73,6 +76,11 @@ pub struct Capacity {
     pub free_vram_mb: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state: String,
+    /// 一路真实引擎一个 scope（与 `satnet-stun::Capacity::scope_id` 同名同义）。
+    /// 桩在一台机器上接多颗卫星时，同一个 scope 的 `active` 是**整机**在途，
+    /// 不是每颗卫星各算各的——否则并发 1 的引擎会被各卫星各自超卖。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -121,6 +129,33 @@ pub struct Frame {
     pub err_code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+
+    // hello_ack（卫星上多出来的两个字段，中心不发也没关系）
+    #[serde(default)]
+    pub sat_id: Option<String>,
+    #[serde(default)]
+    pub dir_epoch: Option<i64>,
+
+    // drain：对端要退役这条隧道。grace_ms = 允许把在途请求跑完的窗口。
+    #[serde(default)]
+    pub grace_ms: Option<i64>,
+    /// 对端顺手给的候选列表。**只当提示**：拨号依据只能是中心签名的目录，
+    /// 否则一颗被攻陷的卫星就能把所有桩引到攻击者的机器上。
+    #[serde(default)]
+    pub candidates: Option<Vec<SatCandidate>>,
+}
+
+/// `drain.candidates` 里的一条（与 `satnet-stun` 的 `SatCandidate` 同形）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SatCandidate {
+    #[serde(default)]
+    pub sat_id: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub weight: i64,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 fn is_zero(v: &i64) -> bool {

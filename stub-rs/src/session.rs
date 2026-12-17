@@ -1,6 +1,7 @@
 // 一次 req 的生命周期：解码 → 校验 → 并发闸门 → 引擎执行 → resp_head/resp_body/resp_end。
 // 所有出站帧投递到 writer 任务的 mpsc（单写者），seq 在每个会话内单调递增。
 use crate::engine::{Engine, ExecEvent, ExecOutcome, ExecRequest};
+use crate::enginepool::{self, Capacity, Pool, ScopeId};
 use crate::frames::*;
 use crate::modelname::{self, Policy};
 use base64::Engine as _;
@@ -8,19 +9,24 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 pub struct Sessions {
     engine: Engine,
-    sem: Arc<Semaphore>,
+    /// **引擎级**并发闸（进程内共享，按 scope 记账）：本地直连与所有卫星隧道
+    /// 共用同一份名额。见 `enginepool` 模块头的说明。
+    pool: Pool,
+    scope: ScopeId,
+    /// 这条连接的标识（`local` / `tunnel:<sat_id>`），出现在占用者列表里，
+    /// 让「这一格被谁占着」在现场看得出来。
+    source: String,
     chunk_limit: usize,
     ledger_path: String,
     engine_timeout_ms: u64,
     active: Arc<Mutex<HashMap<String, AbortHandle>>>,
-    active_count: Arc<AtomicUsize>,
     pub max_concurrency: usize,
     /// 模型 → 已披露的冷启动预算（ms）。冷启动不是故障：硬超时要在 engine_timeout_ms
     /// 之上再给这么多，否则「闲时卸载换显存」的节点第一次用就会被自己掐死。
@@ -79,14 +85,12 @@ impl Drop for InterruptLedger {
 }
 
 struct ActiveGuard {
-    count: Arc<AtomicUsize>,
     map: Arc<Mutex<HashMap<String, AbortHandle>>>,
     sid: String,
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::Relaxed);
         if let Ok(mut m) = self.map.lock() {
             m.remove(&self.sid);
         }
@@ -100,21 +104,28 @@ fn to_hex(b: &[u8]) -> String {
 impl Sessions {
     pub fn new(
         engine: Engine,
+        pool: Pool,
         max_concurrency: usize,
         chunk_limit: usize,
         ledger_path: String,
         engine_timeout_ms: u64,
         naming: Policy,
+        source: &str,
     ) -> Self {
+        let max = max_concurrency.max(1);
+        let scope = enginepool::scope_id(engine.name(), engine.base());
+        // 登记到引擎级闸：同一 scope 的多个调用方取较小者，不相加。
+        let effective = pool.configure(&scope, max);
         Sessions {
             engine,
-            sem: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            pool,
+            scope,
+            source: source.to_string(),
             chunk_limit: chunk_limit.clamp(1024, 64 * 1024),
             ledger_path,
             engine_timeout_ms: engine_timeout_ms.clamp(1_000, 3_600_000),
             active: Arc::new(Mutex::new(HashMap::new())),
-            active_count: Arc::new(AtomicUsize::new(0)),
-            max_concurrency: max_concurrency.max(1),
+            max_concurrency: effective,
             cold_ms: Arc::new(Mutex::new(HashMap::new())),
             naming,
         }
@@ -179,8 +190,20 @@ impl Sessions {
             .max(0) as u64
     }
 
+    /// 本机这一路引擎**当前在跑几笔**：跨所有卫星隧道 + 本地直连入口。
+    /// 上报帧里的 active 必须来自这里，不能是「这条连接自己数到的」。
     pub fn active(&self) -> usize {
-        self.active_count.load(Ordering::Relaxed)
+        self.capacity().active
+    }
+
+    /// 与准入判断同一把锁的容量快照：`max/active` 不可能互相矛盾。
+    pub fn capacity(&self) -> Capacity {
+        self.pool.capacity(&self.scope)
+    }
+
+    /// 并发闸的记账键（一路真实引擎一个）。
+    pub fn scope(&self) -> &str {
+        &self.scope
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -227,10 +250,31 @@ impl Sessions {
         );
     }
 
+    /// 连接结束：中止这条连接上仍在途的请求，名额当场回到引擎级池。
+    ///
+    /// 为什么必须做：隧道断了而生成还在跑，这一笔**已经没有接收方**，却仍然占着
+    /// `max_concurrency` 的一格。后果不是浪费算力，而是这台机器对外一直 `busy`，
+    /// 需求 6 的「恢复后可接单」变成「永远接不了单」。
+    pub fn close_all(&self, reason: &str) -> usize {
+        let tasks: Vec<AbortHandle> = match self.active.lock() {
+            Ok(mut m) => m.drain().map(|(_, h)| h).collect(),
+            Err(e) => e.into_inner().drain().map(|(_, h)| h).collect(),
+        };
+        let n = tasks.len();
+        for h in tasks {
+            h.abort();
+        }
+        if n > 0 {
+            eprintln!(
+                "[stubd] {}：中止 {n} 个在途请求（sid 在客户端已不可达，名额交回引擎池）",
+                reason
+            );
+        }
+        n
+    }
+
     async fn run(self: Arc<Self>, sid: String, tx: mpsc::UnboundedSender<Value>, f: Frame) {
-        self.active_count.fetch_add(1, Ordering::Relaxed);
         let _guard = ActiveGuard {
-            count: Arc::clone(&self.active_count),
             map: Arc::clone(&self.active),
             sid: sid.clone(),
         };
@@ -294,10 +338,15 @@ impl Sessions {
             }
         };
 
-        let permit = match self.sem.clone().try_acquire_owned() {
+        // 引擎级闸（进程内按 scope 记账）：本地直连与所有卫星隧道共用名额。
+        // 拿不到就**当场**回 429 —— 让卫星换节点，而不是让请求挂到超时。
+        let permit = match self
+            .pool
+            .try_admit(&self.scope, self.max_concurrency, &self.source)
+        {
             Ok(p) => p,
-            Err(_) => {
-                self.send_err(&tx, &sid, 429, "satnet_busy", "stub concurrency limit reached");
+            Err(r) => {
+                self.send_err(&tx, &sid, 429, r.code, &r.message);
                 return;
             }
         };
@@ -629,17 +678,23 @@ mod tests {
     use crate::engine::Disclosure;
 
     fn sessions(naming: Policy) -> Sessions {
+        sessions_with_pool(Pool::new(), naming)
+    }
+
+    fn sessions_with_pool(pool: Pool, naming: Policy) -> Sessions {
         Sessions::new(
             Engine::OpenAI(crate::engine::openai::OpenAI {
                 base: "http://127.0.0.1:1/v1".to_string(),
                 disclosure: Disclosure::default(),
                 api_key: String::new(),
             }),
+            pool,
             1,
             4096,
             "/tmp/stubd-session-test-ledger.jsonl".to_string(),
             1_000,
             naming,
+            "tunnel:sat-test",
         )
     }
 

@@ -749,6 +749,7 @@ dependencies = [
  "clap",
  "futures-util",
  "rand",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -1,8 +1,11 @@
 mod config;
 mod engine;
+mod enginepool;
 mod frames;
 mod httpclient;
+mod localapi;
 mod modelname;
+mod satdir;
 mod session;
 mod tls;
 mod version;
@@ -11,14 +14,15 @@ use anyhow::{anyhow, Result};
 use clap::Parser;
 use config::{Cli, Config, DEFAULT_COLD_START_MS};
 use engine::{normalize_openai_base, Disclosure, Engine};
+use enginepool::Pool;
 use frames::*;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use session::Sessions;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -180,28 +184,16 @@ mod tests {
 
     impl FakeEngine {
         async fn start(routes: &[(&'static str, u16, &'static str)]) -> FakeEngine {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("假引擎绑定失败");
-            let addr = listener.local_addr().expect("local_addr");
-            let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-            let routes: Vec<(&'static str, u16, &'static str)> = routes.to_vec();
-            let sink = Arc::clone(&hits);
-            tokio::spawn(async move {
-                loop {
-                    let (mut sock, _) = match listener.accept().await {
-                        Ok(v) => v,
-                        Err(_) => return,
-                    };
-                    let routes = routes.clone();
-                    let sink = Arc::clone(&sink);
-                    tokio::spawn(async move { serve_once(&mut sock, &routes, &sink).await });
-                }
-            });
-            FakeEngine {
-                base: format!("http://{addr}"),
-                hits,
-            }
+            fake_engine(routes, 0).await
+        }
+
+        /// 慢引擎：回答前先睡 `delay_ms`。用来把「引擎真的在跑」这件事钉在测试里——
+        /// 不然「本机占位时卫星被拒」会变成拼手速的 flaky 测试。
+        async fn start_slow(
+            routes: &[(&'static str, u16, &'static str)],
+            delay_ms: u64,
+        ) -> FakeEngine {
+            fake_engine(routes, delay_ms).await
         }
 
         fn bodies(&self, path: &str) -> Vec<String> {
@@ -215,6 +207,36 @@ mod tests {
         }
     }
 
+    async fn fake_engine(routes: &[(&'static str, u16, &'static str)], delay_ms: u64) -> FakeEngine {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("假引擎绑定失败");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let routes: Vec<(&'static str, u16, &'static str)> = routes.to_vec();
+        let sink = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let routes = routes.clone();
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    serve_once(&mut sock, &routes, &sink).await
+                });
+            }
+        });
+        FakeEngine {
+            base: format!("http://{addr}"),
+            hits,
+        }
+    }
+
     fn openai_engine(base: String) -> Engine {
         Engine::OpenAI(engine::openai::OpenAI {
             base,
@@ -224,14 +246,39 @@ mod tests {
     }
 
     fn sessions_for(engine: &Engine, naming: modelname::Policy) -> Arc<Sessions> {
+        sessions_with(engine, naming, Pool::default(), "test", 2)
+    }
+
+    /// 同一个引擎、同一个池、不同 caller：这正是「本机直连口 + 卫星隧道共用一道闸」的骨架。
+    fn sessions_with(
+        engine: &Engine,
+        naming: modelname::Policy,
+        pool: Pool,
+        source: &str,
+        max: usize,
+    ) -> Arc<Sessions> {
         Arc::new(Sessions::new(
             engine.clone(),
-            2,
+            pool,
+            max,
             32 * 1024,
             "/tmp/stubd-modelname-test-ledger.jsonl".to_string(),
             20_000,
             naming,
+            source,
         ))
+    }
+
+    /// 一条最简 POST req 帧（引擎侧只要求 model/messages 能过校验）。
+    fn req(sid: &str) -> Frame {
+        Frame {
+            t: T_REQ.to_string(),
+            sid: Some(sid.to_string()),
+            method: Some("POST".to_string()),
+            path: Some("/v1/chat/completions".to_string()),
+            b64: Some(B64.encode(br#"{"model":"m","messages":[{"role":"user","content":"x"}]}"#)),
+            ..Frame::default()
+        }
     }
 
     /// 单条 req 的回程帧，收 resp_head/resp_body/resp_end。
@@ -255,6 +302,142 @@ mod tests {
             .expect("没有 resp_body 帧");
         let text = String::from_utf8_lossy(&B64.decode(raw).expect("b64")).into_owned();
         serde_json::from_str(&text).expect("resp_body 不是 JSON")
+    }
+
+    /// 需求 1 + 需求 2 的交界，用假引擎（capacity=1）钉死：
+    /// **本机直连口在跑的时候，已经连上的卫星隧道一律派不进来**，
+    /// 而且拒得说出原因（谁占着这一格）。本机跑完后卫星立刻能接单。
+    #[tokio::test]
+    async fn a_running_local_request_blocks_every_connected_satellite() {
+        let fake =
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 250).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let pool = Pool::default();
+        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
+        let sat_a =
+            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
+        let sat_b =
+            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-b", 1);
+        // 三条连接说的是同一个引擎：scope 必须同一个，否则「共用名额」是假话
+        assert_eq!(local.scope(), sat_a.scope());
+        assert_eq!(local.scope(), sat_b.scope());
+
+        let (ltx, mut lrx) = mpsc::unbounded_channel::<Value>();
+        local.start(ltx.clone(), req("local-1"));
+        let mut holding = false;
+        for _ in 0..200 {
+            if local.active() == 1 {
+                holding = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(holding, "本机这一笔没占上引擎名额（后面全部断言无意义）");
+
+        for (sat, name) in [(&sat_a, "sat-a"), (&sat_b, "sat-b")] {
+            let (stx, mut srx) = mpsc::unbounded_channel::<Value>();
+            sat.start(stx.clone(), req(&format!("{name}-1")));
+            let frames = drain(&mut srx).await;
+            assert_eq!(
+                frames[0]["status"], 429,
+                "{name} 在本机占用期间拿到了派发：{frames:?}"
+            );
+            assert_eq!(frames[0]["t"], T_RESP_HEAD);
+            let end = frames.last().expect("要有 resp_end");
+            assert_eq!(end["err_code"], "satnet_busy", "{name}：{frames:?}");
+        }
+        assert!(
+            pool.capacity(local.scope()).peak <= 1,
+            "引擎被超卖了：{:?}",
+            pool.capacity(local.scope())
+        );
+        let gate = pool.capacity(local.scope());
+        assert_eq!(gate.admitted, 1, "只有本机那一笔过了闸：{gate:?}");
+        assert_eq!(gate.rejected, 2, "两条隧道的两笔都得被拒：{gate:?}");
+
+        // 恢复：本机跑完，名额回到池里，卫星马上能接单（需求 6「恢复后可接单」）
+        let local_frames = drain(&mut lrx).await;
+        assert_eq!(local_frames[0]["status"], 200, "本机这一笔本身要成：{local_frames:?}");
+        // 引擎侧真的只接到了本机那一笔：卫星那两笔被拒在闸上，压根没落到引擎
+        assert_eq!(fake.bodies("/v1/chat/completions").len(), 1);
+        let (stx, mut srx) = mpsc::unbounded_channel::<Value>();
+        sat_a.start(stx.clone(), req("sat-a-after"));
+        let frames = drain(&mut srx).await;
+        assert_eq!(frames[0]["status"], 200, "恢复后卫星仍被拒：{frames:?}");
+        assert_eq!(fake.bodies("/v1/chat/completions").len(), 2);
+        assert!(pool.capacity(local.scope()).peak <= 1);
+    }
+
+    /// 状态上报竞态的桩侧版本：本机 + 两条隧道同时开火，max=1。
+    /// 结论只看两件事——引擎侧同时在跑的那笔不超过 1，且每一笔都有下落。
+    #[tokio::test]
+    async fn racing_callers_never_oversell_a_capacity_one_engine() {
+        let fake =
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 120).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let pool = Pool::default();
+        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
+        let sat_a =
+            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
+        let sat_b =
+            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-b", 1);
+
+        // 同一瞬间 9 笔：3 个 caller 各 3 笔
+        let mut rxs = Vec::new();
+        for (n, sessions) in [(0usize, &local), (1, &sat_a), (2, &sat_b)] {
+            for k in 0..3 {
+                let (tx, rx) = mpsc::unbounded_channel::<Value>();
+                sessions.start(tx, req(&format!("race-{n}-{k}")));
+                rxs.push(rx);
+            }
+        }
+        let mut ok = 0usize;
+        let mut busy = 0usize;
+        for mut rx in rxs {
+            let frames = drain(&mut rx).await;
+            match frames.last().and_then(|f| f["err_code"].as_str()) {
+                Some("satnet_busy") => busy += 1,
+                _ => ok += 1,
+            }
+        }
+        let c = pool.capacity(local.scope());
+        assert_eq!(ok + busy, 9, "每一笔都要有下落：{c:?}");
+        assert!(c.peak <= 1, "capacity=1 的引擎峰值到了 {}：超卖", c.peak);
+        assert_eq!(c.active, 0, "跑完后名额必须全部归还");
+        assert_eq!(ok as u64, c.admitted, "成功笔数与池的准入计数必须一致");
+        assert_eq!(c.admitted + c.rejected, 9);
+    }
+
+    /// 隧道断了：在途请求没有接收方，名额必须当场回到池里，
+    /// 否则这台机器对外永远 busy（需求 6 的「恢复后可接单」变成永远接不了单）。
+    #[tokio::test]
+    async fn tunnel_close_returns_in_flight_permits_to_the_pool() {
+        let fake =
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 600).await;
+        let engine = openai_engine(format!("{}/v1", fake.base));
+        let pool = Pool::default();
+        let sat = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
+
+        let (tx, _rx) = mpsc::unbounded_channel::<Value>();
+        sat.start(tx.clone(), req("in-flight-1"));
+        let mut holding = false;
+        for _ in 0..200 {
+            if sat.active() == 1 {
+                holding = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(holding, "在途请求没占上位");
+
+        assert_eq!(sat.close_all("tunnel_closed"), 1, "在途那一笔必须被中止");
+        // 名额当场可用（不等引擎那侧的 600ms 跑完）
+        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
+        let (ltx, mut lrx) = mpsc::unbounded_channel::<Value>();
+        local.start(ltx.clone(), req("local-after"));
+        let frames = drain(&mut lrx).await;
+        assert_eq!(frames[0]["status"], 200, "隧道断开后名额没还回来：{frames:?}");
+        assert!(pool.capacity(local.scope()).peak <= 1);
     }
 
     /// 用户实跑的那台机器：llama-server 用 `-m /root/models/UI-Venus-2-9B-Q6_K_L.gguf`
@@ -563,6 +746,112 @@ mod tests {
             "改过名：带引擎原串的确定性摘要，中心靠它接上旧登记名字上的供应选择"
         );
     }
+
+    /// 需求 6 的调度层版本：**排空迁移期间必须先有 B 再关 A**。
+    /// 桩只有 `sat_max_connections` 个槽位，A 排空时还占着一个（在途要跑完）；
+    /// 如果不给迁移让出临时名额，B 只能等 A 关掉才建得起来 —— 那几秒消费端拿到的是失败。
+    /// 宽限期到点时，「有没有在途」决定关不关；轮次上限决定能延几次。
+    #[test]
+    fn drain_grace_extends_only_while_requests_are_in_flight() {
+        let now = Instant::now();
+        let due = now; // 正好到点
+        assert!(
+            matches!(drain_step(now, due, 3, 0), DrainStep::Hold { round: 1 }),
+            "还有 3 个在途就必须再等一轮，不能直接关"
+        );
+        // 延长到上限为止。
+        assert!(matches!(drain_step(now, due, 1, 1), DrainStep::Hold { round: 2 }));
+        assert!(
+            matches!(drain_step(now, due, 1, 2), DrainStep::Close),
+            "延长到上限后必须关，否则一个卡死的请求就能把隧道永远占着"
+        );
+        // 没有在途就立刻关：B 已经建好了，A 多留一秒只是让中心误判它还在服务。
+        assert!(matches!(drain_step(now, due, 0, 0), DrainStep::Close));
+        // 还没到点：不许提前关，也不许白烧一轮。
+        assert!(
+            matches!(
+                drain_step(now, now + std::time::Duration::from_secs(5), 2, 2),
+                DrainStep::Hold { round: 2 }
+            ),
+            "宽限期没到就不该消耗轮次"
+        );
+    }
+
+    #[test]
+    fn a_draining_tunnel_leaves_its_slot_for_the_replacement() {
+        let targets: Vec<(String, String)> = vec![
+            ("sat-a".into(), "wss://127.0.0.1:1/satnet/tunnel".into()),
+            ("sat-b".into(), "wss://127.0.0.1:2/satnet/tunnel".into()),
+        ];
+        let now = Instant::now();
+        let retry: HashMap<String, Instant> = HashMap::new();
+        // A 还在（排空窗口里刻意不断开），want=1：不放宽就没有 B 的位置
+        let mut live: HashMap<String, Instant> = HashMap::new();
+        live.insert("sat-a".into(), now);
+        assert!(
+            tunnel_slots(&targets, &live, &retry, 1, 0, now).is_empty(),
+            "满槽时不该再拨 —— 否则 sat_max_connections 就是个装饰"
+        );
+        let picked = tunnel_slots(&targets, &live, &retry, 1, 1, now);
+        assert_eq!(picked.len(), 1, "迁移期必须补出一条：{picked:?}");
+        assert_eq!(picked[0].0, "sat-b");
+    }
+
+    /// 同一条规则的边界：临时名额只给「正在迁移」的那些，不能变成无限扇出。
+    #[test]
+    fn migration_headroom_does_not_become_a_dial_flood() {
+        let targets: Vec<(String, String)> = (1..=6)
+            .map(|i| (format!("sat-{i}"), format!("wss://127.0.0.1:{i}/satnet/tunnel")))
+            .collect();
+        let now = Instant::now();
+        let retry: HashMap<String, Instant> = HashMap::new();
+        let mut live: HashMap<String, Instant> = HashMap::new();
+        live.insert("sat-1".into(), now); // 正在排空的那条
+        let picked = tunnel_slots(&targets, &live, &retry, 2, 1, now);
+        assert_eq!(picked.len(), 2, "want=2 + 迁移 1 = 上限 3，已占 1：{picked:?}");
+        // 已经在连的不会被重复拨
+        assert!(!picked.iter().any(|(l, _)| l == "sat-1"), "{picked:?}");
+
+        // 没有迁移时，同一个集合只能拨到 want 条
+        let plain = tunnel_slots(&targets, &live, &retry, 2, 0, now);
+        assert_eq!(plain.len(), 1, "不迁移就该只补到 want：{plain:?}");
+    }
+
+    /// 反复连不上的候选要退避，不能把 supervisor 拖成忙等；
+    /// 但退避不能挡住「目录刚换上来的一台」——那条路径靠的是下一轮 targets。
+    #[test]
+    fn a_backing_off_candidate_is_skipped_not_removed() {
+        let targets: Vec<(String, String)> = vec![
+            ("bad".into(), "wss://127.0.0.1:1/satnet/tunnel".into()),
+            ("good".into(), "wss://127.0.0.1:2/satnet/tunnel".into()),
+        ];
+        let now = Instant::now();
+        let live: HashMap<String, Instant> = HashMap::new();
+        let mut retry: HashMap<String, Instant> = HashMap::new();
+        retry.insert("bad".into(), now + std::time::Duration::from_secs(9));
+        let picked = tunnel_slots(&targets, &live, &retry, 2, 0, now);
+        assert_eq!(picked.len(), 1, "{picked:?}");
+        assert_eq!(picked[0].0, "good");
+
+        // 退避到期后同一台又能被拨：不能把它永久拉黑
+        let later = now + std::time::Duration::from_secs(10);
+        let picked2 = tunnel_slots(&targets, &live, &retry, 2, 0, later);
+        assert!(picked2.iter().any(|(l, _)| l == "bad"), "{picked2:?}");
+    }
+
+    /// 退避递增但封顶：坏候选不能把重试间隔推到没人愿意等的长度。
+    #[test]
+    fn retry_backoff_grows_but_stays_bounded() {
+        let mut retry: HashMap<String, Instant> = HashMap::new();
+        let mut prev = 0;
+        for round in 0..8 {
+            let step = backoff_for(&mut retry, "sat-bad");
+            assert!(step >= 2, "第 {round} 轮退避 {step}：太短就是在忙等");
+            assert!(step <= 30, "第 {round} 轮退避 {step}：超过 30s 会错过目录换新的卫星");
+            assert!(step >= prev, "退避必须单调不减：{prev} -> {step}");
+            prev = step;
+        }
+    }
 }
 
 /// provider 侧的目录策略（`--model-allow` / `--model-deny` / `--model-alias`）。
@@ -586,6 +875,309 @@ fn naming(cfg: &Config, e: &config::EngineSpec) -> modelname::Policy {
     modelname::Policy::new(allow, deny, cfg.model_alias.clone())
 }
 
+// ---- 中心签名目录：运行期视图 + 刷新循环（需求 2「卫星列表从中心取或本地缓存」）----
+
+/// 只装**已经验签通过**的目录。`satdir::Accepted` 只能由 `satdir::accept` 产出，
+/// 所以「这个槽里有东西」本身就等价于「签名/iss/aud/epoch/exp 全过过」。
+#[derive(Default)]
+struct DirSlot {
+    cur: std::sync::RwLock<Option<satdir::Accepted>>,
+    last_error: std::sync::Mutex<String>,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl DirSlot {
+    fn snapshot(&self) -> Option<satdir::Accepted> {
+        // 中毒（某个 panic 持有过写锁）不该让桩失去选路依据：把内容取回来继续判断。
+        self.cur
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set(&self, a: satdir::Accepted) {
+        let epoch = a.payload.epoch;
+        let mut w = self.cur.write().unwrap_or_else(|e| e.into_inner());
+        let prev = w.as_ref().map(|p| p.payload.epoch).unwrap_or(0);
+        *w = Some(a);
+        if prev != epoch {
+            drop(w);
+            eprintln!("[stubd] 目录更新：epoch {prev} → {epoch}");
+        }
+    }
+
+    /// 当前内存里那份目录是否已经过期到不能用。**过期必须丢**：
+    /// 中心早就可能把某台撤销了，拿一份过期名单继续交 link_secret 比不看名单更危险。
+    fn expire_if_stale(&self, now: i64, grace: i64) -> bool {
+        let stale = {
+            let r = self.cur.read().unwrap_or_else(|e| e.into_inner());
+            match r.as_ref() {
+                None => false,
+                Some(a) => now > a.payload.expires_at + grace,
+            }
+        };
+        if stale {
+            *self.cur.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        stale
+    }
+
+    fn epoch(&self) -> i64 {
+        self.snapshot().map(|a| a.payload.epoch).unwrap_or(0)
+    }
+
+    fn note_error(&self, e: &str) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = e.to_string();
+    }
+
+    fn last_error(&self) -> String {
+        self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// 一轮刷新：先问中心，中心不可达再退到本地缓存（缓存同样必须验签 + 过 epoch/exp）。
+/// 失败时只可能**丢掉过期视图**，绝不会写入未验签的内容。
+async fn dir_refresh_once(
+    cfg: &Config,
+    keys: &satdir::TrustKeys,
+    slot: &DirSlot,
+) -> Result<satdir::Accepted, String> {
+    let now = unix_now();
+    // epoch 水位取「磁盘」与「内存」的较大者：文件被回滚（或者换了台机器 copy 缓存）
+    // 都不该让桩重新接受一份旧目录。
+    let disk = satdir::load_epoch(&cfg.dir_cache);
+    let floor = satdir::DirState {
+        accepted_epoch: disk.accepted_epoch.max(slot.epoch()),
+        accepted_at: 1,
+    };
+    match satdir::fetch(&cfg.dir_center_base, &cfg.link_secret).await {
+        Ok(raw) => match satdir::accept(
+            &raw,
+            keys,
+            &cfg.dir_cache,
+            now,
+            cfg.dir_stale_grace_secs,
+            floor,
+            "center",
+        ) {
+            Ok(a) => {
+                slot.note_error("");
+                slot.set(a.clone());
+                Ok(a)
+            }
+            // 拒 = 不写盘、不改视图：一份「解得开但签名不对」的东西落到缓存里，
+            // 就成了下次启动时的攻击面。
+            Err(e) => {
+                let msg = format!("中心发来的目录被拒：{e}");
+                slot.note_error(&msg);
+                Err(msg)
+            }
+        },
+        Err(e) => {
+            // 中心不可达：退到缓存 —— 这就是需求 6「拿到列表后缓存并持续连接」那一半。
+            let raw = match std::fs::read_to_string(&cfg.dir_cache) {
+                Ok(s) => s,
+                Err(_) => {
+                    let msg = format!("取目录失败（{e}），也没有本地缓存：只按 center_url 连");
+                    slot.note_error(&msg);
+                    return Err(msg);
+                }
+            };
+            match satdir::accept(
+                &raw,
+                keys,
+                &cfg.dir_cache,
+                now,
+                cfg.dir_stale_grace_secs,
+                floor,
+                "cache",
+            ) {
+                Ok(a) => {
+                    let msg = format!("中心不可达（{e}），改用缓存目录 epoch={}", a.payload.epoch);
+                    slot.note_error(&msg);
+                    slot.set(a.clone());
+                    Err(msg)
+                }
+                Err(e2) => {
+                    let msg = format!("取目录失败（{e}），本地缓存也不被接受（{e2}）");
+                    slot.note_error(&msg);
+                    Err(msg)
+                }
+            }
+        }
+    }
+}
+
+/// 后台刷新。`force` 用于「刚收到 drain，立刻要一份新名单」——不等下一个周期。
+async fn dir_refresh_loop(
+    cfg: Arc<Config>,
+    keys: Arc<satdir::TrustKeys>,
+    slot: Arc<DirSlot>,
+    mut force: mpsc::UnboundedReceiver<()>,
+) {
+    let period = std::time::Duration::from_secs(cfg.dir_refresh_secs.max(10));
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let before = slot.epoch();
+        match dir_refresh_once(&cfg, &keys, &slot).await {
+            Ok(a) => {
+                // 只在**换了名单**时大声说一次（每 10s 刷一屏没人看）。
+                // 这行必须存在：否则运维只能从「已接入 xx」猜桩到底是照中心签的
+                // 名单拨号，还是退回 center_url 死连一台。
+                if before != a.payload.epoch {
+                    log_dir_view(&a);
+                }
+            }
+            Err(e) => eprintln!("[stubd] 目录刷新：{e}"),
+        }
+        if slot.expire_if_stale(unix_now(), cfg.dir_stale_grace_secs) {
+            eprintln!(
+                "[stubd] 目录过期（宽限 {}s 已过）且没拿到新的：清掉选路依据，退回 center_url",
+                cfg.dir_stale_grace_secs
+            );
+        }
+        tokio::select! {
+            _ = tick.tick() => {}
+            Some(()) = force.recv() => {}
+        }
+    }
+}
+
+/// 把「这份名单会变成哪些拨号目标」摊开打出来。拨号列表里只会出现 https/wss 端点，
+/// 权重 <=0（中心让这台停止接新流量）的会被点名跳过 —— 少拨一台时必须能查出原因。
+fn log_dir_view(a: &satdir::Accepted) {
+    let urls: Vec<String> = satdir::ranked(&a.payload)
+        .into_iter()
+        .filter_map(|e| {
+            satdir::tunnel_url(&e.endpoint)
+                .map(|u| format!("{} {} (weight={})", e.sat_id, u, e.weight))
+        })
+        .collect();
+    eprintln!(
+        "[stubd] 目录 epoch={}（源 {}）可拨 {} 条：{}",
+        a.payload.epoch,
+        a.source,
+        urls.len(),
+        if urls.is_empty() {
+            "（没有可拨端点，退回 center_url）".to_string()
+        } else {
+            urls.join(" | ")
+        }
+    );
+    for (id, why) in satdir::skipped(&a.payload) {
+        eprintln!("[stubd] 目录跳过 {id}：{why}");
+    }
+}
+
+/// 一次拨号的**握手上限**：目录里的候选可能已换 IP、只开明文端口、或被中间设备静默
+/// 丢包。没有这个上限，桩会卡在第一台（TCP 连上了但没人回握手），同一轮里后面的候选
+/// 永远轮不到 —— 「按中心签的名单换节点」就退化成「死等一台」。
+const DIAL_TIMEOUT_SECS: u64 = 10;
+
+/// 连上了但对端不回 `hello_ack` 的上限：这台可能根本不认识我们（目录里的地址换过服务、
+/// 或对端不是 satnet），不能把桩钉死在这里。
+const HELLO_ACK_TIMEOUT_SECS: u64 = 20;
+
+/// 这一轮要拨的地址：目录里的卫星优先，center_url 兜底。
+/// 目录没启用 / 还没验签成功过时，列表就只有 center_url —— 与 0.1.10 行为一致。
+fn dial_targets(cfg: &Config, slot: &DirSlot) -> Vec<(String, String)> {
+    match slot.snapshot() {
+        Some(a) => a.dial_urls(&cfg.center_url),
+        None => vec![("center".to_string(), cfg.center_url.clone())],
+    }
+}
+
+/// 拨一条隧道。TLS **自己握**（`tokio-rustls` + `httpclient::tls_config()`），
+/// 不交给 tokio-tungstenite 的默认 connector：那份只认 webpki 内置根，自建 CA
+/// （长期证书路线，需求 8）就连不上，而 0.24 里自定义 connector 还不是公开 API。
+///
+/// 这里没有任何「跳过校验」的口子：验链 + 验主机名（SNI），失败就把 rustls 的原因
+/// 原样抛出去（`tls_help` 只加解释，不放宽任何一步）。`ws://` 只可能来自配置里的
+/// `center_url`（本机/内网调试），目录里下发的明文端点在 `satdir` 那侧就被拒了。
+async fn ws_dial(
+    url: &str,
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+) -> Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    use tokio_tungstenite::MaybeTlsStream;
+    let parsed = url::Url::parse(url).map_err(|e| anyhow!("bad tunnel url {url}: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("隧道 url 没有主机名: {url}"))?;
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "wss" { 443 } else { 80 });
+    let stream = match parsed.scheme() {
+        "wss" => {
+            let tcp = tokio::net::TcpStream::connect((host, port))
+                .await
+                .map_err(|e| anyhow!("连 {host}:{port} 失败: {e}"))?;
+            // 主机名不合法（例如裸 IP 想走 SNI）时直接失败：那是证书该带 IP SAN 的
+            // 问题，不是「跳过主机名校验」的理由。
+            let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
+                anyhow!(
+                    "隧道主机名 `{host}` 不能做 SNI：\
+                     对端证书要用 IP 访问就得带 IP SAN（见 scripts/gen-satellite-cert.sh）"
+                )
+            })?;
+            let tls = tokio_rustls::TlsConnector::from(httpclient::tls_config())
+                .connect(name, tcp)
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "与 {host}:{port} 建立 TLS 失败：{e}\n  {}",
+                        httpclient::tls_help(&e)
+                    )
+                })?;
+            MaybeTlsStream::Rustls(tls)
+        }
+        "ws" => {
+            let tcp = tokio::net::TcpStream::connect((host, port))
+                .await
+                .map_err(|e| anyhow!("连 {host}:{port} 失败: {e}"))?;
+            MaybeTlsStream::Plain(tcp)
+        }
+        other => {
+            return Err(anyhow!(
+                "隧道 scheme `{other}` 不支持：只拨 ws/wss\
+                 （目录里的明文端点在验签那步就该被拒）"
+            ))
+        }
+    };
+    tokio_tungstenite::client_async_with_config(req, stream, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("与隧道 {url} 完成 WS 握手失败: {e}"))
+}
+
+/// 打一份已验签目录的选路视图。卫星地址不是秘密（它就是给别人连的），
+/// 但 link_secret 一个字都不出现在这里。
+fn print_accepted(a: &satdir::Accepted, center_fallback: &str) {
+    println!(
+        "目录（来源={}）：epoch={} policy_epoch={} issued_at={} expires_at={} entries={}",
+        a.source,
+        a.payload.epoch,
+        a.payload.policy_epoch,
+        a.payload.issued_at,
+        a.payload.expires_at,
+        a.payload.satellites.len()
+    );
+    for (id, url) in a.dial_urls(center_fallback) {
+        println!("  dial {id} {url}");
+    }
+    for (id, why) in satdir::skipped(&a.payload) {
+        println!("  skip {id}: {why}");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // TLS 后端必须在任何 wss 连接之前定下来：没有 provider 时 rustls 是 panic 而不是报错，
@@ -595,6 +1187,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::resolve(&cli)?;
     let (cfg_dir, state_dir, dirs_src, dirs_fallback) = config::base_dirs();
+
+    // 需求 8（长期证书 / 自建 CA 路线）：把私有 CA 根**追加**进进程级信任集。
+    // 必须在任何 TLS 之前注册：httpclient 的 ClientConfig 是 OnceLock，谁先用谁定死，
+    // 之后再 register 就来不及了（那种「时好时坏」最难查）。
+    // 注意这里只加根：链校验、主机名校验照旧，没有任何「跳过校验」的口子。
+    if let Some(p) = &cfg.ca_file {
+        httpclient::register_extra_ca(&p.display().to_string());
+        eprintln!(
+            "[stubd] 已追加信任根 {}（当前可信根共 {} 个，webpki 根仍在；\
+             卫星/中心/引擎的证书仍按链 + 主机名严格校验）",
+            p.display(),
+            httpclient::trust_root_count()
+        );
+    }
 
     // 发布物身份必须先打印：多平台发布后，「装的是哪个包」不能靠猜。
     println!("{}", version::banner());
@@ -621,6 +1227,36 @@ async fn main() -> Result<()> {
             if cfg.node_id.is_empty() { "默认：桩不带 id，中心编号" } else { "兼容 override" }
         );
         println!("center={} engine={} base={}", cfg.center_url, cfg.engine, cfg.engine_base);
+        // 目录这条路是不是真配上了：--print-paths 是安装/升级自检的一等入口，
+        // 「配了公钥但没配缓存」这类事要在这一行看出来，而不是等运行时日志。
+        println!(
+            "dir_enabled={} dir_center_base={} dir_cache={} dir_refresh_secs={} dir_stale_grace_secs={}",
+            cfg.dir_enabled,
+            cfg.dir_center_base,
+            cfg.dir_cache,
+            cfg.dir_refresh_secs,
+            cfg.dir_stale_grace_secs
+        );
+        // 本机直连入口（需求 1/9）：端口/证书/令牌状态要在自检里一眼看到。
+        // 令牌**只报状态不报值** —— 这个输出会被贴进工单。
+        println!(
+            "local_enabled={} local_listen={} local_cert={} local_key={} local_token={} local_warn_days={}",
+            cfg.local_enabled,
+            cfg.local_listen,
+            cfg.local_cert,
+            cfg.local_key,
+            if cfg.local_token.is_empty() { "unset" } else { "set" },
+            cfg.local_warn_days
+        );
+        // 隧道数与追加信任根（需求 2/8）：自建 CA 没配上了还是配错了，这里就该看见。
+        println!(
+            "sat_max_connections={} ca_file={}",
+            cfg.sat_max_connections,
+            cfg.ca_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<未配置：只信 webpki 根>".to_string())
+        );
         // 密钥只报「设了没 / 多长 / 从哪来」，值本身不进这行 —— 这个输出会被贴进工单。
         println!(
             "api_key={} (source={})",
@@ -652,6 +1288,82 @@ async fn main() -> Result<()> {
                 "[stubd] 提示：这一版只有排在最前那路（{}）接进隧道，其余是配好了等按模型分派。",
                 cfg.engines[0].id
             );
+        }
+        return Ok(());
+    }
+    if cli.print_dir {
+        // 离线诊断：目录这条路走不走得通，第一次跑就该看得见 —— 而不是等「卫星名单一条都拿不到」
+        // 时去猜是 kid 写错、中心密钥换了没同步、还是中心根本没开目录签名。
+        println!("{}", version::version_string());
+        println!("config_loaded={}", cfg.config_path);
+        println!(
+            "center={} dir_center_base={}",
+            cfg.center_url, cfg.dir_center_base
+        );
+        println!(
+            "dir_enabled={} dir_cache={} dir_stale_grace_secs={} dir_refresh_secs={}",
+            cfg.dir_enabled, cfg.dir_cache, cfg.dir_stale_grace_secs, cfg.dir_refresh_secs
+        );
+        if !cfg.dir_enabled {
+            println!("（没配 dir_trust_keys：桩不看任何名单，只连 center_url）");
+            return Ok(());
+        }
+        let keys = satdir::TrustKeys::parse(&cfg.dir_trust_keys)?;
+        println!("dir_trust_kids={:?}", keys.kids());
+        let floor = satdir::load_epoch(&cfg.dir_cache);
+        println!(
+            "dir_epoch_floor={} (水位文件 {})",
+            floor.accepted_epoch,
+            format!("{}.epoch", cfg.dir_cache)
+        );
+        let now = unix_now();
+        match satdir::fetch(&cfg.dir_center_base, &cfg.link_secret).await {
+            Ok(raw) => {
+                match satdir::accept(
+                    &raw,
+                    &keys,
+                    &cfg.dir_cache,
+                    now,
+                    cfg.dir_stale_grace_secs,
+                    floor,
+                    "center",
+                ) {
+                    Ok(a) => print_accepted(&a, &cfg.center_url),
+                    // 「中心 200 + 我这侧拒收」是最难查的一种，必须原样说出理由。
+                    Err(e) => println!("中心发来的目录**不被接受**：{e}"),
+                }
+            }
+            Err(e) => println!("取不到目录：{e}"),
+        }
+        match satdir::load_cache(&cfg.dir_cache) {
+            Ok(Some(signed)) => {
+                // 这里刻意用 epoch 地板 0：诊断要回答的是「这份缓存本身还有效吗」，
+                // 不是「比我现在内存里那份新吗」。
+                let st = satdir::DirState::default();
+                match satdir::verify_dir(&signed, &keys, now, cfg.dir_stale_grace_secs, st) {
+                    Ok((p, _)) => {
+                        println!(
+                            "缓存目录可用：epoch={} entries={} expires_at={}",
+                            p.epoch,
+                            p.satellites.len(),
+                            p.expires_at
+                        );
+                        // 缓存视图也要把拨号目标列出来：中心不可达时桩就是照这份拨的，
+                        // 运维查「为什么连到了这台/为什么没连那台」要看的是这里。
+                        print_accepted(
+                            &satdir::Accepted {
+                                payload: p,
+                                source: "cache",
+                                seen_at: now,
+                            },
+                            &cfg.center_url,
+                        );
+                    }
+                    Err(e) => println!("缓存目录不可用：{e}"),
+                }
+            }
+            Ok(None) => println!("缓存目录：还没有（{} 不存在）", cfg.dir_cache),
+            Err(e) => println!("缓存目录读不出来：{e}"),
         }
         return Ok(());
     }
@@ -766,44 +1478,285 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 闸与超时按「这一路」取：第三方网关常按并发/RPM 限流，本机显卡不该跟它共用一个闸。
-    let sessions = Arc::new(Sessions::new(
-        engine.clone(),
-        e0.max_concurrency,
-        cfg.body_chunk_bytes,
-        cfg.ledger_path.clone(),
-        e0.timeout_ms,
-        naming.clone(),
-    ));
-
-    let mut backoff: u64 = 2;
-    loop {
-        match run_tunnel(&cfg, &engine, &sessions).await {
-            Ok(()) => {
-                eprintln!("[stubd] 隧道连接结束，准备重连");
-                backoff = 2;
+    // ---- 中心签名目录：后台刷新 ----
+    // 起不来不影响启动：那时选路列表只有 center_url，行为与 0.1.10 一字不差。
+    let dir_slot = Arc::new(DirSlot::default());
+    let (dir_force_tx, dir_force_rx) = mpsc::unbounded_channel::<()>();
+    let dir_keys: Option<Arc<satdir::TrustKeys>> = if cfg.dir_enabled {
+        match satdir::TrustKeys::parse(&cfg.dir_trust_keys) {
+            Ok(k) => Some(Arc::new(k)),
+            Err(e) => {
+                // resolve 已经解析过一次；走到这里只会是运行期把配置改坏了。
+                // 报出来并按「不消费目录」跑，比带着解不开的白名单「谁都连不上」好查。
+                eprintln!("[stubd] 目录信任公钥不可用，本次不消费目录：{e}");
+                None
             }
-            Err(e) => eprintln!("[stubd] 隧道错误: {e}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(30);
+    } else {
+        None
+    };
+    if let Some(keys) = dir_keys {
+        let cfg2 = Arc::new(cfg.clone());
+        let slot2 = dir_slot.clone();
+        tokio::spawn(async move { dir_refresh_loop(cfg2, keys, slot2, dir_force_rx).await });
+        eprintln!(
+            "[stubd] 目录：中心={} 缓存={} 刷新={}s 过期宽限={}s（只按验签通过的名单连节点）",
+            cfg.dir_center_base, cfg.dir_cache, cfg.dir_refresh_secs, cfg.dir_stale_grace_secs
+        );
+    }
+
+    // ---- 引擎级并发闸（需求 1 与需求 2 的交界处）----
+    // 一路真实引擎一个池：**本机直连口 + 每一条卫星隧道**都从同一个池领名额。
+    // 每台隧道自己有一份 Sessions（各自的 sid→task 取消表），但名额是同一份。
+    let pool = Pool::default();
+
+    // ---- 本机直连入口（需求 1）：https://127.0.0.1:19191 ----
+    // 起不来的处理：报错但**不拖垮供给**——卫星隧道是本节点的主业，本机入口是它
+    // 自己机器上的便利与兜底。原因（端口被占/证书过期/密钥不匹配）会原样打出来。
+    let local = localapi::start(
+        Arc::new(cfg.clone()),
+        engine.clone(),
+        pool.clone(),
+        naming.clone(),
+    )
+    .await;
+    if let Err(e) = local {
+        eprintln!(
+            "[stubd] 本机直连入口起不来：{e}\n  \
+             （卫星隧道照常：这一条只影响本机应用直连与「全部卫星不可用」时的兜底）"
+        );
+    }
+
+    // ---- 多卫星并存 + 排空迁移（需求 2 / 6 / 8）----
+    // 一次最多连 `sat_max_connections` 条隧道，全部按**中心签名目录**选：
+    // 桩侧没有任何硬编码卫星地址，目录里没这台就拨不到这台。
+    //
+    // 为什么要同时连多条：需求 6 的排空要「先把 B 建起来再关 A」。单连接的桩只能
+    // 先断 A 再找 B，中间那几秒这台机器在网络上不存在，消费端拿到的是失败。
+    let want = cfg.sat_max_connections;
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<TunnelEnd>();
+    let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<String>();
+    // label -> 连接建立时间（日志/诊断用）
+    let mut live: HashMap<String, Instant> = HashMap::new();
+    // 每台候选的下一次可重试时间：坏候选不该把 supervisor 拖成忙等
+    let mut retry_at: HashMap<String, Instant> = HashMap::new();
+    // 排空中：A 还连着、B 正在建——此时允许临时多占一个槽位（先建后关）
+    let mut migrating = 0usize;
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let targets = dial_targets(&cfg, &dir_slot);
+        for (label, url) in tunnel_slots(&targets, &live, &retry_at, want, migrating, Instant::now())
+        {
+            live.insert(label.clone(), Instant::now());
+            let cfg = cfg.clone();
+            let engine = engine.clone();
+            let naming = naming.clone();
+            let pool = pool.clone();
+            let dir = dir_slot.clone();
+            let force = dir_force_tx.clone();
+            let done = done_tx.clone();
+            let drain = drain_tx.clone();
+            let label = label.clone();
+            let url = url.clone();
+            tokio::spawn(async move {
+                let err = run_tunnel(
+                    &cfg, &engine, &naming, pool, &label, &url, &dir, &force, &drain,
+                )
+                .await;
+                let _ = done.send(TunnelEnd {
+                    label,
+                    why: err
+                        .as_ref()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default(),
+                    ok: err.is_ok(),
+                });
+            });
+        }
+
+        tokio::select! {
+            Some(end) = done_rx.recv() => {
+                let since = live
+                    .remove(&end.label)
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                if end.ok {
+                    // 措辞被冒烟脚本探针依赖（satnet-rs/scripts/loopback-smoke.sh 认
+                    // 「隧道 … 结束」/「隧道 … 失败」）：改词请同时改探针，别留假故障。
+                    eprintln!("[stubd] 隧道 {} 结束（连了 {since}s，排空/对端关闭）", end.label);
+                    // 排空结束：B 已经建起来的话，这里就是「先建后关」里的那个「后关」
+                    migrating = migrating.saturating_sub(1);
+                    retry_at.insert(end.label.clone(), Instant::now() + std::time::Duration::from_secs(5));
+                } else {
+                    eprintln!("[stubd] 隧道 {} 失败：{}", end.label, end.why);
+                    let back = backoff_for(&mut retry_at, &end.label);
+                    eprintln!(
+                        "[stubd] {}{back}s 后重试 {}",
+                        label_wait_note(&end.label),
+                        end.label
+                    );
+                }
+            }
+            Some(label) = drain_rx.recv() => {
+                // A 说要退役：立刻去建 B，A 留着把在途跑完（需求 6/8）。
+                migrating += 1;
+                eprintln!(
+                    "[stubd] 排空迁移：{label} 仍持有在途请求，先按目录补连候选（当前 {}/{})",
+                    live.len(),
+                    want + migrating
+                );
+            }
+            _ = ticker.tick() => {}
+        }
     }
 }
 
-async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> Result<()> {
-    let mut req = cfg
-        .center_url
-        .as_str()
+/// 这一轮该拨哪几条隧道。抽成纯函数是因为「先建 B 再关 A」这条全靠这里：
+/// 排空中的那条**还占着槽位**（在途请求要跑完），此时必须允许临时多占一个名额，
+/// 否则 B 要等 A 关掉才建得起来 —— 那中间几秒这台机器在网络上不存在。
+///
+/// `migrating` = 当前正在「等 A 关、先建 B」的数量，它只加宽上限，不占 live。
+fn tunnel_slots(
+    targets: &[(String, String)],
+    live: &HashMap<String, Instant>,
+    retry_at: &HashMap<String, Instant>,
+    want: usize,
+    migrating: usize,
+    now: Instant,
+) -> Vec<(String, String)> {
+    let headroom = want + migrating;
+    let mut out = Vec::new();
+    for (label, url) in targets {
+        if live.contains_key(label) {
+            continue;
+        }
+        if live.len() + out.len() >= headroom {
+            break;
+        }
+        if let Some(at) = retry_at.get(label) {
+            if now < *at {
+                continue;
+            }
+        }
+        out.push((label.clone(), url.clone()));
+    }
+    out
+}
+
+/// 排空宽限期到点后的决定：在途还没跑完就**再等一轮**，但有上限。
+///
+/// 上限是必须的。没有上限，一个卡死的引擎请求就能让这条隧道永远开着：
+/// 中心以为它还在服务、桩以为自己在排空，而 A 其实早就该关了（需求 6 的
+/// 「先建 B 再关 A」会变成「A 永远不关」）。超出上限就切断 —— 被切断的在途
+/// 请求由客户端重试兜底，而不是靠无限延长一台机器的寿命。
+enum DrainStep {
+    /// 再给一轮宽限（返回新的轮次编号）。
+    Hold { round: usize },
+    /// 关闭这条隧道。
+    Close,
+}
+
+/// 最多额外延长几轮宽限（不含最初那一轮）。
+const DRAIN_EXTRA_ROUNDS: usize = 2;
+
+fn drain_step(now: Instant, deadline: Instant, active: usize, extra_used: usize) -> DrainStep {
+    if now < deadline {
+        // 还没到点：什么都不做，等价于「再等到同一个时刻」。
+        return DrainStep::Hold { round: extra_used };
+    }
+    if active > 0 && extra_used < DRAIN_EXTRA_ROUNDS {
+        return DrainStep::Hold { round: extra_used + 1 };
+    }
+    DrainStep::Close
+}
+
+/// 隧道结束的备注前缀（日志里要说清「为什么等这么久」）。
+fn label_wait_note(label: &str) -> String {
+    format!("{label}: ")
+}
+
+/// 失败重试的退避：越连不上越慢，但别超过 30s（目录随时可能换一台，等太久就错过它）。
+fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
+    let now = Instant::now();
+    let prev = retry_at.get(label).copied();
+    // 上一次设定的等待窗口拿来估算第几次失败：简单按 2/4/8/16/30 递增。
+    let step = match prev {
+        Some(at) if at > now => {
+            let wait = (at - now).as_secs();
+            (wait * 2).max(2)
+        }
+        _ => 2,
+    }
+    .min(30);
+    retry_at.insert(label.to_string(), now + std::time::Duration::from_secs(step));
+    step
+}
+
+/// 一条隧道结束的事实：`ok=true` 表示对端礼貌关闭（含排空跑完），否则是故障。
+struct TunnelEnd {
+    label: String,
+    why: String,
+    ok: bool,
+}
+
+/// `label`/`url` 由外层按目录给出（`center` 或某个 `sat_id`）。身份仍然是 `link_secret`：
+/// 换节点不改身份，中心/卫星都按 link_secret 认这台机器归属哪个账号。
+///
+/// 每台隧道一份 `Sessions`（各自的 sid→取消表、各自的出站 tx），但 `Pool` 是**同一个**：
+/// 引擎级名额由本机统一裁决，A 上的在途会当场占掉 B 也想用的那一格。
+async fn run_tunnel(
+    cfg: &Config,
+    engine: &Engine,
+    naming: &modelname::Policy,
+    pool: Pool,
+    label: &str,
+    url: &str,
+    dir: &DirSlot,
+    force: &mpsc::UnboundedSender<()>,
+    drain_tx: &mpsc::UnboundedSender<String>,
+) -> Result<()> {
+    // 闸与超时按「这一路」取：第三方网关常按并发/RPM 限流，本机显卡不该跟它共用一个闸。
+    let e0 = cfg.engines.first();
+    let sessions = Arc::new(Sessions::new(
+        engine.clone(),
+        pool,
+        e0.map(|e| e.max_concurrency).unwrap_or(cfg.max_concurrency),
+        cfg.body_chunk_bytes,
+        cfg.ledger_path.clone(),
+        e0.map(|e| e.timeout_ms).unwrap_or(cfg.engine_timeout_ms),
+        naming.clone(),
+        &format!("tunnel:{label}"),
+    ));
+    let mut req = url
         .into_client_request()
-        .map_err(|e| anyhow!("bad center url {}: {e}", cfg.center_url))?;
+        .map_err(|e| anyhow!("bad tunnel url {url}: {e}"))?;
     req.headers_mut().insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", cfg.link_secret))?,
     );
 
-    let (ws, _resp) = connect_async(req)
-        .await
-        .map_err(|e| anyhow!("连接中心 {} 失败: {e}", cfg.center_url))?;
+    // 一次拨号的**握手上限**。目录里的候选可能已经换 IP、只开着明文端口、或被中间设备
+    // 静默丢包：没有这个上限，桩会卡在第一台（TCP 连上了但没人回握手），同一轮里后面的
+    // 候选永远轮不到 —— 「按中心签的名单换节点」就退化成「死等一台」。
+    let (ws, _resp) = match tokio::time::timeout(
+        std::time::Duration::from_secs(DIAL_TIMEOUT_SECS),
+        // 拨号自己握 TLS（见 ws_dial）：信任根与引擎 / 目录 HTTPS 同一套
+        // （webpki + `ca_file` 追加的私有 CA），链与主机名照旧严格校验。
+        ws_dial(url, req),
+    )
+    .await
+    {
+        Ok(r) => r.map_err(|e| anyhow!("连 {label} ({url}) 失败: {e}"))?,
+        Err(_) => Err(anyhow!(
+            "连 {label} ({url}) 超时：{}s 内没完成握手（这台先跳过，换下一个候选；\
+             目录端点是 https/wss 但对端只认明文时会走这句）",
+            DIAL_TIMEOUT_SECS
+        ))?,
+    };
+    eprintln!("[stubd] 已连上 {label} ({url})，发 hello");
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
 
@@ -827,7 +1780,9 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
         "stub_version": version::release_tag(),
         "engine": engine.name(),
         "engine_base_url": cfg.engine_base,
-        "max_concurrency": cfg.max_concurrency,
+        // 报的是**闸实际允许的值**（引擎级池里这一路的有效上限），不是配置字面值：
+        // 卫星按它做过滤，桩按同一份账准入，两边说的是同一个数才不会超卖。
+        "max_concurrency": sessions.max_concurrency,
         "max_body_bytes": 4_i64 * 1024 * 1024,
         "group": cfg.group,
         "weight": cfg.weight,
@@ -843,6 +1798,13 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
 
     let mut acked = false;
     let mut last_rx = Instant::now();
+    // 对端不回 hello_ack 的截止点：不认我们的服务（目录里的地址换过、或对端不是 satnet）
+    // 不能让桩一直挂着 —— 到点断开，外层按名单换下一台。
+    let ack_deadline = Instant::now() + std::time::Duration::from_secs(HELLO_ACK_TIMEOUT_SECS);
+    // 排空窗口（需求 4：退役要通知已连上的桩）：(到点, 一轮 grace)。
+    // 收到 drain 后不再接新请求，把在途的跑完再按新目录换节点。
+    let mut drain: Option<(Instant, std::time::Duration)> = None;
+    let mut drain_extra: usize = 0;
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
         cfg.advertise_interval_secs.max(5),
     ));
@@ -869,35 +1831,80 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
                             match f.t.as_str() {
                                 T_HELLO_ACK => {
                                     acked = true;
+                                    let peer_epoch = f.dir_epoch.unwrap_or(0);
                                     eprintln!(
-                                        "[stubd] 已接入中心: node_id={} max_concurrency={} max_body={}",
-                                        f.node_id.unwrap_or_default(),
+                                        "[stubd] 已接入 {label}: node_id={} max_concurrency={} max_body={} sat_id={} 对端目录epoch={}",
+                                        f.node_id.clone().unwrap_or_default(),
                                         f.max_concurrency.unwrap_or_default(),
-                                        f.max_body_bytes.unwrap_or_default()
+                                        f.max_body_bytes.unwrap_or_default(),
+                                        f.sat_id.clone().unwrap_or_else(|| "-".to_string()),
+                                        peer_epoch
                                     );
-                                    advertise(cfg, engine, sessions, &out_tx).await;
+                                    // 对端那份目录比我新：我这侧可能漏掉了刚被撤销的卫星，立刻刷一次。
+                                    if peer_epoch > dir.epoch() {
+                                        let _ = force.send(());
+                                    }
+                                    advertise(engine, &sessions, &out_tx).await;
                                 }
                                 T_PING => {
                                     let _ = out_tx.send(json!({"t": T_PONG, "seq": f.seq.unwrap_or(0)}));
                                 }
-                                T_REQ => sessions.start(out_tx.clone(), f),
+                                T_REQ => {
+                                    if drain.is_some() {
+                                        // 排空中的隧道不接新活：让对端换个节点，而不是在我这里排到超时。
+                                        let _ = out_tx.send(json!({
+                                            "t": T_ERR,
+                                            "sid": f.sid.clone().unwrap_or_default(),
+                                            "err_code": "draining",
+                                            "message": "stub 正在排空换节点，请重连"
+                                        }));
+                                        continue;
+                                    }
+                                    sessions.start(out_tx.clone(), f)
+                                }
                                 T_CANCEL => sessions.cancel(
                                     &out_tx,
                                     f.sid.as_deref().unwrap_or(""),
                                     f.reason.as_deref().unwrap_or("cancelled"),
                                 ),
                                 T_ERR => eprintln!(
-                                    "[stubd] 中心错误 sid={}: {} {}",
+                                    "[stubd] {label} 错误 sid={}: {} {}",
                                     f.sid.as_deref().unwrap_or(""),
                                     f.err_code.as_deref().unwrap_or(""),
                                     f.message.as_deref().unwrap_or("")
                                 ),
+                                T_DRAIN => {
+                                    let grace = f.grace_ms.unwrap_or(0).max(0);
+                                    let cands = f
+                                        .candidates
+                                        .as_ref()
+                                        .map(|c| c.len())
+                                        .unwrap_or(0);
+                                    eprintln!(
+                                        "[stubd] 收到 drain（{label}）：reason={} grace_ms={grace} 候选={cands} 条。\
+                                         候选只当提示：拨号依据仍是中心签名目录。",
+                                        f.reason.as_deref().unwrap_or("")
+                                    );
+                                    // 立刻要一份新目录：换节点不能等下一个刷新周期。
+                                    let _ = force.send(());
+                                    // 通知 supervisor：**先按新目录把 B 连起来**，A 这条留着
+                                    // 把在途跑完（需求 6/8「先建新隧道再关旧的」）。
+                                    let _ = drain_tx.send(label.to_string());
+                                    let d = std::time::Duration::from_millis(grace as u64);
+                                    drain = Some((Instant::now() + d, d));
+                                }
                                 _ => {}
                             }
                         }
                         Message::Close(_) => return Ok(()),
                         _ => {}
                     }
+                }
+                // 还没 ack 就到截止点：这一台不认我们，断开换名单里的下一台。
+                _ = tokio::time::sleep_until(ack_deadline.into()), if !acked => {
+                    return Err(anyhow!(
+                        "连上 {label} 但 {HELLO_ACK_TIMEOUT_SECS}s 内没有 hello_ack：换下一个候选"
+                    ));
                 }
                 _ = ticker.tick() => {
                     if !acked {
@@ -907,13 +1914,40 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
                     if last_rx.elapsed() > std::time::Duration::from_secs(90) {
                         return Err(anyhow!("中心长时间无响应，主动断开重连"));
                     }
-                    advertise(cfg, engine, sessions, &out_tx).await;
+                    if let Some((at, grace)) = drain {
+                        match drain_step(Instant::now(), at, sessions.active(), drain_extra) {
+                            DrainStep::Hold { round } => {
+                                drain_extra = round;
+                                eprintln!(
+                                    "[stubd] 排空中：{label} 还有 {} 个在途请求，再给一轮 grace（{round}/{}）",
+                                    sessions.active(),
+                                    DRAIN_EXTRA_ROUNDS
+                                );
+                                drain = Some((Instant::now() + grace, grace));
+                            }
+                            DrainStep::Close => {
+                                eprintln!(
+                                    "[stubd] 排空完成（或被 grace 截断），关闭 {label} 这条隧道；\
+                                     新隧道应按目录建好"
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    // 排空中的隧道不再复述 capacity：让对端尽早把这台的权重降下去，
+                    // 也避免「本机还有空位」的错觉把新单派到一条即将关闭的隧道上。
+                    if drain.is_none() {
+                        advertise(engine, &sessions, &out_tx).await;
+                    }
                 }
             }
         }
     }
     .await;
 
+    // 隧道没了：这条连接上仍在途的请求**没有接收方**，继续跑只会白占引擎名额。
+    // 名额必须当场回到引擎级池里，否则「恢复后可接单」会变成「永远 busy」。
+    sessions.close_all("tunnel_closed");
     writer.abort();
     result
 }
@@ -921,15 +1955,19 @@ async fn run_tunnel(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>) -> 
 /// 上报入口：`hello_ack` 之后立刻一次，之后每 `advertise_interval_secs` 一次。
 /// 模型清单与容量分开，是为了让「这一轮到底有没有报模型」可被单独断言
 /// （见 tests::reports_the_canonical_name…）。
-async fn advertise(cfg: &Config, engine: &Engine, sessions: &Arc<Sessions>, tx: &mpsc::UnboundedSender<Value>) {
+///
+/// `capacity.active` / `max_concurrency` 取自**引擎级池**：桩连多台卫星时，每台看到的
+/// 都是同一份整机在途（含本机直连口那一笔），不是「这条连接自己数到的」。
+async fn advertise(engine: &Engine, sessions: &Arc<Sessions>, tx: &mpsc::UnboundedSender<Value>) {
     advertise_models(engine, sessions, tx).await;
-    let active = sessions.active();
+    let c = sessions.capacity();
     let _ = tx.send(json!({
         "t": T_CAPACITY,
         "capacity": {
-            "max_concurrency": cfg.max_concurrency,
-            "active": active,
-            "state": if active >= cfg.max_concurrency { "busy" } else { "idle" }
+            "max_concurrency": c.max,
+            "active": c.active,
+            "state": c.state(),
+            "scope_id": c.scope
         }
     }));
 }

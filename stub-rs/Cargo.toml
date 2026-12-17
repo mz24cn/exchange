@@ -28,6 +28,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # 「同一台机器上 wss 连得上、https 引擎连不上」这种两套信任根才有的怪现象。
 webpki-roots = "0.26"
 url = "2"
+# 验中心签名的卫星目录（satdir/1，Ed25519）。ring 早就在依赖图里（rustls 的 crypto provider
+# 就是 ring，见上面那条注释），提成直接依赖不新增任何原生代码，也不换加密后端。
+ring = "0.17"
 
 [profile.release]
 opt-level = 2
