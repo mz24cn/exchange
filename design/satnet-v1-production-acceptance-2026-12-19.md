@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 根仓（含 stub-rs、design/、scripts/） | `main` | `bc8955b` | 本批文档 + `stub-rs/src/httpclient.rs`（本地提交，未 push） |
 | `satnet-rs`（卫星侧，闭源边界） | `main` | `2c82bd7` | `a6f5ba5`（代码/脚本/测试）+ `6289642`（文档） |
-| `new-api`（中心侧） | `satset-center-v1` | `8db52c6` | 本批**未改**中心代码（改动都在卫星/桩/脚本侧） |
+| `new-api`（中心侧） | `satset-center-v1` | `8db52c6` | 本批**未改**中心代码。验收期间该仓 HEAD 被他人推进到 `b028bcf`（`feat(satnet-prod): improve message board UI`，只动 `scripts/messageboard-disco/*`，不含 Go 中心代码）；本文里的 Go 退出码都是在 `b028bcf` 上跑出来的（23:21–00:06 的日志），我没有向该仓提交任何东西。 |
 
 边界：不 push、不碰生产、不发布、不清理未跟踪项（`design/pasted-text-1797441405888.txt`、
 `epay-alipay-bridge/` 原样留着）、不改他人文件。需要真实外部证书/密钥才能证的部分
@@ -20,7 +20,7 @@
 | 仓库 | 提交 | 内容 |
 |---|---|---|
 | `satnet-rs` | `a6f5ba5` | `TlsSlot` 热轮换 + 轮换可观测（`/healthz` tls 段、`/metrics` `satnetd_tls_*`）+ `/metrics` 前导空格缺陷修复 + `gen-tls-cert.sh` 输出 SPKI pin + `tls-19191-check.sh` 第 8 步 + `loopback-smoke.sh` 登记 owner 与 4g/4h + `tests/tls_rotation.rs`(3) |
-| `satnet-rs` | `6289642` | 验收矩阵与实现状态文档（本轮退出码、基线无关失败） |
+| `satnet-rs` | `6289642` | 验收矩阵与实现状态文档（本轮退出码、基线无关失败）；后续 `138e34d` 补主模块全量 `go test` 退出码、`aa3aeee` 把 `a6f5ba5` 里漏掉的 rustfmt 结果落进去（纯格式，复测 317 passed / 0 failed） |
 | 根仓 | `addfb64` | `stub-rs/src/httpclient.rs` 多根 CA bundle 可测 + 本文档 |
 
 提交后再跑的一次确认（用提交后的树重新编译）：`tls-19191-check.sh` **TLS_POST_EXIT=0**、
