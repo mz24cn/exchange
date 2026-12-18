@@ -7,7 +7,7 @@
 
 | 仓库 | 分支 | HEAD（现在） | 与远端 / 工作树 |
 |---|---|---|---|
-| 根仓（含 stub-rs、design/、scripts/） | `main` | `6ec272a` | upstream `origin/main`=`1d93f74`：本地领先 6、落后 0；工作树只剩两条**别人留的**未跟踪项（`design/pasted-text-1797441405888.txt`、`epay-alipay-bridge/`），本批不碰不清理 |
+| 根仓（含 stub-rs、design/、scripts/） | `main` | 见 `git rev-parse HEAD`（本文档自身也在推进它） | upstream `origin/main`=`1d93f74`：**落后 0**，领先条数用 `git rev-list --count origin/main..HEAD` 当场取（写死在文档里必过期）；工作树只剩两条**别人留的**未跟踪项（`design/pasted-text-1797441405888.txt`、`epay-alipay-bridge/`），本批不碰不清理 |
 | `satnet-rs`（卫星侧，闭源边界） | `main` | `0508fc3` | **该仓没有 remote**（无 upstream，物理上 push 不了）；工作树干净 |
 | `new-api`（中心侧） | `satset-center-v1` | `d204351` | 分支**无 upstream**（`origin` 指向上游 new-api，`origin/main`=`bc4b67a`）；往批与本批的提交都在本地，未 push；工作树干净。上一批（批次 N）写的「该仓 HEAD 被他人推进到 `b028bcf`、本批未改中心代码」只对批次 N 成立（那一轮的 Go 退出码确实是在 `b028bcf` 上跑出来的）；批次 N+1 中心侧新增 `ef6bb50`、`d204351`，别再照旧行核对。 |
 
