@@ -157,8 +157,9 @@ fn host_header(host: &str, port: u16, tls: bool) -> String {
     }
 }
 
-/// 进程级 TLS 配置：根证书只装一次。webpki 内置根一百多条，每帧重新解析一遍是白给的延迟
-/// （桩每次请求都新建连接、本来没有会话复用，不缓存就成了每帧固定多花几十毫秒）。
+/// 进程级 TLS 配置：根证书只装一次（OnceLock）。桩**没有连接复用** —— 每次请求都新建
+/// 一条连接、重新握手；但根证书解析只在这一次做，不会每帧再解析一遍 webpki 那一百多条。
+/// 真要省的是握手之外的固定开销，不是把信任库塞回每帧。
 static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 /// 额外信任根（`ca_file`）：PEM bundle 的路径，启动时登记一次。
@@ -187,31 +188,34 @@ pub fn trust_root_count() -> usize {
     build_roots().len()
 }
 
+/// 把一份 PEM bundle 里的证书装进 `roots`，返回 `(块总数, 装进来的条数)`。
+///
+/// 为什么单独拆出来：CA 轮换的运维口径是**同一份 `ca_file` 里先并列新旧两份 CA**
+/// （桩只认一个路径，见 `config.rs`），这条口径以前只有文字、没有断言。这里把它
+/// 变成可测的东西：多证书 bundle 必须**逐条**装入，一行坏数据不废掉整份 bundle，
+/// 而「一条都没装进去」必须能被调用方看见（不能假装信任存在）。
+///
+/// rustls 没开 pem feature（桩的依赖面刻意保持小），PEM 用 localapi 那套自己切块。
+fn load_extra_roots(roots: &mut RootCertStore, path: &str) -> Result<(usize, usize), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {path} 失败：{e}"))?;
+    let blocks = crate::localapi::pem_blocks(&text).map_err(|e| format!("解析 {path} 失败：{e}"))?;
+    let mut valid = 0usize;
+    for (label, der) in &blocks {
+        if label != "CERTIFICATE" {
+            continue;
+        }
+        if roots.add(CertificateDer::from(der.as_slice())).is_ok() {
+            valid += 1;
+        }
+    }
+    Ok((blocks.len(), valid))
+}
+
 fn build_roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = EXTRA_CA.get() {
-        match std::fs::File::open(path)
-            .map_err(|e| format!("读 {path} 失败：{e}"))
-            .and_then(|f| {
-                // rustls 没开 pem feature（桩的依赖面刻意保持小），PEM 用 localapi 那套自己切块，
-                // 再逐条塞进 RootCertStore。切不出来的块**计数继续**，不让一行坏数据废掉整份 bundle。
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::BufReader::new(f), &mut text)
-                    .map_err(|e| format!("读 {path} 失败：{e}"))?;
-                let blocks = crate::localapi::pem_blocks(&text)
-                    .map_err(|e| format!("解析 {path} 失败：{e}"))?;
-                let mut valid = 0usize;
-                for (label, der) in &blocks {
-                    if label != "CERTIFICATE" {
-                        continue;
-                    }
-                    if roots.add(CertificateDer::from(der.as_slice())).is_ok() {
-                        valid += 1;
-                    }
-                }
-                Ok((blocks.len(), valid))
-            }) {
+        match load_extra_roots(&mut roots, path) {
             Ok((total, valid)) => {
                 let base = webpki_roots::TLS_SERVER_ROOTS.len();
                 eprintln!(
@@ -659,5 +663,68 @@ mod tests {
             Ok(_) => panic!("带 CRLF 的密钥必须被拒，而不是当成额外的头发出去"),
             Err(e) => assert!(e.to_string().contains("CR/LF/NUL"), "报错内容不对：{e}"),
         }
+    }
+
+    // ---- 追加信任根（需求 8/9：长期证书、CA 轮换）------------------------------------
+    //
+    // CA 轮换的口径是「同一份 ca_file 里先并列新旧两份 CA，再换叶子，最后停旧 CA」。
+    // 桩只接一个 `ca_file` 路径，所以这条口径完全押在 bundle 的多证书语义上 —— 以前
+    // 只有文档，没有断言。下面两条把这条门槛钉住：多 CA 必须逐条装入；只递了私钥这类
+    // **进不了根**的东西时必须报「0 条」，让运维看见「信任其实没装上」，而不是连上去
+    // 抓一条 UnknownIssuer 再回头猜。
+    fn fixture(name: &str) -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+    }
+
+    fn temp_bundle(tag: &str, content: &str) -> String {
+        let p = std::env::temp_dir().join(format!(
+            "stubd-ca-bundle-{}-{}-{}.pem",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&p, content).expect("write bundle");
+        p.display().to_string()
+    }
+
+    #[test]
+    fn ca_bundle_with_two_roots_installs_both() {
+        // 新旧两份 CA 并列：这就是 CA 轮换窗口里那份 ca_file。
+        let bundle = temp_bundle(
+            "two",
+            &format!(
+                "{}{}",
+                fixture("extra-ca-test.crt"),
+                fixture("engine-localhost.crt")
+            ),
+        );
+        let mut roots = RootCertStore::empty();
+        let (total, valid) = load_extra_roots(&mut roots, &bundle).expect("bundle 应当可解析");
+        let _ = std::fs::remove_file(&bundle);
+        assert_eq!(total, 2, "两份证书就该切出两块：{total}");
+        assert_eq!(valid, 2, "两份都得装进信任根：{valid}/{total}");
+        assert_eq!(roots.len(), 2, "RootCertStore 里必须是两条独立信任根");
+    }
+
+    #[test]
+    fn ca_bundle_that_holds_no_ca_is_reported_as_zero() {
+        // 误把私钥当 ca_file：块切得出来，但一条都进不了信任根 —— 必须能被看见。
+        let bundle = temp_bundle("keyonly", &fixture("engine-localhost.key"));
+        let mut roots = RootCertStore::empty();
+        let (total, valid) = load_extra_roots(&mut roots, &bundle).expect("bundle 应当可解析");
+        let _ = std::fs::remove_file(&bundle);
+        assert!(total >= 1, "至少切出一块：{total}");
+        assert_eq!(valid, 0, "私钥不是 CA，绝不能算装好信任根");
+        assert_eq!(roots.len(), 0, "信任根为空时必须为空，不能假装有");
+
+        // 读不到文件同样不能吞：调用方拿 Err 打「没装进去」那段日志。
+        let mut r2 = RootCertStore::empty();
+        assert!(load_extra_roots(&mut r2, "/nonexistent/satnet-ca-bundle.pem").is_err());
     }
 }

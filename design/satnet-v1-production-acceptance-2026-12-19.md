@@ -1,0 +1,248 @@
+# SatNet v1 生产验收：已完成到哪、还不能上线的原因
+
+日期：2026-12-19。工作树：`/cc/exchange`（主树，**不是** /tmp 下的旧 worktree；
+/tmp 里只有冒烟临时目录、日志和现造的自签证书，不作最终依据）。
+
+三仓库当时状态：
+
+| 仓库 | 分支 | 验收前 HEAD | 本批之后 |
+|---|---|---|---|
+| 根仓（含 stub-rs、design/、scripts/） | `main` | `bc8955b` | 本批文档 + `stub-rs/src/httpclient.rs`（本地提交，未 push） |
+| `satnet-rs`（卫星侧，闭源边界） | `main` | `2c82bd7` | `a6f5ba5`（代码/脚本/测试）+ `6289642`（文档） |
+| `new-api`（中心侧） | `satset-center-v1` | `8db52c6` | 本批**未改**中心代码（改动都在卫星/桩/脚本侧） |
+
+边界：不 push、不碰生产、不发布、不清理未跟踪项（`design/pasted-text-1797441405888.txt`、
+`epay-alipay-bridge/` 原样留着）、不改他人文件。需要真实外部证书/密钥才能证的部分
+**没有伪造完成**，在下面明确列为未证。
+
+---
+
+## 1 本轮精确退出码（主树复跑，逐条可复现）
+
+Rust：
+
+| 命令 | 退出码 | 数量 |
+|---|---|---|
+| `cd satnet-rs && cargo build --workspace` | 0 | — |
+| `cd satnet-rs && cargo test --workspace` | **0** | 317 passed / 0 failed（28 个 test target） |
+| `cd satnet-rs && cargo test -p satnetd --lib` | 0 | 71 passed（含 TLS 轮换 4 条） |
+| `cd stub-rs && cargo test` | **0** | 113 passed / 0 failed |
+
+Go（`new-api`，全部 `GOWORK=off`）：
+
+| 命令 | 退出码 | 备注 |
+|---|---|---|
+| `go build ./...` | **0** | 471s（冷缓存） |
+| `go vet ./...` | **0** | 477s |
+| `go test ./satnet/...` | 0 | 10s |
+| `go test ./model/...` | 0 | 17s |
+| `go test ./service/...` | 0 | 21s |
+| `go test ./router/...` | **1** | 基线无关，见 §5 |
+| `cd tokenkit && go test ./...` | 0 | 2.382s |
+| `cd pluginkit && go test ./...` | 0 | 6.085s |
+| `cd relaykit && go test ./...` | 0 | 本轮重跑通过；上一轮的失败是模块下载流错误（见 §5） |
+| `SATNET_PG_TEST_DSN=… go test ./model -run PG` | **0** | 真 Postgres 租约并发 **7 条 PASS**，`ok 2.161s` |
+
+关键脚本（`bash`，退出码当场打印）：
+
+| 脚本 | 退出码 | 覆盖了什么 |
+|---|---|---|
+| `satnet-rs/scripts/tls-19191-check.sh` | **0** | 19191 同端口 HTTPS `/v1/*` + wss 隧道；非环回绑定；叶子热轮换；pin 三源一致；半份 PEM 不宕机 |
+| `satnet-rs/scripts/loopback-smoke.sh` | **0** | 真二进制 + 真 ollama：认证/目录/非流式/流式/响应头/计数/落盘/重启恢复/排空 Close 不是 RST；新增 4g/4h 无主桩派发前拒 |
+| `satnet-rs/scripts/satset-loopback-smoke.sh` | **0** | satset/1 + satset/2 全链（中心 harness 用生产 handler）：租约、预算闸、清算闸、凭据撤销、执行前拒绝三门 |
+| `satnet-rs/scripts/multi-sat-migration-smoke.sh` | **0**（单独复跑） | 三颗真卫星 + 连接上限 + 排空迁移 + 在途不重放 + 目录缓存离线宽限 |
+| `satnet-rs/scripts/check-directory-contract.sh` | 0 | 中心签的目录字节 == 卫星验的字节 == 开源桩验的字节（12 条） |
+| `satnet-rs/scripts/check-settlement-contract.sh` | 0 | satset/1 上行行/批字段与下行 ack 关键信号一致 |
+| 同上两条用 `sh` 跑 | **2** | 脚本用 `set -o pipefail`，必须 bash —— 这是跑法错误，不是断言失败 |
+
+---
+
+## 2 十条需求逐条：代码 + 受控实测 + 默认开关 + 未完成
+
+口径：**默认关闭且未跑通的钱路 = 未完成**；「代码里有」不等于「能上线」。
+
+### R1 本机模型直连（本地 HTTPS）+ 与卫星隧道共用引擎名额
+
+- 代码：`stub-rs/src/main.rs`（本机 ingest、与隧道同一个引擎名额）、`stub-rs/src/localapi.rs`
+  （本机 HTTPS 入口 + 证书 watch，5s 轮询热加载，坏的一对继续用旧的）、
+  `stub-rs/scripts/gen-local-cert.sh`（10 年 CA + 2 年叶子，支持 `--rotate-leaf`）。
+- 实测：`multi-sat-migration-smoke.sh` 第 7 步（严格 TLS + 令牌 + 共用名额，
+  **不带 `--cacert` 的 curl 必须失败**）；`loopback-smoke.sh` 第 3–4 步（真 ollama 往返）。
+- 默认开关：本机入口需要证书文件才起（没有证书就明说「本次不起本机直连口」），**无跳过校验开关**。
+- 未证：`STUB_LOCAL_TOKEN` 真实值下发；生产机上 `/root/.local/share/stubd/local-tls` 的证书来源。
+
+### R2 桩不硬编码卫星地址：中心签名目录（satdir/1）+ 择优 + 缓存 + 离线宽限
+
+- 代码：`new-api/model/satnet_directory.go`（`spki_sha256 varchar(64)` = `base64(SHA256(SPKI))`）、
+  `new-api/satnet/directory.go`、`satnet-rs/crates/satnet-trust`（验签）、`stub-rs/src/satdir.rs`。
+- 实测：冒烟里「桩配置里出现卫星地址即 fail」；kid 白名单验签、epoch 不回退、
+  `stale_grace_secs` 到期判不可用（`multi-sat` 第 6/12 步，本轮 PASS）；
+  `check-directory-contract.sh` 0（三端字节一致）。
+- 未完成：目录 `weight` 的运维语义（谁改、改错会不会把流量导空）只有代码没有审批流；
+  **一个 endpoint 只存一个 pin**，「新旧 pin 重叠期」在设计文档里但没实现成双 pin 接受。
+
+### R3 推理只在桩本地执行，卫星不做二级路由
+
+- 代码：`satnetd` ingress/egress 只转发到桩声明的 `[[provider]]` 引擎。
+- 实测：`multi-sat` 第 8 步引擎审计只落到该落的那笔 marker；`loopback-smoke` 真 ollama 有 `choices`。
+- 这条是本机能证的最硬的一条，无缺口。
+
+### R4 结算证据链：签名行 / 批 / 幂等 / 中心落账（satset/1）+ 批处理 DB
+
+- 代码：`satnet-rs/crates/satnet-trust/src/settlement.rs`（行哈希、链、批摘要）、
+  `new-api/satnet/satset.go`（握手验签、批幂等、水位、`settlement_rows` 落库）、
+  `new-api/model/satellite_settlement.go`（批量写）。
+- 实测：`satset-loopback-smoke.sh` **0**（阶段 A–F：批幂等、水位、重复批、撤销 kid 后拒收）；
+  `check-settlement-contract.sh` 0；`multi-sat` 第 11 步中心侧按 sat_id 计数。
+- 默认开关：**清算默认关**（`satnet.clearing_enabled=false`）。
+- 未完成：清算 harness 只在 SQLite 跑过，**没换到 Postgres 断言**；
+  `sid` 关联（`center_metering_join_not_in_payload`）与中心单价/卫星 tariff 一致性闸未闭合。
+
+### R5 自成交与 owner 缺失：在 relay 执行**前**拒绝
+
+- 代码（卫星侧，已闭环）：`satnetd` 派发前 `Exclude::SelfTrade`；owner 查不到 → `owner_unknown`
+  不接单不结钱；中心不得用 mark/allow 越过卫星的拦截。
+- 代码（中心侧）：`new-api/model/satnet_selftrade.go`（owner 映射 + TTL 缓存，节点写/删即失效）、
+  `model/channel_constraint.go`、`middleware/distributor.go::AppendSatnetSelfTradeExclusion`。
+- 受控实测（本轮新增，**真二进制 + 真 ollama**）：`loopback-smoke.sh` 4g/4h ——
+  未登记桩的卫星：`404 owner_unknown`，且 `satnetd_consumer_ok`、`satnetd_ledger_rows` 当场不变、
+  无 `ledger.jsonl`；4h 把同一根桩登记 `owner_account` 后同一笔 200 并落账（对照，证明拦下的是「无主」）。
+  `satset-loopback-smoke.sh` 阶段 F：owner 缺失 404 `owner_unknown`、
+  自成交（租约开）402 `no_grant_lease`、自成交（单独放下租约）404 `model_not_supplied`，
+  三例 `consumer_ok`/`ledger_rows` 零增长。
+- 未完成：中心侧「owner 缺失时正式收费请求**执行前**拒绝」仍未实现 —— 中心现在是
+  「不结钱 + 计数暴露」，不是「执行前拒」；中心侧端到端（同账户既 owner 又 consumer 走真 relay）
+  没有冒烟，只有单元/服务级。
+- 默认开关：策略默认 **block**（fail-closed）。
+
+### R6 排空迁移：先有 B 再关 A、在途不重放、连接上限与替换
+
+- 代码：`satnet-core/src/drain.rs`（drain 帧带候选 + 目标 endpoint 的 SPKI pin）、
+  `satnetd` drain（SIGTERM → 入口先关门 503 → 候选 → WS Close(1001) 不是 RST）、
+  `stub-rs` 收到 drain 先补连候选。
+- 实测：`multi-sat-migration-smoke.sh` **0**（单独复跑，12 步）：`sat_max_connections=2` 时第三颗被挡、
+  A SIGTERM 后「收到 drain」早于「隧道 A 结束」、A 退出后 `sat-d-third` 顶上（tunnels=1）、
+  在途一笔引擎只收到 1 次、恢复后经 B 一笔真消费完成。
+- 注意（照实记）：该脚本**紧接** `satset-loopback-smoke.sh` 连跑时 `EXIT=1`
+  （握手对中心 harness `Connection refused`）。单独跑 0。冒烟连跑时序脆弱，不当作数据面回归。
+
+### R7 跨卫星离线额度预留（租约）：防超支、过期在途结清、撤销边界、重复返还/扣款
+
+- 代码：`new-api/model/satnet_quota_grant.go`（划拨/幂等 request_key/状态机/守恒）、
+  `new-api/satnet/satset_lease.go`（lease_req/ack/release、按 sat+account 校验归属）、
+  `satnetd/src/lease.rs` + `tests/lease.rs`（9 条集成）。
+- 实测：**真 Postgres 并发 7 条 PASS**（`satnet_lease_test`，DSN 库名不含 `test` 就自己跳过）：
+  40 路并发划拨不超领、拿不到行锁明确报错、重启恢复已扣额度、消费后清扫、并发清扫不双扣、
+  回滚原样恢复、重复结算只算一次、过期未消费整份退回、消费与过期清扫赛跑不双扣。
+- 默认开关：**签发默认关**（`satnet.lease_max_quota_per_sat=0`）、**清算默认关**。
+- 已修（前批）：中心曾把 `lease_required=true` 的**配置原值**广播，而签发上限没配 = 中心永不签发
+  → 卫星把计费入口整个自杀。现在只宣告生效值 `LeaseRequired() && LeaseIssuanceOpen()`。
+
+### R8 长期证书：私有 CA + 追加信任根 + 严格校验（不是 90 天证书）+ 轮换不重启
+
+- 代码：`satnet-rs/scripts/gen-tls-cert.sh`（10 年 CA + 2 年叶子，`--rotate-leaf`，
+  **现在直接算并写 `spki_pin=`**）、`stub-rs/scripts/gen-local-cert.sh`；
+  桩 `ca_file` 是**追加**根（webpki 内置 + 私有 CA，`trust_root_count()` 报合计数），没有 `--insecure`；
+  卫星 `tls.rs` 的 `TlsSlot`（换叶子不重建 accept 环）+ `watch()`（不成配的一对继续用旧叶子并记 `reload_fail`）。
+- 受控实测：`tls-19191-check.sh` **0**，8 步：
+  `127.0.0.1:19191` 与本机非环回 `172.30.183.190:19191` 两种绑法下，认 CA 的 HTTPS `/v1/models` = 200、
+  同端口 wss 隧道接入并跑通一笔推理；不带 CA / 换一张 CA / 明文 `http://` / 桩用别的 CA /
+  不带消费凭据(401) 全被拒；非环回 + 无证书 = 拒启动（退出码 1）；
+  换叶子不重启（隧道数不变、`reload_ok` 到位）、同 key 续期 pin 不变、换 key pin 变（旧 pin 拒、新 pin 通）、
+  半份 PEM/半份配对只记账不宕机；脚本现算 pin == `trust.txt` 的 `spki_pin=` == satnetd `/healthz` 的
+  `tls.leaf_pin` 三源一致；收尾进程全退、端口释放、只写 /tmp。
+  单元/集成：`satnetd --lib` 71（含 4 条轮换）、`tests/tls_rotation.rs` 3；
+  桩 `httpclient` 的多根 CA bundle 两条（同一份 `ca_file` 里并列新旧两份 CA 必须**逐条**装入）。
+- 未证（不伪造）：**公网 CA 签发的证书、域名 SNI、`/etc/satnetd/tls` 那份可部署证书、
+  中心目录里 `spki_pin` 的真实下发、`STUB_LOCAL_TOKEN`/`ca_file` 真值分发、线上流量**。
+- 未完成：CA 轮换/吊销的**运维流程**仍是文档（谁签新根、重叠多久、怎么吊销）。
+
+### R9 凭据分发/撤销（satcred/1）+ 本地离线宽限
+
+- 代码：`new-api/satnet/satnet_credentials*`（中心签）、`satnetd/src/credentials.rs`（验签、缓存只存摘要）。
+- 实测：`multi-sat` 第 9 步（`CRED=1` 显式打开）：中心真签、卫星真验、缓存里无明文 key、
+  落盘快照可重启再验、`expires_at` 可算离线窗口；`satset-loopback-smoke.sh` 第 8b 步：中心撤 kid 后
+  卫星握手/预租被拒（`center refused credential: revoked`）。
+- 默认开关：**生产默认关**（`[credentials].enabled=false`）。
+- 未完成：撤销传播的运维演练（谁撤、撤后多久生效、宽限期内能否被绕过）。
+
+### R10 原 token 计费：可信计量、沿用中心原价/倍率、禁止字符估算替代
+
+- 代码：卫星 `satnet-rs/crates/satmeter`（satmeter/1 规范 + 内嵌 spec 修订号摘要 + golden）、
+  中心 `new-api/tokenkit`（同规范同摘要 `54b5eb4b5da3…`）、`satnet/satset_voucher.go`
+  （canonical 验签、`voucher_seq`、ledger_head、paid=payout+platform、spec/price/split 钉死）、
+  `satnet/satset_wire.go`（`voucher_sig`）、结算审计列（`meter_*`、`voucher_seq`）。
+- 受控实测：`satset-loopback-smoke.sh` **0**：satset/2 阶段新结 3 行 `usage_source=token:satmeter/1`、
+  `metering_basis=satmeter/1p:<enc>:<hash12>`，charge=payout+platform 守恒，
+  中心租约 spent 与结掉的钱一致；不支持模型 `meter_unsupported_model` **执行前**拒
+  （`consumer::tests::satmeter_gate_rejects_unsupported_model_before_forwarding`）；
+  桩自报 usage 只作 divergence 观察，不参与价格；中心**不重算推理字节**，只验卫星签的凭证字段。
+- 默认开关：要**三个同时**成立才按 token 结钱：中心 `satnet.settle_token_enabled=true` +
+  中心钉住 `meter_spec_digest` + 卫星 `[center].proto="satset/2"`（且 `metering_basis=satmeter_tokens`）。
+  生产三者默认全关。
+- 未完成：satmeter 规范升级 runbook、中心 `settle_token_enabled` 灰度与价表版本对齐演练、
+  支持表（31 个模型名）扩围（工具调用/多模态段计法）、`max_divergence_bp` 告警实测。
+
+---
+
+## 3 还不能上线的原因（按阻塞强度排序）
+
+1. **19191 的那份证书不在机器上。** 本机没有可部署证书（`/etc/satnetd/tls` 不存在），
+   所有 TLS 证据都用 /tmp 现造的自签 CA。公钥基础设施没落地之前，非环回 19191 无法开机
+   （卫星自己就会拒：非环回 + 无 `tls_cert` = 退出码 1）。这条**只能由真实证书/域名解决**，
+   本机无法替代，也不该用自签冒充。
+2. **SPKI pin 的下发链没跑过真实值。** 中心目录 `satellites[].spki_sha256` 现在每 endpoint 只存一个 pin，
+   「换 key 前先把新 pin 发下去」的顺序在冒烟里证了（旧 pin 被拒、新 pin 通），
+   但没有任何一次是真的把 pin 发到线上中心。桩按旧 pin 校新叶子会把整台卫星拒掉。
+3. **钱路的闸门默认全关**：`clearing_enabled=false`、`lease_max_quota_per_sat=0`、
+   `settle_token_enabled=false`、`[credentials].enabled=false`。
+   也就是说：证据链、租约、token 结算、凭据分发都只在「冒烟里显式打开」时成立。
+   上线要的是**灰度顺序 + 回滚口径**，目前只有代码与冒烟，没有灰度演练。
+4. **中心侧 owner 缺失没有执行前拒绝**（R5）：现在是「不结钱 + 计数」，用户侧照样被服务；
+   自成交排除在中心只到路由过滤层，没有真 relay 端到端冒烟。
+5. **清算只有 SQLite 级 harness**：租约有真 Postgres 并发证据，清算没有；
+   钱最终落 PG 的守恒断言未做（sqlite3 CLI 断言没换成 Postgres 断言）。
+6. **运维流程未演练**：CA 轮换/吊销、凭据撤销传播、satmeter 规范升级换 pin、
+   目录 weight 变更审批。代码路径在，动作没人走过。
+7. **消费凭据的正式下发未接**：卫星的 `[[consumer_token]]` 现在靠本地配置；
+   中心侧 satcred/1 默认关。生产入口要的是中心签发 + 可撤销 + 离线宽限的闭环。
+8. 支持模型面只有 31 个名字，工具调用/多模态段没有计量口径 —— 这些模型不能按 token 收钱
+   （现在是执行前拒收，这是对的，但覆盖面决定能上多少流量）。
+
+---
+
+## 4 上线前最小动作清单（每条都写成可验证断言）
+
+1. 在卫星机上用 `scripts/gen-tls-cert.sh --out-dir /etc/satnetd/tls --san DNS:<域名>`
+   （或公网 CA 同一 SAN），断言：`satnetd` 启动横幅打印 leaf pin；`/healthz` 的 `tls.leaf_pin`
+   与之相等；`curl --cacert trust.txt https://<域名>:19191/v1/models` = 200，不带 `--cacert` 失败。
+2. 把 `trust.txt` 里的 `spki_pin=` 通过 `POST /api/provider/satellites/endpoints` 写进中心目录，
+   桩只配 `ca_file`/中心目录，断言：桩日志出现「追加信任根 …（信任根合计 N 条）」且隧道 `tunnels=1`。
+3. 换叶子演练：`--rotate-leaf` 后断言 `satnetd_tls_reload_ok` 递增、`pin_changes=0`、
+   `satnetd_tunnels` 不变；换 key 则**先**更新中心 pin，断言旧 pin 连接被拒、新 pin 通过。
+4. 开钱路按顺序：`lease_max_quota_per_sat` > 0 → 观察 `satnetd_lease_*` 与中心租约 spent 一致 →
+   `clearing_enabled=true`（小预算顶 `settle_budget_quota_per_sat`）→ 断言
+   `satnetd_money_cleared` 增长且 `settlement_pending_rows` 归零；每一步都留回滚（关闸即停）。
+5. token 结算三开关同时开，先用一个已配价的模型，断言中心行 `usage_source=token:satmeter/1`、
+   `meter_spec_digest` 等于 `tokenkit.SatMeterSpecDigest()`、守恒 `charge=payout+platform`。
+6. 撤销演练：中心撤 kid → 卫星重启 → 断言握手被拒（`credential: revoked`）；
+   撤 consumer 凭据 → 断言 401 且离线宽限到期后不可用。
+
+---
+
+## 5 基线无关失败与环境噪音（照实记，不算本批引入）
+
+- `router.TestAccessTokenRouteRulesCoverEveryDashboardRoute`：**失败**。缺
+  `POST /api/user/withdraw/sweep`、`POST /api/user/withdraw/:id/resolve|reject`、
+  `POST /api/user/alipay/return`、`GET /api/user/withdraw/info|self`、`GET /api/user/alipay/notify`
+  等面板路由的 accessToken 规则（来自他人提交 `cc5cb55`）。本批**没有**把那份改动塞进任何提交。
+- `new-api/service/billing.go` 的 gofmt 偏差自 `7408b87` 起存在，本批未碰。
+- `relaykit` 上一轮的失败是 `golang.org/x/text@v0.35.0.zip` 下载流
+  `stream error: INTERNAL_ERROR`（模块代理网络），本轮重跑 **EXIT=0**。
+- `check-directory-contract.sh` / `check-settlement-contract.sh` 用 `sh` 跑 `EXIT=2`
+  （`set -o pipefail` 不被 /bin/sh 接受）；用 `bash` 分别 0 / 0，且第一条要求 `go` 在 PATH。
+- `multi-sat-migration-smoke.sh` 与 `satset-loopback-smoke.sh` **连跑**时前者 `EXIT=1`
+  （握手连不上尚未退净的中心 harness）；单独复跑 **EXIT=0**（12 步全过）。
+- 本轮修掉的一条真缺陷（在 HEAD 里，`e375336` 带入）：`/metrics` 的 `format!` 跨行续写把缩进带进字符串，
+  `satnetd_center_last_fail_unix`、`satnetd_settlement_gate_closed` 两行带前导空格印出 ——
+  Prometheus 文本不认、`grep '^satnetd_… '` 读成「没有这一项」。已修并加格式断言。
