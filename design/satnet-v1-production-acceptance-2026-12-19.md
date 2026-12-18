@@ -3,19 +3,25 @@
 日期：2026-12-19。工作树：`/cc/exchange`（主树，**不是** /tmp 下的旧 worktree；
 /tmp 里只有冒烟临时目录、日志和现造的自签证书，不作最终依据）。
 
-三仓库当时状态：
+三仓库当前状态（2026-12-19 续批之后当场 `git rev-parse` 取，别用上一批记的 HEAD）：
 
-| 仓库 | 分支 | 验收前 HEAD | 本批之后 |
+| 仓库 | 分支 | HEAD（现在） | 与远端 / 工作树 |
 |---|---|---|---|
-| 根仓（含 stub-rs、design/、scripts/） | `main` | `bc8955b` | 本批文档 + `stub-rs/src/httpclient.rs`（本地提交，未 push） |
-| `satnet-rs`（卫星侧，闭源边界） | `main` | `2c82bd7` | `a6f5ba5`（代码/脚本/测试）+ `6289642`（文档） |
-| `new-api`（中心侧） | `satset-center-v1` | `8db52c6` | 本批**未改**中心代码。验收期间该仓 HEAD 被他人推进到 `b028bcf`（`feat(satnet-prod): improve message board UI`，只动 `scripts/messageboard-disco/*`，不含 Go 中心代码）；本文里的 Go 退出码都是在 `b028bcf` 上跑出来的（23:21–00:06 的日志），我没有向该仓提交任何东西。 |
+| 根仓（含 stub-rs、design/、scripts/） | `main` | `6ec272a` | upstream `origin/main`=`1d93f74`：本地领先 6、落后 0；工作树只剩两条**别人留的**未跟踪项（`design/pasted-text-1797441405888.txt`、`epay-alipay-bridge/`），本批不碰不清理 |
+| `satnet-rs`（卫星侧，闭源边界） | `main` | `0508fc3` | **该仓没有 remote**（无 upstream，物理上 push 不了）；工作树干净 |
+| `new-api`（中心侧） | `satset-center-v1` | `d204351` | 分支**无 upstream**（`origin` 指向上游 new-api，`origin/main`=`bc4b67a`）；往批与本批的提交都在本地，未 push；工作树干净。上一批（批次 N）写的「该仓 HEAD 被他人推进到 `b028bcf`、本批未改中心代码」只对批次 N 成立（那一轮的 Go 退出码确实是在 `b028bcf` 上跑出来的）；批次 N+1 中心侧新增 `ef6bb50`、`d204351`，别再照旧行核对。 |
+
+已提交的账不是脏工作树：`new-api` 本地有 `b943fda`（satmeter 54 模型 + `model_admission`）、
+`e01d4e1`（satset/2 + 租约钱路迁真 PG）、`6bd416e`（owner 查不到 = 不结钱），本批再加 `ef6bb50`
+（harness 可切隔离 PG）、`d204351`（真 gin 中继自成交端到端拦截）；`satnet-rs` 在 `1ab6c11` 之后是
+`696262d`（环回冒烟换隔离 PG）、`0508fc3`（`cargo fmt --all`，纯排版）；更早的 `a6f5ba5`/`6289642`/
+`138e34d`/`aa3aeee` 与根仓 `addfb64` 同样早已提交。本批**不 push、不部署**。
 
 边界：不 push、不碰生产、不发布、不清理未跟踪项（`design/pasted-text-1797441405888.txt`、
 `epay-alipay-bridge/` 原样留着）、不改他人文件。需要真实外部证书/密钥才能证的部分
 **没有伪造完成**，在下面明确列为未证。
 
-本批的本地提交（都在主树，未 push）：
+批次 N 的本地提交（都已提交、未 push；批次 N+1 的见末尾）：
 
 | 仓库 | 提交 | 内容 |
 |---|---|---|
@@ -107,7 +113,11 @@ Go（`new-api`，全部 `GOWORK=off`）：
 - 实测：`satset-loopback-smoke.sh` **0**（阶段 A–F：批幂等、水位、重复批、撤销 kid 后拒收）；
   `check-settlement-contract.sh` 0；`multi-sat` 第 11 步中心侧按 sat_id 计数。
 - 默认开关：**清算默认关**（`satnet.clearing_enabled=false`）。
-- 未完成：清算 harness 只在 SQLite 跑过，**没换到 Postgres 断言**；
+- 已完成（本批，`satnet-rs 696262d` + `new-api ef6bb50`）：环回冒烟的中心库换成**隔离 PostgreSQL**
+  （`SATSET_SMOKE_PG_DSN`；库名必须含 `test`、host 必须环回、连上再用 `current_database()` 复验），
+  A/B/C/D/E/G/R 每相都由接收端自报 `db_kind=postgres`；SQLite 仍是默认路径且复跑无回归。
+  退出码与现场数字见末尾「批次 N+1」。
+- 未完成：
   `sid` 关联（`center_metering_join_not_in_payload`）与中心单价/卫星 tariff 一致性闸未闭合。
 
 ### R5 自成交与 owner 缺失：在 relay 执行**前**拒绝
@@ -122,9 +132,12 @@ Go（`new-api`，全部 `GOWORK=off`）：
   `satset-loopback-smoke.sh` 阶段 F：owner 缺失 404 `owner_unknown`、
   自成交（租约开）402 `no_grant_lease`、自成交（单独放下租约）404 `model_not_supplied`，
   三例 `consumer_ok`/`ledger_rows` 零增长。
-- 未完成：中心侧「owner 缺失时正式收费请求**执行前**拒绝」仍未实现 —— 中心现在是
-  「不结钱 + 计数暴露」，不是「执行前拒」；中心侧端到端（同账户既 owner 又 consumer 走真 relay）
-  没有冒烟，只有单元/服务级。
+- 已完成（本批，`new-api d204351`）：中心侧真 gin 中继端到端 —— 可信认证 → 选路阶段摘掉自成交候选 /
+  缺 owner 的卫星渠道；**第一跳没到上游（fakeUpstream 零记录），token/users/quota_data/consume 流水一字不变**；
+  另带两条反向对照：owner 不是请求者必须照常到上游并扣款、策略显式改 allow 必须放行（否则「未到上游、
+  扣款不变」就是假绿）。默认策略仍 block。
+- 未完成：这条链没在**生产数据面**跑过（真 provider_nodes、真价表、真账户）；owner 快照 5s TTL 内
+  「刚改完归属那一刻」的窗口没实测。
 - 默认开关：策略默认 **block**（fail-closed）。
 
 ### R6 排空迁移：先有 B 再关 A、在途不重放、连接上限与替换
@@ -210,10 +223,13 @@ Go（`new-api`，全部 `GOWORK=off`）：
    `settle_token_enabled=false`、`[credentials].enabled=false`。
    也就是说：证据链、租约、token 结算、凭据分发都只在「冒烟里显式打开」时成立。
    上线要的是**灰度顺序 + 回滚口径**，目前只有代码与冒烟，没有灰度演练。
-4. **中心侧 owner 缺失没有执行前拒绝**（R5）：现在是「不结钱 + 计数」，用户侧照样被服务；
-   自成交排除在中心只到路由过滤层，没有真 relay 端到端冒烟。
-5. **清算只有 SQLite 级 harness**：租约有真 Postgres 并发证据，清算没有；
-   钱最终落 PG 的守恒断言未做（sqlite3 CLI 断言没换成 Postgres 断言）。
+4. ~~中心侧 owner 缺失没有执行前拒绝（R5）~~ → **本批闭合到 HTTP 层**（`new-api d204351`）：真 gin 中继里缺
+   owner 的卫星渠道与自成交候选都在选路阶段被摘，上游零调用、扣款与流水不变。缺口剩在**数据面**：
+   没人用真 provider_nodes / 真价表 / 真账户跑过这条链，owner 快照 5s TTL 的窗口也没实测。
+5. ~~清算只有 SQLite 级 harness~~ → **本批已换**：`satset-loopback-smoke.sh` 整链跑在隔离 PG（`satnet_smoke_test`）上：
+   守恒（charge=payout+platform）、重放不重复、卫星重启后水位从盘上回来、离线接单恢复后一次清算、
+   satset/2 逐行凭证验签；SQLite 默认路径复跑仍绿。仍未做的是**灰度顺序**：
+   `lease_max_quota_per_sat` → `clearing_enabled` → `settle_token_enabled` 的逐步放量与回滚演练。
 6. **运维流程未演练**：CA 轮换/吊销、凭据撤销传播、satmeter 规范升级换 pin、
    目录 weight 变更审批。代码路径在，动作没人走过。
 7. **消费凭据的正式下发未接**：卫星的 `[[consumer_token]]` 现在靠本地配置；
@@ -249,6 +265,12 @@ Go（`new-api`，全部 `GOWORK=off`）：
   `POST /api/user/alipay/return`、`GET /api/user/withdraw/info|self`、`GET /api/user/alipay/notify`
   等面板路由的 accessToken 规则（来自他人提交 `cc5cb55`）。本批**没有**把那份改动塞进任何提交。
 - `new-api/service/billing.go` 的 gofmt 偏差自 `7408b87` 起存在，本批未碰。
+- 本批再验一次那条 router 失败**确实与 satnet 无关**：把新增的 `router/satnet_selftrade_relay_test.go`
+  挪出树外，单跑 `go test ./router/ -run TestAccessTokenRouteRulesCoverEveryDashboardRoute` 仍 **FAIL**
+  （`panel route POST /api/user/withdraw/cancel must be declared exactly once` 等）。
+- `cargo fmt --all -- --check` 在 `satnet-rs 1ab6c11` 上是**红**的：12 个文件不是 rustfmt 形态（逐版本验过，
+  至少自 `52cbf4b` 起就脏）—— 也就是 §0 那条 fmt 闸门当时并不成立。本批用 `0508fc3` 单独一次纯排版提交
+  抹平，随后 `cargo test --workspace` 30 个 target 全 ok、317 passed / 0 failed。
 - `relaykit` 上一轮的失败是 `golang.org/x/text@v0.35.0.zip` 下载流
   `stream error: INTERNAL_ERROR`（模块代理网络），本轮重跑 **EXIT=0**。
 - `check-directory-contract.sh` / `check-settlement-contract.sh` 用 `sh` 跑 `EXIT=2`
@@ -323,3 +345,116 @@ Go（`new-api`，全部 `GOWORK=off`）：
 
 - `router.TestAccessTokenRouteRulesCoverEveryDashboardRoute`：alipay / withdraw 路由缺 access-token 规则，别的提交带入。
 - `service/billing.go` 在 `7408b87` 之前就不是 gofmt-clean。
+
+---
+
+## 批次 N+1（2026-12-19 第二次续批：只补前面明确列出的两项）
+
+范围照前面「明确未完成」那两条，不做别的：**① 中心真中继 HTTP 端到端自成交拦截；
+② 环回冒烟的中心库从文件 SQLite 换到隔离 PostgreSQL**。不 push、不部署。
+
+### 补上的第一项：真 gin 中继端到端（`new-api d204351`）
+
+- 命令与结果：`go test ./router/ -run TestSatnetSelfTradeRelay -count=1 -v`
+  → **3 PASS**（`RejectsBeforeUpstream` 0.12s / `RejectsMissingOwner` 0.03s /
+  `AllowsWhenPolicyOff` 0.03s）。
+- 工装：复用 `router/provider_plugin_relay_test.go` 的**真中继**那套 —— 真 gin 引擎
+  （`SetRelayRouter`）+ `httptest` 网关 + `fakeUpstream` 真上游 + 真 `model.DB`/`LOG_DB` +
+  真 `TokenAuth` + 真 `Distributor` + 真 `PostConsumeQuota`；卫星候选用**真
+  `provider_nodes` 档案行**装出来（owner 映射的权威来源就是这张表）。没有 mock relay，
+  也没有只测 helper。策略只写 `common.OptionMap` 快照（带还原），不碰 DB、不碰生产配置。
+- 现场断言（不是"返回了某个码"就算过）：
+  - 自成交（owner == token 属主，默认 block）：503；`fakeUpstream.captured()` **为空**
+    = 第一跳没到上游；token 余额、`users.quota`、`quota_data` 行数/额度/token 数、
+    consume 日志条数与金额**一字不差**；排除计数 +1 而 `unknown` 不变（不是"元数据不全"）；
+    渠道仍 `enabled`（拦的是这一跳的候选，不是把渠道停掉）。
+  - 同一次请求 body 里塞 `user_id`/`user`、header 里塞 `X-User-Id` 自称别人 → 判定不变
+    （身份只认 `TokenAuth` 写进 gin 上下文的那个）。
+  - 缺 owner 的卫星渠道：同样执行前 503，上游零调用、钱不变，计入 `owner_unknown`；
+    档案行与渠道都还在。
+  - **两条反向对照**（没有它们，"未到上游、扣款不变"就是假绿）：owner 不是请求者的 token
+    → 200、上游恰好 1 次、扣款 >0、consume 日志恰好 +1 且金额 == 扣款、排除计数不涨；
+    策略显式改 `allow` → 同一渠道同一 token 照常到上游并扣款。
+
+### 补上的第二项：环回冒烟换隔离 PostgreSQL（`satnet-rs 696262d` + `new-api ef6bb50`）
+
+- 隔离闸门（三条都当场判失败，不是 skip）：DSN 必须 `postgres://` 开头、**库名必须含
+  `test`**、host 必须是 `127.0.0.1`/`localhost`/`::1`/unix socket；连上后再用
+  `current_database()` 复验一次（URI 里被动过 dbname 也抓得住）。harness 侧同样一套护栏。
+- 本次用的库：`satnet_smoke_test`（本批在 `127.0.0.1:5432` 上 `createdb -O satnet_test`
+  新建，跑前 0 张表，跑完**保留不删**）。没动 `satnet_lease_test`（别人 7 条租赁并发 +
+  9 条钱的用例的现场），没动 `satnet_e2e`，没有任何生产连接。收尾不 DROP DATABASE ——
+  A 相的 `SATSET_HARNESS_FRESH=1` 只 DROP 本 harness 清单里的表并复核 `settlement_rows=0`。
+- 命令与结果：
+  `SATSET_SMOKE_PG_DSN='postgres://satnet_test:***@127.0.0.1:5432/satnet_smoke_test?sslmode=disable' bash scripts/satset-loopback-smoke.sh`
+  → **exit 0**，`SMOKE OK（中心库=postgres db=satnet_smoke_test）`。A/B/C/D/E/G/R **每一相**
+  都由接收端自报 `db_kind=postgres db_name=satnet_smoke_test`（脚本逐相核对，脚本自己说的不算）。
+- 现场数字（PG 上）：A 4 行全 `evidence`、payout/credit 0 行、账户 0 变动；
+  B applied 5 / evidence 4，charge=531 payout=370 platform=161，settled_payout=5、
+  credits=10、supply_logs=10，重放 5 帧 ×2 → 行数 9→9、payouts 5→5；
+  C `budget_gate_closed` 新增 2 行且 applied/payout/credits/收款侧 531→531 全不变；
+  D 账户那道 `account_budget_gate_closed` 同样一分不结；
+  E satset/2 新结 3 行 `token:satmeter/1`，charge=1128 payout=787 platform=341，
+  租约 spent 531→1128；G 中心整段不在：连续失败 3 次仍继续接单（卫星账本 16→19），
+  恢复后**一次**清算新结 3 行 charge=597、spent 1128→1725、重复投递没多出一行（总行 19）；
+  F owner 缺失 404 `owner_unknown`、自成交 402 `no_grant_lease`、单独放下租约 404
+  `model_not_supplied`，三例 `consumer_ok`/`ledger_rows` 零增长；R 撤 kid 后握手/预租被拒
+  （`center refused credential: revoked`）。
+- 迁移面：harness 在 PG 上 `AutoMigrate` 全套模型（users/channels/provider_nodes/
+  satellite_registrations/settlement_*/satnet_quota_grants/sat_meter_evidence 等）建得出来，
+  顺带把中心模型在 PG 方言下的迁移跑了一遍；断言 SQL 两边同一份（去掉 `settled=1`、
+  补子查询别名这两处方言差异）。
+- 默认路径没坏：不带 `SATSET_SMOKE_PG_DSN` 复跑同一条冒烟 → **exit 0**
+  `SMOKE OK（中心库=sqlite）`，harness 逐相自报 `db_kind=sqlite`。
+
+### 本批当场重跑的闸门
+
+| 命令 | 退出码 | 数字 |
+|---|---|---|
+| `SATNET_PG_TEST_DSN=… go test ./satnet/ ./model/ ./router/ ./service/ ./middleware/ ./setting/... -count=1` | **1** | 唯一失败 = `router` 那条基线（见 §5）；`satnet` 15.777s、`model` 13.911s、`service` 15.571s、`middleware` 7.644s、`setting/*` 全 ok |
+| `SATNET_PG_TEST_DSN=… go test ./satnet/ -run PG -count=1 -v` | 0 | **9 条 PASS**（各 1.04–1.08s） |
+| `SATNET_PG_TEST_DSN=… go test ./model/ -run PG -count=1 -v` | 0 | **7 条 PASS**（0.24–0.47s） |
+| `cd satnet-rs && cargo fmt --all -- --check` | 0 | 在 `1ab6c11` 上是红的（12 文件），本批 `0508fc3` 抹平 |
+| `cargo test --workspace -j 4` | 0 | 30 个 target 全 ok、**317 passed / 0 failed**（satmeter golden 11、satnetd lease 9 / settlement 22 / consumer 25 / lib 71、satnet-trust settlement 34 / token_settle 5 / trust 14 / voucher 5…） |
+| `scripts/loopback-smoke.sh` | 0 | 本机 HTTPS + 真 ollama 那条 |
+| `scripts/multi-sat-migration-smoke.sh` | 0 | 单独跑（连跑脆弱性照旧见 §5） |
+| `scripts/check-settlement-contract.sh` / `check-directory-contract.sh` | 0 / 0 | satset/1 字段一致；目录三端字节一致 |
+| `gofmt -l satnet/satset_harness_test.go router/satnet_selftrade_relay_test.go` | 0 | 空输出（本批两个 Go 文件都干净；`service/billing.go` 的旧偏差仍未碰） |
+
+**更正 §1 那张表**：`go test ./model -run PG` 的「7 条 PASS」只有在**已 export**
+`SATNET_PG_TEST_DSN` 时才成立。本批第一次跑只在命令行前缀给了一个子命令的 env，
+`go test` 里读不到 → 7 条一律 **SKIP**（`ok 0.066s`）。SKIP 记的是没跑，不是通过。
+
+**测试目标名也过期了**：早期文档里的 `cargo test --test sat_meter`、
+`--test satspec_pin --features token-tally`、`--test multi_transport_e2e` 在今天的树上
+**都不存在**（`error: no test target named …` / `none of the selected packages contains
+this feature: token-tally`）。satmeter 的 pin 断言现在在 `crates/satmeter/tests/golden.rs`
+（11 条）与 `satnet-trust/tests/token_settle.rs`（5 条）。照抄旧命令会当场报错。
+
+### 生产/发布面复核：收费闸门仍不能自动开（本批没改任何默认值）
+
+- `satnet_setting.ClearingEnabled()` = `BoolOption("satnet.clearing_enabled", false)` → 默认 **false**；
+- `DefaultSettleBudgetPerSat = 0`、`DefaultSettleBudgetPerAccount = 0` → 就算把 clearing 打开，
+  `satnet/satset.go` 的 blocked 清单会点名这两道，整批只收证据不 mint；
+- `DefaultLeaseMaxQuotaPerSat = 0` 且 `LeaseRequired` 默认 true → 没配预留就一分钱不结；
+- `SettleTokenEnabled()` 默认 **false**、`CredEnabled` 默认 **false**、
+  `MeterEnforceAtGateway()` 默认 **true**（计量不通过在执行前拒）；
+- 自成交：`SelfTradePolicy`/`SettleSelfTradePolicy` 默认 **block**，读到非法值也按 block；
+- 全仓 grep（`.env`/`.json`/`.yaml`/`.yml`/`.service`/`.sh`）**没有**任何一处设
+  `satnet.clearing_enabled` / `satnet.credentials_enabled`，也没有 seed/迁移把它们写成 true。
+  打开钱闸门的只有受控 harness 的环境变量（`SATSET_HARNESS_CLEARING`/`_BUDGET`/`_LEASE_AMOUNT`/
+  `CRED=1` 等），冒烟默认不开（`CRED` 要显式 `=1`）。
+
+### 本批的偏差与仍未解决（照实记，不靠删检查消项）
+
+- **偏差**：为了让 §0 的 `cargo fmt --all -- --check` 闸门成立，跑了一次 `cargo fmt --all`，
+  12 个文件里含他人最近改过的 `satnetd/src/center.rs`、`lease.rs` 等。纯排版、单独一条
+  `0508fc3`，跑完整套 Rust 测试 0 失败。不是最小改动，写在这里让 diff 可解释。
+- **环境动作**：在本机 PostgreSQL（`127.0.0.1:5432`，与 `satnet_lease_test` 同一实例）
+  新建库 `satnet_smoke_test`（owner `satnet_test`）。除此之外没建、没删、没清任何东西。
+- **仍未解决**（都需要真实世界动作，不是再写一条测试能关掉）：公网 CA/域名/`/etc/satnetd/tls`
+  那份可部署证书、目录 `spki_pin` 的真实下发、CA 轮换与凭据撤销的运维演练、satmeter 换 pin 的
+  灰度、`lease → clearing → settle_token` 的放量与回滚演练、54 模型里 `not_meterable` 的边界复核、
+  owner 快照 5s TTL 的窗口实测、`satset` 与 `multi-sat` 冒烟连跑时握手仍脆弱、
+  `router` 那条 dashboard/withdraw/alipay 路由基线仍红（别人的账，本批没碰）。
+- 本批**不 push、不部署、不发布**；`satnet-rs` 没有 remote，push 对它物理上不成立。
