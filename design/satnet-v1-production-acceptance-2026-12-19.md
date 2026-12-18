@@ -15,6 +15,17 @@
 `epay-alipay-bridge/` 原样留着）、不改他人文件。需要真实外部证书/密钥才能证的部分
 **没有伪造完成**，在下面明确列为未证。
 
+本批的本地提交（都在主树，未 push）：
+
+| 仓库 | 提交 | 内容 |
+|---|---|---|
+| `satnet-rs` | `a6f5ba5` | `TlsSlot` 热轮换 + 轮换可观测（`/healthz` tls 段、`/metrics` `satnetd_tls_*`）+ `/metrics` 前导空格缺陷修复 + `gen-tls-cert.sh` 输出 SPKI pin + `tls-19191-check.sh` 第 8 步 + `loopback-smoke.sh` 登记 owner 与 4g/4h + `tests/tls_rotation.rs`(3) |
+| `satnet-rs` | `6289642` | 验收矩阵与实现状态文档（本轮退出码、基线无关失败） |
+| 根仓 | `addfb64` | `stub-rs/src/httpclient.rs` 多根 CA bundle 可测 + 本文档 |
+
+提交后再跑的一次确认（用提交后的树重新编译）：`tls-19191-check.sh` **TLS_POST_EXIT=0**、
+`loopback-smoke.sh` **LOOP_POST_EXIT=0**。
+
 ---
 
 ## 1 本轮精确退出码（主树复跑，逐条可复现）
@@ -37,6 +48,7 @@ Go（`new-api`，全部 `GOWORK=off`）：
 | `go test ./satnet/...` | 0 | 10s |
 | `go test ./model/...` | 0 | 17s |
 | `go test ./service/...` | 0 | 21s |
+| `go test ./...`（整个主模块） | **1** | 687s：**53 个包 ok**，唯一失败是 `router`（基线无关，见 §5） |
 | `go test ./router/...` | **1** | 基线无关，见 §5 |
 | `cd tokenkit && go test ./...` | 0 | 2.382s |
 | `cd pluginkit && go test ./...` | 0 | 6.085s |
