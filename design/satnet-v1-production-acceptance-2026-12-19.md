@@ -258,3 +258,68 @@ Go（`new-api`，全部 `GOWORK=off`）：
 - 本轮修掉的一条真缺陷（在 HEAD 里，`e375336` 带入）：`/metrics` 的 `format!` 跨行续写把缩进带进字符串，
   `satnetd_center_last_fail_unix`、`satnetd_settlement_gate_closed` 两行带前导空格印出 ——
   Prometheus 文本不认、`grep '^satnetd_… '` 读成「没有这一项」。已修并加格式断言。
+
+
+---
+
+## 批次 N（2026-12-19 续，本地收敛；不 push、不部署、不连生产）
+
+### 已实测（有命令可复跑）
+
+1) **satmeter/1 扩容 + 逐模型准入登记**（`new-api b943fda` / `satnet-rs 1ab6c11`）
+   - 支持表 31 → **54 模型**，golden 29 → **35 条**；规范修订号 `2aaf4418c34ebd99a1eba0337b2485e7406c24ef89debbd31058abc6f96fb6a5`，
+     Go `tokenkit/spec/satmeter-v1.json` 与 Rust `crates/satmeter/spec/satmeter-v1.json` 字节一致。
+   - 新增 `model_admission`：`basis`（`library` = 钉死的 tiktoken-go v0.8.1 自己能解析；`family:<anchor>` = 同家族推得；
+     `declared:` = 只有人工声明，测试不背书）+ `not_meterable`（**中心价表里有价、但口径上算不准** 的模型，逐条写理由；
+     例：`gpt-5.6-sol`  ratio 2.5 但有价 ≠ 可精确复算 → 前置拒绝 `meter_unsupported_model`，不放行保旧路）。
+   - 证据测试：`TestLibraryBacksLibraryAndFamilyBasis`（basis 声称库能算的模型，必须逐 token id 与词表对得上）、
+     `TestExcludedModelsAreActuallyRejected`（登记为不计量的模型必须真被拒）、
+     `satnet/satmeter_price_parity_test.go`（内置主力价表 × 计量表互相解释得通；只进一张表 = 判红，
+     即「默认逐新模型管控」）。
+   - 复跑：`cd new-api/tokenkit && go test ./...`；`cd satnet-rs && cargo test -p satmeter`。
+   - 「本次调用临时兼容」与「上线兼容」的区别已落成数据：临时兼容只存在于单次调用的诊断里，
+     进表必须由 `model_admission` 登记；未登记 = 表外 = 执行前拒绝。stub usage / 字符估算在任何路都不是权威。
+
+2) **satset/2 + 租约结算钱路迁本地独立 PostgreSQL 实测**（`new-api e01d4e1`，`satnet/satset_pg_test.go`）
+   - 夹具后端参数化（`satSetBackend`）：同一套用户/节点/登记/租约/批次签名夹具，可换 SQLite 或 Postgres。
+     PG 侧显式 `SetMainDatabaseType(postgres)`（否则 `lockForUpdate` 静默不加 `FOR UPDATE`，并发断言就是自欺）、
+     连接池 24（单连接下「并发」退化成一个队列）。
+   - 9 条用例：完整钱路（中心重算 / 守恒 / 双方入账 / payout settled / 2 条 credit marker / 批次水位与行数落库；
+     消费侧只扣租约划转额，**不得再动 users.quota**）；幂等重放 ×3 + 部分重叠；8 路并发重复投递（恰好 1 路声称结钱、
+     payout=1、credit=2、租约扣额恰好一行）；流水回滚（表不可用 → 证据 durable + 行回 pending + 余额不动 + credit 零残留，
+     恢复后对账补结恰好一次，再对账/再重放都不动钱）；6 路并发认领同一行（总入账恰好一行 charge）；
+     双星同一账户 + 账户硬顶并发（不被越过，被拦行 evidence 且理由必须是 `account_budget_exceeded`、不带金额）；
+     租约到期后新行不得再用该租约付钱 + 清扫一次回补恰好 `granted-spent`、二次清扫 0 动作、`granted = spent + returned` 闭合；
+     清算关 / 租约上限 0 时证据照收、一分不 mint。
+   - 复跑：`SATNET_PG_TEST_DSN='postgres://satnet_test:***@127.0.0.1:5432/satnet_lease_test?sslmode=disable' go test ./satnet/ -run PG -count=1`；
+     **未设 DSN 时 9 条一律 SKIP**（记的是没跑，不是通过）；DSN 库名不含 `test` 直接拒绝跑。
+   - 同一 DSN 下 `go test ./model -run PG`（7 条租约并发）与 `go test ./satnet`（SQLite 全套）同时 `ok`，互不污染。
+
+3) **owner 缺失阻断「正式 token 付费」而不只是留证据**（`satnet/satset_token_owner_guard_test.go`，5 条）
+   - satset/2 + 卫星凭证这条路上，凭证合法 / 租约充足 / 价表有价 / 模型在表内，**只差节点归属查不到**：
+     必须 `verdict=evidence` + `skip_reason ∈ {node_unknown, owner_unknown}`，且 charge/payout/platform 全 0，
+     租约划转额不动、payout 0 行、credit 0 行、三个账户余额都不变（`assertNoMoneyAnywhere`）。
+   - 中心自己也量到 `sat_meter_evidence` **不能**顶开归属闸（计量对得上 ≠ 知道供给方是谁）。
+   - 字符数不得参与 token 计价：同一 token 用量，行上字符数放大 1000 倍，额度一分不变
+     （独立复算 = 中心 `(prompt + completion×补全倍率) × 模型倍率 × 分组倍率`）。
+   - contract 字符口径两条关法都不结钱：没配中心合同单价 → `contract_price_missing`；
+     合同总闸关（生产默认）→ `contract_pricing_disabled`。`chars/4` 粗估在 satset/2 上只能被点名拒绝，
+     不得降级成任何可结钱的口径。
+
+### 明确未完成（不作为验收、不为此删检查）
+
+- **中心真实 relay 的 HTTP 端到端自成交拦截**：仍未做。现有覆盖是 service/unit 级
+  （`service.AppendSatnetSelfTradeExclusion` + `model/channel_constraint.go` + `middleware/distributor.go`）
+  与卫星侧执行前排除 + 批量结算路径整行不产生钱；缺的是「真实 HTTP 路由 + 可信身份 + 同一账户既是 owner 又是 consumer
+  → 执行前 4xx、不产生 usage/quota/ledger」这一段。要补的最小条件：一条真 gin 路由（含 distributor）、
+  一个 owner 与 token 归属同账户的通道、断言响应码与两侧计数器/流水都不变。
+- **loopback smoke 的库仍是文件 SQLite**：本轮迁的是**中心接收端钱路（真实 handler）**到 PG。
+  `satset-loopback-smoke.sh`（真 satnetd + 真 stubd + 真接收端）要用 PG，需要给 `satset_harness_test.go`
+  加与 `satSetBackend` 同形的 driver 开关 + 每轮 `TRUNCATE … RESTART IDENTITY CASCADE` 清理；未做，记为下一步。
+- 生产三道闸（`satnet.clearing_enabled` / `lease_max_quota_per_sat` / `settle_token_enabled`）本轮**未改默认值**，
+  仍默认关；本批次没有任何生产访问、未 push、未部署。
+
+### 基线（本轮未动、也不算本轮失败）
+
+- `router.TestAccessTokenRouteRulesCoverEveryDashboardRoute`：alipay / withdraw 路由缺 access-token 规则，别的提交带入。
+- `service/billing.go` 在 `7408b87` 之前就不是 gofmt-clean。
