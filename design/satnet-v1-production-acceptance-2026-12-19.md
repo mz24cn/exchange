@@ -277,6 +277,25 @@ Go（`new-api`，全部 `GOWORK=off`）：
   （`set -o pipefail` 不被 /bin/sh 接受）；用 `bash` 分别 0 / 0，且第一条要求 `go` 在 PATH。
 - `multi-sat-migration-smoke.sh` 与 `satset-loopback-smoke.sh` **连跑**时前者 `EXIT=1`
   （握手连不上尚未退净的中心 harness）；单独复跑 **EXIT=0**（12 步全过）。
+- **satset 冒烟 G 相（中心整段不在 → 恢复后一次清算）在 HEAD 上间歇红**，且**与这次换库无关**
+  （SQLite 默认路径 3 跑 3 绿；PG 隔离库同一提交 12 跑 **4 红 8 绿**：PG2/PG3 ✓、PG4 ✗、s1 ✗、s2 ✗、
+  s3–s9 ✓×7；s1/s2 只证明那条等式确实触发了 —— 打印时撞上我当场改脚本导致的 SyntaxError，
+  所以那两次的红字不作证据，签名以 PG4 的库内实查为准）。现场（PG4，`applied 7→9，新增 2 != 新行 4`）：
+  `settlement_rows` 里 seq16/17 两行 `usage_source=token:satmeter/1`、`verdict=evidence`、
+  `skip_reason=sat_declared_not_settleable`、`sat_settleable=false`、`sat_refuse_reason=meter_token_gate_closed`、
+  `needs_review=false`，中心侧 charge/payout/platform 全 0；而卫星账本里这两行**有完整计量**
+  （自报 charge 203 / 185，`voucher_sig`/`meter_evidence`/`meter_spec_digest` 都在），租约
+  `satnet_quota_grants.spent=1340` 已把它们扣掉，中心已结 applied 行合计只有 788。
+  机制：G 相把中心整个杀掉再在新端口起，卫星靠重启重连；重启丢掉握手带回的「中心声明计量口径」，
+  outbox 第一次投递常抢在那行日志（`声明计量口径 proto=satset/2 token_enabled=true`）之前 —— 此刻
+  `SettlePolicy.token_settle_enabled=false`，`meter_verdict` 判 `meter_token_gate_closed`，行被标不可结，
+  批次随即被中心 ack（replay 里是 `already_acked:sat_declared_not_settleable`），**之后再不会补结**。
+  方向是 fail-closed（没确认中心策略就不 mint 钱）没错，错在 **ack 之后没有补结路径、也不标 needs_review**：
+  这三行成了「消费侧租约已扣、生产侧永远拿不到钱、运维看不见」的死证据行。
+  修它要动产品（握手未带回计量声明前不 flush outbox / 把「策略未确认」的 ack 标成可重试 /
+  中心对 `meter_token_gate_closed` 的行开补结通道并打 needs_review），本批按「只补两项」不动。
+  本批只把断言的诊断加硬（打印未结行的 `sat_refuse_reason`、卫星自报金额、租约 spent 与已结合计），
+  **没有放宽那条等式**；这条新诊断至今没在真失败上打印过一次（复跑没再红），只过了 `bash -n`。
 - 本轮修掉的一条真缺陷（在 HEAD 里，`e375336` 带入）：`/metrics` 的 `format!` 跨行续写把缩进带进字符串，
   `satnetd_center_last_fail_unix`、`satnetd_settlement_gate_closed` 两行带前导空格印出 ——
   Prometheus 文本不认、`grep '^satnetd_… '` 读成「没有这一项」。已修并加格式断言。
@@ -387,8 +406,11 @@ Go（`new-api`，全部 `GOWORK=off`）：
   A 相的 `SATSET_HARNESS_FRESH=1` 只 DROP 本 harness 清单里的表并复核 `settlement_rows=0`。
 - 命令与结果：
   `SATSET_SMOKE_PG_DSN='postgres://satnet_test:***@127.0.0.1:5432/satnet_smoke_test?sslmode=disable' bash scripts/satset-loopback-smoke.sh`
-  → **exit 0**，`SMOKE OK（中心库=postgres db=satnet_smoke_test）`。A/B/C/D/E/G/R **每一相**
+  → 首跑 **exit 0**，`SMOKE OK（中心库=postgres db=satnet_smoke_test）`。A/B/C/D/E/G/R **每一相**
   都由接收端自报 `db_kind=postgres db_name=satnet_smoke_test`（脚本逐相核对，脚本自己说的不算）。
+  **但同一提交复跑会间歇红在 G 相**（同一条命令换库后共 12 次跑，**4 红 8 绿**），根因是产品的
+  离线恢复时序，不是这次换库 —— 见 §5 那条实锤，这笔账不记成本批引入，但**冒烟状态就是红的**，
+  不能拿首跑的绿当验收。
 - 现场数字（PG 上）：A 4 行全 `evidence`、payout/credit 0 行、账户 0 变动；
   B applied 5 / evidence 4，charge=531 payout=370 platform=161，settled_payout=5、
   credits=10、supply_logs=10，重放 5 帧 ×2 → 行数 9→9、payouts 5→5；
@@ -405,7 +427,7 @@ Go（`new-api`，全部 `GOWORK=off`）：
   顺带把中心模型在 PG 方言下的迁移跑了一遍；断言 SQL 两边同一份（去掉 `settled=1`、
   补子查询别名这两处方言差异）。
 - 默认路径没坏：不带 `SATSET_SMOKE_PG_DSN` 复跑同一条冒烟 → **exit 0**
-  `SMOKE OK（中心库=sqlite）`，harness 逐相自报 `db_kind=sqlite`。
+  `SMOKE OK（中心库=sqlite）`，harness 逐相自报 `db_kind=sqlite`（换库后共跑 2 次，2 绿）。
 
 ### 本批当场重跑的闸门
 
@@ -456,5 +478,6 @@ this feature: token-tally`）。satmeter 的 pin 断言现在在 `crates/satmete
   那份可部署证书、目录 `spki_pin` 的真实下发、CA 轮换与凭据撤销的运维演练、satmeter 换 pin 的
   灰度、`lease → clearing → settle_token` 的放量与回滚演练、54 模型里 `not_meterable` 的边界复核、
   owner 快照 5s TTL 的窗口实测、`satset` 与 `multi-sat` 冒烟连跑时握手仍脆弱、
-  `router` 那条 dashboard/withdraw/alipay 路由基线仍红（别人的账，本批没碰）。
+  `router` 那条 dashboard/withdraw/alipay 路由基线仍红（别人的账，本批没碰）、
+  **G 相离线恢复的「不可结行永不补结」**（见上，PG 12 跑 4 红，SQLite 3 跑 3 绿）。
 - 本批**不 push、不部署、不发布**；`satnet-rs` 没有 remote，push 对它物理上不成立。
