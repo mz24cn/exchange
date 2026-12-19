@@ -93,8 +93,11 @@
 ## 4. 中心/卫星分工的硬边界
 
 1. **中心不发推理请求**，卫星不向中心借道访问桩。
-2. **卫星鉴权读的是缓存**：批量 `SELECT` 用户/token/余额/额度 → 本地缓存（TTL + 版本号），
-   热路径不逐请求查中心库（需求 5）。批量写回同理（上报批次）。
+2. **卫星鉴权读的是缓存**：热路径不逐请求查中心库（需求 5），批量写回同理（上报批次）。
+   落地形态已按 §1.10 裁定为**中心签发、卫星缓存**而不是卫星直连中心库：satcred/1 只下发
+   SHA-256 摘要 + 额度 + epoch，租约（`satnet_quota_grants`）由中心签发、卫星本地记账；
+   satnet-rs 里没有任何数据库客户端（`grep -rn "postgres\|sqlx" satnet-rs/crates` 只命中注释）。
+   「批量读取 + 本地缓存」这一意图不变，只是批量通道是签名 WSS 而不是 DB 连接。
 3. **主账本在中心**：卫星本地账本是 *待清算* 的追加账本；只有中心 ack 的水位之后的余额才算最终。
 4. **卫星可信度分级**：官方卫星额度高、抽查少；第三方卫星额度低、授权窗口短、抽查多（02 §3.2 保留）。
 5. **桩不可信**：桩的模型声明、usage 都是"声明"；卫星用观测值对照，异常进证据队列，不直接全网定罪。
@@ -113,9 +116,30 @@
 | U4 | 桩本机入口是否默认开启（多用户机器上的访问控制） | 默认开、只绑回环；非回环需显式配置 |
 | U5 | 消费凭证是继续 `sk-` 还是换短期 token | 两种都验，`sk-` 为默认兼容路 |
 | U6 | 卫星之间的"排空迁移"是否由中心参与排序 | 中心只给目录与权重，排序在桩/卫星本地算 |
-| U7 | 上报通道形态（直读 DB vs `/control/v1/settlement-batches`） | 先直读/直写中心库（需求 5 明确允许），API 形态留接口 |
+| U7 | 上报通道形态（直读 DB vs `/control/v1/settlement-batches`） | **已裁定并落地（2026-12-19 复核）**：走签名 WSS 批接口 `satset/1`+`satset/2`（`wss://<center>/satnet/settle`，`ws://` 只允许回环），卫星不持有任何中心库连接；"直读/直写中心库"这一形态**未实现也不需要**，需求 5 的"批量 + 缓存"意图由签名批次满足 |
 
 ---
+
+### 5.1 钱路闸门：代码默认值与"要上线才显式打开"的清单（2026-12-19 逐条对着代码核过）
+
+下表是**代码里的默认值**（`new-api/setting/satnet_setting/`），不是本文的拟定值：
+
+| 开关 | 代码默认 | 关掉时现场是什么 |
+|---|---|---|
+| `satnet.clearing_enabled` | `false` | 只收证据、不 mint 账户钱 |
+| `satnet.settle_token_enabled` | `false` | 不按 token 结钱，行落 evidence 形态 |
+| `satnet.credentials_enabled` | `false` | 中心不签发/不吊销 satcred/1 凭证 |
+| `satnet.lease_max_quota_per_sat` | `0` | 不向卫星签发租约额度（清了也不结） |
+| `satnet.settle_budget_quota_per_sat` / `_per_account` | `0` / `0` | 缺任一硬顶 → `budget_gate_closed` / `account_budget_gate_closed`，一分不结 |
+| `satnet.lease_refund_enabled` | `false` | **上线安全前置**：批量退款连异常清单都不读，结果里写 `gate_closed` |
+| `satnet.lease_refund_scope` | `off` | 即使开了闸，不点名形态（`unsettled`/`invisible`/`all`）就逐笔转人工 |
+| `satnet.lease_refund_allow_protected` | `false` | 受保护旧声明一律人工，不自动退 |
+| `satnet.lease_refund_max_per_run` | `20`（硬上限 200） | 单轮退款笔数封顶 |
+| `satnet.deferred_sweep_secs` | `30`（非法值回落 30） | 补结扫描周期；扫描每轮自读闸门，闸门关只统计不 mint |
+
+数据面（不动钱，但要知道）：`SATNET_ENABLED` 默认 `true`（中心接受桩隧道并起内部代理），
+`SATNET_PROXY_ADDR` 默认 `127.0.0.1:3101` 只绑回环；桩本机入口默认 `127.0.0.1:19191`；
+卫星 `satnetd` 默认监听 `0.0.0.0:19191`，**非回环且没有证书 = 拒启动**（冒烟阶段 7 断言）。
 
 ## 6. 分阶段落地（本仓库实际推进顺序）
 

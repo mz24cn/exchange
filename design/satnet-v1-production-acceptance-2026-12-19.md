@@ -579,3 +579,136 @@ satnet-rs main              70cfe4a  7 files, +1195 −15    （上一提交 936
 - `gofmt`：本批改动的文件全部已格式化；仓库里 `e2e/doc_parse_test.go`、`service/billing.go`、
   `tokenkit/satmeter.go` 先前就未格式化，未碰（不改他人文件）。
 - 本批**不 push、不部署、不连生产**。
+
+---
+
+## 批次 N+3（最终交叉验收：只核对原始十条 + 默认配置 + 文档，不扩范围、不重构、不 push）
+
+边界：本轮**没有改动任何可执行代码**。改动只有三处文案：本文件（本节）、
+`satnet-v1-requirements-and-decisions.md`（§4.2 与 §5 U7 两处过期表述改对、新增 §5.1 代码默认闸门表）、
+`satnet-rs/crates/satnetd/config.example.toml`（一条过期注释：它还写着"中心侧目前没有 satset/1 接收端"，
+而 Go 中心早已挂 `GET /satnet/settle`；示例里的 `#[center] / #enabled = false` 保持注释不动）。
+不 push、不部署、不连生产；三仓工作树除 §0 那两条别人留的未跟踪项外干净；除下面那条卫星样例注释外，
+没有任何可执行代码或默认值被改动。
+
+### 三仓 HEAD（当场复取）
+
+| 仓 | 分支 | HEAD | 备注 |
+|---|---|---|---|
+| 根仓（含 stub-rs、design/） | `main` | 本节文档的提交（`git log -1`） | ahead `origin/main` 11 条，全部未 push |
+| `new-api` | `satset-center-v1` | `9ce9f9a` | 与批次 N+2 相同；分支无 upstream，本地提交未 push |
+| `satnet-rs` | `main` | `08571dc` | = 批次 N+2 的 `70cfe4a` + 一条**纯注释**提交（样例配置里那条过期说明）；无 remote（卫星不开源），从这个仓推不出去 |
+
+### a) 原始十条（`design/pasted-text-1797441405888.txt`）逐条一句话
+
+1. **本机模型直访 + 服务状态上报**：桩本机入口默认 `127.0.0.1:19191`（`DEFAULT_LOCAL_LISTEN`），
+   命中本地引擎就直接打本地引擎不绕卫星（`stub-rs/src/localapi.rs`），引擎被占即时发 `capacity`
+   （`stub-rs/src/frames.rs` `T_CAPACITY`）——已实现，细节见 §2 R1。
+2. **无需知晓卫星地址、名录择优、动态漂移**：satdir/1 中心签名目录 + epoch 单调 + 缓存落盘
+   （`stub-rs/src/satdir.rs`：`epoch <= 已接受` 直接拒、`accepted_epoch` 落盘，重启不回退旧目录）
+   ——已实现；`weight` 的运维语义仍只有代码没有审批流（§2 R2 的未完成项）。
+3. **卫星是中心的可信任方、桩不是；卫星不开源、桩开源**：中心只信自己持久化的证据与签发，
+   桩的模型声明/usage 一律按"声明"对照；闭源边界由根仓 `.gitignore` 的 `satnet-rs/` 挡住——已实现（§2 R3）。
+4. **卫星侧大模型接口 + 鉴权 + 转发桩隧道 + 用量统计 + 积分转移 + 上报中心**：satnetd 消费入口
+   跑通 satset/1 与 satset/2，逐行凭证由中心验签后落账——已实现（§2 R4/R10）；但卫星目前只认
+   配置文件里的 `[[consumer_token]]`，中心 satcred/1 下发默认关（`satnet.credentials_enabled=false`）。
+5. **通信用简单办法 + 鉴权/预扣费批量读 + 本地缓存**：落地形态是**签名 WSS 批量**（satset/1、
+   satset/2、satcred/1）而不是卫星直连中心库——satnet-rs 里没有任何数据库客户端（全库 grep
+   `postgres|mysql|sqlx` 只命中一条注释）——已实现，形态按原文第 10 条裁定，本轮把 §4.2/U7 的旧措辞改对。
+6. **卫星下线经隧道告知并迁移、中心短时下线不影响推理**：drain 广播 + `drain_grace_secs` 宽限 +
+   中心不可达时数据线照跑（多卫星迁移冒烟 `satnet-rs/scripts/multi-sat-migration-smoke.sh`：此前批次
+   单独复跑 EXIT=0、12 步全过，见 §5；本轮未再复跑）——已实现；
+   中心侧排空/撤销的运维演练仍是文档（§2 R6）。
+7. **卫星开发落在 `satnet-rs`，鉴权/用量/费用转移从中心搬过去**：中心只留目录、主账本、策略签发，
+   鉴权与计量在卫星（satcred/1 + satmeter）——已实现（§2 R7/R9）。
+8. **渠道注册保留、推理隧道必须连卫星**：注册线仍连中心建档，推理 req/resp_* 只走卫星隧道——已实现（§2 R2/R3）。
+9. **对外 19191、HTTPS 建连升 WSS、不用三个月过期的 SSL 证书**：私有 CA + 追加信任根 + 严格 SPKI pin
+   + leaf 热轮换（`design/satnet-v1-trust-and-certificates.md`），且冒烟阶段 7 断言"非回环监听且无证书 = 拒启动
+   （退出码 1）"——已实现；真实 CA 的签发/吊销流程仍是运维事项（§2 R8）。
+10. **抵触处以当前描述为准，不详/矛盾处自行推理**：本轮据此把两处与现场不符的旧措辞就地改正
+    （`satnet-v1-requirements-and-decisions.md` §4.2"批量 SELECT 中心库"、§5 U7"先直读/直写中心库"），
+    并把钱路闸门的**代码默认值**写进该文 §5.1——已按此裁定，未新增待办。
+
+### b) 本轮当场复跑的实锤（都在上表 HEAD 上，命令可复跑）
+
+| 命令 | 退出码 | 当场结果 |
+|---|---|---|
+| `go vet ./satnet/ ./model/ ./setting/satnet_setting/ ./router/` | **0** | 无输出 |
+| `go test ./setting/satnet_setting/ -count=1 -v` | **0** | 11 条 PASS（含 `TestLeaseRefundGatesDefaultClosed`、`TestLeaseRefundScopeOnlyAllowsNamedKind`、`TestLeaseRefundMaxPerRunBounded`、`TestSettleBudgetGateDefaultsClosed`），`ok 0.026s` |
+| `SATSET_HARNESS_FRESH=1 SATNET_PG_TEST_DSN='postgres://satnet_test:…@127.0.0.1:5432/satver_refund_test?sslmode=disable' go test ./satnet/ -run 'PGLeaseRefund\|PGRefundAndDeferred\|PGConcurrentLeaseRefunds\|LeaseAnomalyKindWords' -count=1 -v` | **0** | 8 条退款 PG 用例 + 1 条跨层词表锁全 PASS，各 1.18–2.32s，`ok 10.705s` |
+| 同上 DSN，`go test ./satnet/ -run PG -count=1 -v` | **0** | **24 条 PASS**（补结 + 退款 + 幂等并发），`ok 29.476s` |
+| 同上但库 `satver_lease_test`，`go test ./model/ -run PG -count=1 -v` | **0** | **7 条 PASS**（真 PG 租约并发），`ok 2.691s` |
+| `SATSET_SMOKE_PG_DSN='…/satver_smoke_test?sslmode=disable' bash satnet-rs/scripts/satset-loopback-smoke.sh` | **0** | `SMOKE OK（中心库=postgres db=satver_smoke_test）`：证据阶段不铸钱 / 缺任一预算硬顶不铸钱 / 账户跨卫星那道缺位也不铸钱 / 清算阶段守恒 / 重放不重复 / 重启不重交 / 目录到卫星验签落地 / satset/2 按 token 结算 + 逐行凭证 + 中心验签 / owner 缺失与自成交在执行前被拒 / 凭证吊销后拒收 / 非回环无证书拒启动 |
+| `cargo fmt --all -- --check`（satnet-rs） | **0** | 无输出 |
+| `cargo test --workspace`（satnet-rs） | **0** | **335 passed / 0 failed / 0 ignored** |
+
+两条**与本轮无关的基线红**，照实记、不算本批引入：`router.TestAccessTokenRouteRulesCoverEveryDashboardRoute`
+仍 FAIL（`panel route GET /api/user/alipay/notify must be declared exactly once` 等，来自别人提交 `cc5cb55`
+的提现/支付宝路由）；`gofmt -l service/billing.go` 仍红（自 `7408b87`）。本轮没碰这两个文件。
+`SATNET_PG_TEST_DSN` 未设时上面那批 PG 用例是 **skip——记"没跑"，不是"通过"**。
+
+### 退款与补结这条链本轮复核到的边界（不看代码想不全的几条）
+
+- **不与 request_id 重复二账**是持久事实而不是内存标志：`model/satnet_grant_refund.go` 上
+  `uniqueIndex idx_grant_settle_refund (grant_id, request_id)`；并发撞同一笔只退一次
+  （`TestSatSetPGConcurrentLeaseRefundsCreditOnce` 当场 PASS）。
+- **退了就不许再扣、也不许再结**：`leaseRefundGuardTx` 在 `SettleSatnetGrantTx` 的两条路径（找到 marker /
+  没有 marker）都被调用；mint 侧守卫视 `HasLeaseDeductionRefund`；补结侧 `SweepDeferredRowsOnce` 先查
+  退款凭据，已有凭据的行直接转 audit——`TestSatSetPGRefundAndDeferredCompensationDoNotBothPay` 当场 PASS。
+- **金额只取中心自己的持久扣划凭据**（`satnet_grant_settles.amount`），不取卫星自报 charge、不取调用方数字；
+  退款**不**回退 `grant.spent`，那笔请求仍占租约额度，防同一 request 再花一遍。
+- **有效合法 usage 的补结边界**：`satnet.clearing_enabled=false` → 只统计不 mint；缺任一预算硬顶 →
+  `budget_gate_closed` / `account_budget_gate_closed`（冒烟阶段 C/D 现场复现）；补结次数封顶
+  `maxDeferredAttempts=10`，超限转 audit；正常已清算/已 applied 的行判为 `already_settled` 跳过；
+  钱的认领相位未开的行**拒绝**而不是自动退。
+- **必须转人工、不许自动绕过的形态**：scope 未点名（`manual_required:scope_not_declared`）、缺归属/
+  缺 grant 主人/只有卫星自报没有扣划 marker、受保护旧 policy epoch、钱包额度上限、自成交退款条件——
+  逐条有 PG 用例点名（`TestSatSetPGLeaseRefundRejectsMissingAttribution`、
+  `TestSatSetPGLeaseRefundProtectedLegacyNeedsAuthorization`）。
+- **真 PG 与锁**：`model/locking.go` 的 `lockForUpdate` 发 `SELECT … FOR UPDATE`，SQLite 有意跳过（没有该语法）；
+  上述并发/幂等结论只在隔离 PG 库里成立，SQLite 绿灯不算证据。
+
+### 本轮为让 PG 实锤成立所做的本地环境动作（如实记，不改代码）
+
+- 本机 PG16 上把测试角色 `satnet_test` 的口令重设成一个本地值（这台机器上没有生产库，生产在 172.28.233.51）。
+- 新建四个**由测试角色 own** 的隔离库：`satver_refund_test`、`satver_def_test`、`satver_lease_test`、
+  `satver_smoke_test`（库名含 `test`、只连 127.0.0.1、只清冒烟自己的表）。
+  原因：PG 15+ 起 `information_schema` 只把对象暴露给 owner，GORM 的 `AutoMigrate` 因此看不见已存在的表——
+  用旧库（`satnet_*_test`，owner=postgres）复跑会撞 `建表失败: relation "users" already exists`（SQLSTATE 42P07），
+  当场 8 条全红。这不是 HEAD 缺陷，是环境噪声；但**下一个人复跑必须带 `SATSET_HARNESS_FRESH=1`
+  且用测试角色 own 的库**，否则这批"PG 实锤"复现不了。
+
+### 实际配置文件里有没有"残留的拟定默认值"（按用户要求专查一遍）
+
+- 全仓 grep（`*.toml`/`*.env*`/`*.yaml`/`*.yml`/`*.json`/`*.sh`/`*.conf`/`*.service`，排除 `target/`、
+  `node_modules/`）：**没有任何一份文件把钱路开关写成开启值**。这些键只在代码默认值、运行期
+  `option` 表和冒烟脚本自己的进程里出现；也没有 seed/迁移把 `clearing_enabled`、`credentials_enabled`、
+  `settle_token_enabled` 或 `lease_refund_enabled` 写成 `true`。
+- 唯一"默认就是开"的是**数据面**：`SATNET_ENABLED` 默认 `true`（中心接受桩隧道并起内部代理，
+  `SATNET_PROXY_ADDR` 默认 `127.0.0.1:3101` 只绑回环）。它出现在 `new-api/scripts/s1/setup.sh`
+  （本机 3002 + `/tmp` 全新库的开发环境）里；`scripts/satnet-prod/set-center-timeouts.sh` 只挪超时
+   env 锚点，不碰任何钱闸。**要上线必须先显式开钱闸**，不存在"忘了关"的现网文件。
+- 卫星随包样例 `crates/satnetd/config.example.toml`：`[[consumer_token]]` 是本地测试凭据、
+  `#[center] / #enabled = false` 保持注释、`#lease_amount_micro = 0`。本轮只改它那条过期注释
+  （"中心侧没有 satset/1 接收端"已不成立），改后 `cargo test -p satnetd --lib example` **3 条 PASS**，
+  含 `example_documents_every_center_key_and_stays_disabled`。
+- 结论：本轮**没有**需要关掉或改掉的"拟定默认值"残留；生产要开必须显式写 option/env，这一条现在成立。
+
+### c) 仍然阻断上线的真实外部条件（不是自选待办，指回 §3/§4）
+
+真实证书链落地（私有 CA 签发、信任根分发、SPKI pin 登记与热轮换的运维流程）、中心目录发布与 epoch
+推进的操作流程、`lease_max_quota_per_sat` → `clearing_enabled` → 两个 budget 硬顶 → `settle_token_enabled`
+的灰度顺序与回滚演练、satcred/1 凭证下发/吊销在真环境的演练（现网消费入口目前仍靠卫星本地
+`[[consumer_token]]`，中心下发默认关）、satmeter 规范升级 runbook 与中心价表版本对齐、以及
+"哪些退款形态允许自动"这一条仍未拍板的政策选择。
+
+本轮按默认关交付并把它写成**上线前置条件**：`satnet.lease_refund_enabled=false` 与
+`satnet.lease_refund_scope=off` 不是可选项；真要用退款时先只开只读预览
+（`GET /api/provider/settlements/lease-refunds`），再 `confirm=request_id` 点名单笔，最后才谈批量与 scope。
+
+### d) 交付性质与最小下一步
+
+本轮结论只到"十条与默认配置交叉核对完、过期文档表述已改对、钱路闸门默认全关已在代码与文档两侧核过"，
+**没有**把这套东西宣布为可上线，也没有新增自选任务清单。最小下一步仍是 §4 那份可验证断言，第一步是现网
+**只读**核对：`GET /api/provider/settlements/deferred` 与 `GET /api/provider/settlements/lease-refunds`
+在真库上出清单、闸门字段显示 `gate_closed`，再按 §4 顺序逐闸放量；本轮不 push、不部署、不连生产。
