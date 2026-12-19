@@ -481,3 +481,101 @@ this feature: token-tally`）。satmeter 的 pin 断言现在在 `crates/satmete
   `router` 那条 dashboard/withdraw/alipay 路由基线仍红（别人的账，本批没碰）、
   **G 相离线恢复的「不可结行永不补结」**（见上，PG 12 跑 4 红，SQLite 3 跑 3 绿）。
 - 本批**不 push、不部署、不发布**；`satnet-rs` 没有 remote，push 对它物理上不成立。
+
+## 批次 N+2（资金异常处置收口：补结 + 「扣租约未结」的受控退款）
+
+只补前面已点名的两件事，没开新功能：**中心侧补结**（自己没结算的行按同一套判定再结一次）
+与**退款**（消费者已被扣、钱没结的租约额度退回）。默认不动钱。
+
+### 本地 HEAD（三仓，工作树干净）
+
+```
+new-api   satset-center-v1  9ce9f9a  27 files, +4181 −18   （上一提交 68f5a93）
+satnet-rs main              70cfe4a  7 files, +1195 −15    （上一提交 936b3d0）
+                              含新文件 crates/satnetd/src/meter_state.rs（436 行 / 18,420 B）
+设计仓（本文件所在）        main      见本提交
+```
+
+`new-api` 分支没有 upstream，`satnet-rs` 没有 remote：两笔都只在本地。
+
+### 落了什么（一句一条，代码名可 grep）
+
+| 层 | 内容 |
+|---|---|
+| 补结 | `SettlementRow.Deferred/DeferredAt/DeferredNote/SettleAttempts`；`satnet/satset_deferred.go` 的扫描按**当前中心权威**重判（卫星自报「不可结」≠ 事实不可结），次数用满交人工；ack 帧带 `DeferredRows/SettlementRetryable/RetryReason`；`StartSatnetSettlementSupervisor()` 在 `proxy.go:648` 起、`cfg.Enabled` 判定在 `:649` —— 代理关了钱也要回来 |
+| 退款 | `model/satnet_grant_refund.go`：只认 `(grant_id,request_id)` 的持久扣划 marker 金额；`SatnetGrantSettleRefund` 靠该复合唯一索引 CAS 插入 = 不双退；退成功**不改 grant.spent、不写结算侧、不 mint provider 一分钱**；钱包上限整笔回滚 |
+| 互斥 | 补结事务内先查退款凭证：有凭证就不 mint，行落 `audit + needs_review`、`skip_reason=lease_deduction_refunded`；退款已落地时补结照样结、退款让路 `skipped:already_settled`；结算提交前的 dedupe 守卫拒绝按已退款 marker 再扣 |
+| 卫星 | `meter_state.rs`：能力声明落 `meter-negotiation.json`，`policy_epoch` 只增不减、同轮次拒绝 `satset/2→1` 降级（重启不再把整批自报成不可结的死账） |
+
+### 精确退出码（HEAD 上的当场复跑）
+
+| 命令 | 退出码 | 当场输出 |
+|---|---|---|
+| `go test ./satnet/ ./model/ ./setting/... ./middleware/ -count=1` | **0** | satnet 6.420s、model 12.581s、middleware 5.688s、`setting/*` 全 ok |
+| `SATNET_PG_TEST_DSN=…satnet_lease_test… go test ./satnet/ -count=1` | **0** | `ok 35.067s`（真 PG） |
+| 同上 `-run 'LeaseRefund\|RefundAndDeferred\|KindWords' -v` | **0** | **9 条 PASS**：跨层形态词 0.00 / 闸四态 1.18 / unsettled 退一次且不双退 1.18 / 已清算行不误退 1.20 / 已退款后迟到证据不再 mint 也不再扣 1.22 / 缺归属硬拒 1.19 / 受保护旧声明转人工 1.18 / 补结与退款不双赢 2.37 / 并发只退一次 1.21 |
+| `go test ./router/ -run 'Satnet\|ProviderSelf'` | **0** | 三条 satnet 路由准入 + provider 自助面全 PASS |
+| `go test ./router/ -run TestAccessTokenRouteRulesCoverEveryDashboardRoute` | **1** | 仍红，逐条 = 15 条 `alipay`/`withdraw` 路由，**零条 satnet 路由**（§5 基线，本批没碰） |
+| `cargo fmt --all -- --check` / `cargo test --workspace` | **0 / 0** | 335 passed、0 failed |
+| `SATSET_SMOKE_PG_DSN=…satnet_smoke_test… bash scripts/satset-loopback-smoke.sh` | **0** | `SMOKE OK`；6b 段：全场 **0 行** `meter_token_gate_closed`、**0 行**「ack 了却无处补结」；`meter-negotiation.json` 落盘、epoch/spec/price 四项齐全 |
+
+未设 `SATNET_PG_TEST_DSN` 时这些用例是 skip —— 记的是「没跑」，不是「通过」。
+本轮 PG 证据跑在 `satnet_lease_test` / `satnet_smoke_test`（owner `satnet_test`）；
+`satnet_refund_test`、`satnet_deferred_test` 等库归各自 role，本机没有那份口令，**没有新建也没有删任何库**。
+
+### 运营接口与开关（全部默认关）
+
+| 开关 | 默认 | 语义 |
+|---|---|---|
+| `satnet.lease_refund_enabled` | `false` | 修复闸。关着时批量入口连异常清单都不读，结果里写 `gate_closed`（可归因，不静默返回 0） |
+| `satnet.lease_refund_scope` | `off` | 退哪一类必须点名：`off\|unsettled\|invisible\|all`；闭集**精确**匹配，配错一律当关 |
+| `satnet.lease_refund_allow_protected` | `false` | 受保护旧声明（行轮次落后当前登记轮次）默认转人工 |
+| `satnet.lease_refund_max_per_run` | `20` | 单轮上限，硬顶 200，不许「一轮把全库退一遍」 |
+| `satnet.deferred_sweep_secs` | `30` | 补结间隔；非法值回落 30 而**不是 0**（关补结等于把行变回死账） |
+
+五条都进 `ValidateOption`：控制台写错值当场被拒，不会到扫描里才发现。
+
+接口（`router/api-router.go`，三条都是 `accessTokenSessionRule`，脚本访问令牌被拒）：
+
+- `GET /api/provider/settlements/deferred` — 补结队列 + 租约异常明细（`kind/limit/lease_detail`）
+- `GET /api/provider/settlements/lease-refunds?preview=1` — 只读预览：金额取中心 marker，
+  未点名的形态标 `manual_required:scope_not_declared`
+- `POST /api/provider/settlements/lease-refunds` — 点名（`confirm` 必须等于 `request_id`）
+  或 `{"apply":"1"}` 批量一轮（仍受 scope 与上限）。**没有「一键全退」**。
+
+### 剩下的 policy 决定（没冒充已自动化）
+
+1. `scope` 选哪一档是运营决定：`invisible` 形态中心侧**没有结算行**可对账，退款只依据 marker
+   持久凭证 —— 是否允许自动退这类，代码不替运营决定，默认关。
+2. 受保护旧声明是否自动退（`allow_protected`）：默认转人工。
+3. `money_phase` 还在 `applying/pending` 的 blocked 行现在**硬拒**（`rejected:money_phase_open`）：
+   要不要退，得先人工对账；这条口径要运营确认后才动。
+4. 上限只有条数、**没有金额上限**；跨账户大批退款是否需要额度天花板，未定。
+5. 补结次数上限（`MaxDeferredAttempts`）用满即转人工，之后不再自动回头 —— 阈值本身是运营参数。
+6. `router` 那 15 条 dashboard/withdraw/alipay 准入归属（别人的钱）仍未定，本批没碰。
+
+### 风险（照实记）
+
+- **默认全关**：现场不会自动退，死账继续出现在清单上。这是选择，不是遗漏；开闸要有明确授权。
+- 不双退与不双赢**两道闸都依赖凭证行**：手工删 `satnet_grant_settle_refunds` 会让两者同时失效
+  （清单会重新报警，但钱可能已经双付）。删凭证属于人工动作，需留痕。
+- 并发保证只在 PostgreSQL 成立（SQLite 无 `FOR UPDATE`）；那些用例也只在 PG 断言。
+- 退款**不回补 `grant.spent`**：同一笔额度不能既退又再花，所以租约可用余额不会回升，需要额度
+  要重新预租。这点要在给运营的说明里写清，否则会被理解成「退款没生效」。
+- 补结只处理中心可自愈原因；卫星自报的反欺诈/终态原因一律转人工，不自动 mint。
+
+### 本批偏差（为让证据成立而做的动作）
+
+- 修了一个**测试隔离缺陷**：`deferredOption` 写的是进程级 `OptionMap`，前一个用例把退款闸开着
+  会让后面的用例串钱（第一次跑 9 条里 6 条红就是这个）。加 `closeLeaseRefundGate` + `t.Cleanup`
+  后「默认关」这条断言不再依赖用例顺序。
+- 批量入口在闸关时改为**不读库**并写 `gate_closed`：原来静默返回 0，运营分不清「没有死账」
+  和「闸没开」。
+- 三个新旋钮此前没有 `ValidateOption` 校验、也没有跨层词一致性测试：都补上
+  （`setting/satnet_setting/deferred_test.go`、`TestLeaseAnomalyKindWordsMatchAcrossLayers`）。
+  顺带修了一处**写入宽容、运行时严格**的不一致：`lease_refund_scope` 的校验原先做 `ToLower`，
+  会把 `UNSETTLED` 收进选项表，而运行时读的是精确闭集 —— 结果是「存进去了但永不生效」的开关。
+  现在两边同一个精确闭集，控制台的错误值当场被拒（`All`/`UNSETTLED` 都在拒绝用例里）。
+- `gofmt`：本批改动的文件全部已格式化；仓库里 `e2e/doc_parse_test.go`、`service/billing.go`、
+  `tokenkit/satmeter.go` 先前就未格式化，未碰（不改他人文件）。
+- 本批**不 push、不部署、不连生产**。
