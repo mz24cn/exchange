@@ -1,0 +1,107 @@
+# SatNet 生产落地记录：中心机（233.51）自带卫星节点
+
+日期：2026-12-19。全部结论来自当场执行与查询，未做的事写在 §5。
+
+## 1. 中心侧升级（本条已完成）
+
+- 镜像：`satnet/new-api:v0.1.0-satnet-24`（含 satset/1+satset/2 结算接收端、satdir/1 目录签发、
+  relay 计量闸门、自成交拦截、补结/退款通道）。
+- compose 已加 `SATNET_SETTLE_ENABLED=true` + `SATNET_SETTLEMENT_TOKEN=${SATNET_SETTLEMENT_TOKEN}`
+  （值在 `/opt/new-api/.env`，600）。
+- 迁移预检：生产 587 列 → 升级后 802 列，**没有被删的生产列**；只新增卫星/结算表 +
+  `provider_payouts.metering_basis/metering_note/metering_trusted`。
+- 备份：`/opt/new-api/backup-2026-12-19/`（pg_dump + data/satnet-stub + compose + env）。
+- 升级后 4 个老桩全部重连，`channel #27/#28/#32/#35 供应 N 个上报模型` 正常刷。
+
+### 1.1 升级引入的**生产回归**（已修）
+
+新版本的 relay 计量闸门默认 `satnet.meter_enforce_at_gateway=true`，而生产在跑的
+`qwen3.8-flash-next-iq3_s` **不在 satmeter/1 的 54 模型表内** → 每条 satnet 请求在执行前 400
+`meter_unsupported_model`，即升级后生产推理入口实际是断的（logs type=2 在升级后没有新增）。
+
+处置：写 `satnet.meter_enforce_at_gateway=false`。语义不是"口径放宽"，而是把拒绝从执行前挪到
+执行后（证据行仍写 `meter_reject`，永远不参与结钱）。实测恢复：
+
+```
+POST /v1/chat/completions  model=qwen3.8-flash-next-iq3_s  → HTTP 200, 1.92s
+usage: prompt 59 / completion 10
+```
+
+遗留（未做）：把该模型登记进 satmeter 排除表或补进支持表，之后把闸门开回 true。
+
+## 2. 中心机卫星节点
+
+| 项 | 值 |
+|---|---|
+| 二进制 | `/usr/local/bin/satnetd` sha256 `a732f2eb…`（0.1.0，本地构建） |
+| 单元 | `satnetd.service`（active + enabled，EnvironmentFile=`/etc/satnetd/env` 0600） |
+| 身份 | `sat_id = sat-cn-main`，`kid = sat-cn-main-2026a`，pub `fN4UnHZy165mXpPRwpxi10IkTg/HLEq5mxGF0SYgaYM=` |
+| 对外 | `0.0.0.0:19191` HTTPS/WSS（消费入口 + 供给隧道同端口） |
+| 内部 | `127.0.0.1:19192` `/healthz` `/metrics` `/v1/models`（仅环回） |
+| 证书 | 私有 CA（10 年）+ 叶子（2 年，至 2028-12-18），SAN `DNS:x.ei.ac.cn, IP:172.28.233.51, IP:127.0.0.1`，SPKI pin `22CSGP9xCxlvCDXhxUsvpngLfDZrbDENAXZMn9X6jM8=` |
+| 落盘 | `store_dir=/var/lib/satnetd/store`（ledger.jsonl + settlement/{outbox,ack}） |
+| 上行 | `[center].enabled=true url=ws://127.0.0.1:3000/satnet/settle proto=satset/2` |
+| 目录 | 中心已签发：kid `satdir-cn-2026a`，pub `bUB9zKLm5kbCsMeaR3_tHOsJqAjFlrqnbBtqV-oOOwU`，ttl 900s，epoch 1，条目 `wss://x.ei.ac.cn:19191` 带 pin |
+
+中心选项（当前 7 条，全是非资金项）：
+
+```
+satnet.directory_enabled=true
+satnet.directory_key_file=/data/satnet-dir/dir-signing-key.pem   # 宿主 /opt/new-api/data/satnet-dir/
+satnet.directory_kid=satdir-cn-2026a
+satnet.directory_ttl_secs=900
+satnet.meter_enforce_at_gateway=false
+satnet.meter_spec_digest=2aaf4418c34ebd99a1eba0337b2485e7406c24ef89debbd31058abc6f96fb6a5
+satnet.settle_price_version=prices-2026-12
+```
+
+资金闸门仍然全关：`satnet.clearing_enabled`、`satnet.settle_token_enabled`、
+`satnet.lease_max_quota_per_sat`、`satnet.credentials_enabled` 均未写（=代码默认 false/0）。
+
+## 3. 端到端实测（同机卫星 + 真引擎）
+
+测试桩：本机 stubd 0.1.10（`--center wss://x.ei.ac.cn:19191/satnet/tunnel --ca-file ca.crt`，
+引擎 ollama `gpt-4o:latest`）。
+
+1. TLS：`openssl s_client -servername x.ei.ac.cn -CAfile ca.crt` → `Verify return code: 0 (ok)`；
+   桩侧加载私有根 1/1（webpki 根仍在），仍按链+主机名严格校验。
+2. 认证：无 key → 401 `missing_credential`；带测试 key → `/v1/models` 列出
+   `gpt-4o:latest supply_count=1 max_concurrency=2`。
+3. 补 node→owner 登记（`[[node]] id=auto-232813a110c2 owner_account=satver-provider`）后：
+   `POST /v1/chat/completions` → **HTTP 200 / 3.88s（首条含冷加载），第二条 2.35s**，
+   `x-satnet-request-id` 每请求一条。
+4. 卫星本地账本 2 行；结算队列两轮全部被中心收下并推水位
+   （`ack_seq 0→2`，`outbox.jsonl` 清空，pending 0）。
+5. 中心 `settlement_rows` 2 行：`usage_source=token:engine_claim`、`sat_settleable=f`、
+   `skip_reason=sat_declared_not_settleable`、`charge_quota=0`；
+   `settlement_credits` **0 行**，root/mike 的 quota 未因卫星路径变动 → 零铸币，符合闸门。
+6. 重启排空：卫星 SIGTERM 后桩侧打出
+   `排空迁移：center 仍持有在途请求，先按目录补连候选（当前 1/4)` → `隧道 center 结束（连了 100s，排空/对端关闭）`
+   → 重连接入，同一 `node_id` 不变。
+7. 残缺口径不落正式账：重启后读到持久化的上一轮口径但字段不齐 → 入口执行前 503
+   `meter_context_unavailable`；中心重新声明后（约 1 分钟内）恢复 200。
+
+## 4. 本轮发现的三个实现问题（未改代码，只记录）
+
+1. `satnetd keygen` 写出的 PEM 是 OneAsymmetricKey **version=1**，OpenSSL 3.0
+   `pkey -pubout` 直接读不了（`unsupported`）——运维无法自查公钥，只能信 keygen 的打印。
+   应写 version=0 的 PKCS#8。
+2. 计费响应头写死 `settlement upload enabled (satset/1)`，实际协商是 satset/2
+   （`/healthz.settlement.meter_negotiated.proto`）——对外口径与协议版本不一致。
+3. 重启后到中心重新声明之间存在约 30–60s 的 503 窗口（fail-closed 是对的，但目录里
+   weight 不会自动降 0，桩会把这一窗口的流量打到这颗星上）。需要"重启即置 weight=0，
+   收到声明后再抬"这一条运维闭环。
+
+## 5. 明确还没做
+
+- **异地 2–3 颗卫星（含美国）**：一颗都没建。中心机这颗的 `[center].url` 是本机 `ws://127.0.0.1:3000`
+  （明文只允许本机）；异地必须 `wss://x.ei.ac.cn/satnet/settle` + 中心叶子 pin，否则卫星按硬错误拒启动。
+- 生产桩仍只连中心 3000：`sat-cn-main` 这颗星上没有 mike 的节点，目录已发布但没有桩配
+  `dir_trust_keys/dir_cache`。给桩铺 CA+pin+trust key（或走 satcred 中心签发消费凭据）
+  是把流量搬过来的前置条件。
+- 资金闸门没开：结钱需要 `settle_token_enabled` + `clearing_enabled` +
+  `settle_budget_quota_per_round/day` + `lease_max_quota_per_sat`，并按账户建
+  `satellite_account_links`；本轮全程零铸币就是这套默认关在起作用。
+- 中心机的 satnetd 目录里权重仍是 100（active）；在桩真正接进来之前，可以先置 0 避免误判"已接量"。
+- `19191` 公网可达已确认（安全组未拦）。当前这颗星只有一把本地测试消费凭据、余额已降到
+  50000 micro，且 `allow_unknown_nodes=true`（过渡，异地必须 false）。
