@@ -22,6 +22,12 @@
 **一条贯穿全图的原则**：花钱的地方（B/C 的 key、D 的额度、G 的账本）和干活的机器（E/F）
 是分开的。任何一步把两者合并（比如「桩自己决定扣多少」），账本立刻失去守恒意义。
 
+**本图只画「卫星口径」**（消费桩 → 卫星 `19191 /v1/*` → 供货桩隧道）。代码里还有另一条
+**「渠道口径」**：中心自己的 HTTP 入口经隧道把请求转给桩（`new-api/satnet/proxy.go`），
+那条路上**中心两头都看得到字节**，所以「执行前拦截 + 事后独立重算」（satmeter 闸门）只有
+在那条路上能同时成立。两条路的账本权威是同一个中心，但**证据来源不同**：卫星口径靠卫星
+上报的行，渠道口径靠中心自己数 token。别把它们当成同一条路径的两个名字。
+
 ## 1. 主时序（成功路径）
 
 ```mermaid
@@ -70,14 +76,14 @@ sequenceDiagram
     B-->>A: 200 + 分块（首字节已提交 → 此后任何错都只能断流）
 
     Note over E,G: ⑦ 计量与结算（异步，不阻塞用户；主账本只在中心）
-    Note over D: 准入时已冻结 reserve_micro（该模型近 N 次 p95；冷启动按定价上限估，宁高勿低）
+    Note over D: 额度来自中心划转的租约（grant_id / remaining / expires_at），不是每请求一次中心往返
     E-->>D: 引擎用量（tokens、耗时、request_id）
-    D->>D: settle(actual)：actual < reserve 退差额；超出「可用 + 透支」→ 记 overdrawn 事件，不影响已完成的推理
+    D->>D: 本地按租约扣减；真正的 spend 只在中心把行入账后才记（note_settled，按 request_id 幂等）
     D->>D: 本地账本追加一行（seq 单调、prev_hash 串链、Ed25519 签名；不含正文）
-    D->>G: 批量上报（batch_id、first_seq、last_seq、rows_digest、sat_sig）
-    G->>G: 幂等核对（同 batch_id / 同 request_id 重放 = no-op）→ 扣账户、记供货侧应得
-    G-->>D: ack{ack_seq, policy_epoch, settlement_id} → 卫星余额水位前推
-    G-->>C: 新的 satcred epoch（余额变化下一轮快照带来）
+    D->>G: 批量上报 settle_batch（batch_id、first_seq、last_seq、rows、凭证列）：行数/字节/存活时长任一触顶成批
+    G->>G: 验链验凭证 + 幂等（同 batch_id / 同 request_id 重放 = no-op）→ 扣账户、记供货侧应得（payout + platform = charge）
+    G-->>D: settle_ack{accepted_through_seq}（可只接批次中段）→ 水位推到该 seq，其余下次接着投
+    G-->>C: 新的 satcred epoch（quota_micro → 卫星侧 balance_micro 视图；跨卫星可用额度仍以 lease_ack 为准）
 ```
 
 ## 2. 同一张图的终端版
@@ -93,7 +99,7 @@ sequenceDiagram
   │                        │ ③POST + Bearer(sk-中心key)  │                        │                     │              │
   │                        ├───────────────────────────►│ ④TLS+SPKI pin          │                     │              │
   │                        │                            │   key→账户？余额/透支？    │                     │              │
-  │                        │                            │   冻结 reserve_micro      │                     │              │
+  │                        │                            │   额度按租约 grant        │                     │              │
   │                        │                            │   模型有货？剔掉自己的     │                     │              │
   │                        │                            │⑤req(规范名,deadline)──►│ ⑥白名单→并发闸      │              │
   │                        │                            │                        ├──引擎请求──────────►│              │
@@ -102,9 +108,10 @@ sequenceDiagram
   │                        │◄─200+分块(via=relay)───────┤                        │                     │              │
   │◄─200+分块──────────────┤                            │                        │                     │              │
   │                        │                            │                        ├─引擎用量────────────────────────►│
-  │                        │                            ├─settle(actual)+账本行，批量上报（hash chain+签名）──────►│ ⑦幂等核对
-  │                        │                            │◄────────── ack{ack_seq,settlement_id} → 余额水位前推 ──────┤   扣款
-  │                        │                            │◄────────── 下一轮 satcred（余额）───────────────────────────┤
+  │                        │                            ├─每请求落一行本地账本（hash chain+签名）                      │ ⑦验链验凭证
+  │                        │                            ├─按批投 settle_batch（rows/bytes/age 触顶成批）──────────────►│   幂等扣款
+  │                        │                            │◄── settle_ack{accepted_through_seq} → 水位推到该 seq ───────┤   payout+
+  │                        │                            │◄── 下一轮 satcred（quota → 卫星侧余额视图）──────────────────┤   +platform
 ```
 
 ## 3. 时间预算：每一跳值多少、谁负责
@@ -159,8 +166,8 @@ sequenceDiagram
 | 记什么 | 谁记 | 何时 | 中心能否重算 |
 |--------|------|------|-------------|
 | prompt/completion tokens、耗时、request_id | 供货桩（从引擎返回里拿） | 请求结束 | 能：卫星上报的行里带着这些证据 |
-| 冻结额度 `reserve_micro` | **卫星**（BudgetLease） | 准入时（④），按该模型近 N 次 p95，冷启动按定价上限估 | 能：租约有 epoch，中心按 ack 水位核对 |
-| `settle(actual)`、overdrawn 事件 | 卫星 | 请求结束 | 能：actual 超「可用 + 透支」只记事件，不影响已完成的推理 |
+| 额度租约（`lease_req`/`lease_ack`：grant_id、amount、spent、remaining、expires_at、state、epoch） | **中心**签发、**卫星**记账扣减 | 按「账户 × 本卫星」划转，**不是每请求一次往返** | 能：中心是唯一权威，`remaining` 就是剩余额度；卫星不得把自己算的数当余额 |
+| 实际用量与凭证行（satset/2 的计量/转账凭证、`sat_sig`） | 卫星 | 请求结束落账本，批量上报 | 能：中心按中心钉死的 `meter_spec_digest` + `price_version` 重算并验凭证 |
 | 账本行（seq、prev_hash、sat_sig） | 卫星 | 每次请求 +1 行 | 能：hash chain + Ed25519 签名可独立校验 |
 | 扣哪个账户、扣多少、单价 | **只有中心** | 结算（收到批次并 ack） | —（权威本身） |
 | 中继计数（ok / failed / fallback_used / sat_non2xx） | 消费桩 | 实时 | 不需要：诊断量，不进结算 |
@@ -176,6 +183,38 @@ sequenceDiagram
 卫星侧的账本是**追加 + hash chain** 的（验收要求：请求跑完 → 账本行数 +1 且链可校验）。
 这条链是「事后能核对卫星当时怎么记的」的唯一手段，因此它必须在卫星本机落盘，
 不能只靠上报中心的内存副本。
+
+
+### 上报的粒度：每请求**落账**，批量**上报**
+
+「是不是每个请求都要上报中心」——不是，而且实现里根本没有这条路径：
+
+| 事实 | 在哪 |
+|------|------|
+| 桩**从不**就钱向中心上报。桩的控制帧只有 `hello / ping / req / resp_head / resp_body / resp_end / err`；用量只在 `resp_end` 里交给**卫星** | `stub-rs/src/frames.rs`（没有 settle / report / usage 帧） |
+| 桩对中心只读三样：签名目录、中心签发的消费者凭证快照（satcred/1）、桩自己的升级包 | 不存在「POST 用量」这种东西 |
+| 卫星每完成一次请求往本机账本追加一行（JSONL + hash chain + 卫星签名），同时进上报队列 | `satnet-trust/src/ledger.rs`、`store.rs`（先写账本再写队列；队列写失败置 `queue_broken`） |
+| 上报按**批**投递：行数 / 字节 / 存活时长任一触顶即成批 | `satnetd/src/center.rs` 的 `batch_max_rows / batch_max_bytes / batch_max_age_secs` |
+| 中心按 `batch_id` + `request_id` 幂等入库，验链验凭证，然后才扣款与分账 | `new-api/satnet/satset.go::commitSatSetBatch`、`satset_chain.go`、`satset_voucher.go` |
+
+中心入库有一条硬不变量：**`payout + platform == charge`**（分账不平即拒批）。
+水位用 ack 里的 `accepted_through_seq`，**可以只接到批次中间**——部分接受是正常情况，
+卫星把水位推到那个数，剩下的下次再投，不重不漏（同 `batch_id` 不同摘要 = 两边账本分叉 = 关闸）。
+
+批量粒度是钱与隐私的折中，不是性能旋钮：批越短，掉卫星时少丢未上报的行；
+批越长，中心看到的水位越滞后（离线额度更容易吃穿）。生产卫星现在跑
+`rows=20 / bytes=256 KiB / age=2 s`，代码默认 `100 / 1 MiB / 5 s`。
+
+额度租约也**不是每请求一次中心往返**：按「账户 × 本卫星」划转、带 TTL，
+断线重连用同一个 `request_key` 必须拿回**同一张**租约（否则一次网络抖动就能把
+同一账户的额度切成多份）。卫星本地扣减只在中心真把行入账后才记（`note_settled`，
+按 `request_id` 幂等）。租约被拒是**降级**不是掐线：卫星继续按本机账本离线跑、
+继续投证据，只是不进钱路——「管理员没配上限」不该表现为结算链路故障。
+
+一句话对齐信任假设：**卫星是被假定可信的那一侧，桩默认不可信**。桩自称的 usage
+在卫星账本里只是对照（有没有 `usage_signed` 决定「按签名计价」还是「按观测计价」），
+中心侧 satmeter 自己重算。所以「桩会不会多报」在当前实现里不是靠信用解决的，
+是靠**它报不上去**解决的。
 
 ## 6. 并发闸：四个闸门，别混成一个
 
@@ -239,3 +278,8 @@ sequenceDiagram
 - 没有端到端加密、没有可验证回执（CommitLLM 式 receipts 在 Mesh-LLM 有，这里没有）。
 - 没有时区/区域溢价、没有竞价：单价只在中心，当前是静态。
 - 没有 `satown/1`：卫星侧自消费识别因此不完整。
+- 没有「桩向中心上报用量」这条路径，也不该加：桩在钱上唯一的角色是把用量交给**卫星**，
+  再由卫星对中心负责。让桩直接报账，等于把「谁不可信」这条假设删掉。
+- 没有中心对卫星上报行**内容**的复核（除 satmeter 口径重算与凭证验签）：卫星说这一单
+  跑了 1200 tokens，中心能验的是口径、签名与链，验不出「真跑了这么多」——可验证回执
+  （CommitLLM 式）要补的正是这个位置。
