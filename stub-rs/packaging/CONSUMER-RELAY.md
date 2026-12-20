@@ -160,3 +160,15 @@ relay.fallback_used = 1
 2. `stubd --print-dir` —— 目录 epoch、候选为什么被剔除（`relay = auto/<sat_id>` 拨不到目标九成在这里）；
 3. 看 `/healthz` 的 `relay`：`targets` 空 = 目录没给候选；`failed` 涨 = 没到卫星；`sat_non2xx` 涨 = 到了卫星但被拒；
 4. 401 就按 §2 四条核；404 先看卫星有没有那个模型（`GET /v1/models` 走中继也能问）。
+
+## 9. 这条路径在整张图里的位置
+
+一次请求从本机到别人机器上的引擎，中间每一步**谁做决定、花谁的钱、失败落到哪个码**，
+画在 `design/satnet-inference-execution-sequence.md`（照 0.1.11 实现画的，含终端版时序、
+每跳时间预算、四个并发闸、计量点 reserve→settle→ack、以及「这张图里没有的东西」）。
+排障时的两个高频误解都在那张图里对着代码写清了：
+
+- 中继**只看 HTTP 状态**决定回不回退；卫星的语义码（`satnet_no_route` / `budget_exhausted` /
+  `draining`…）被截成 200 字符塞进 `message` 的括号里，不是结构化字段；
+- 「没钱」和「没货」在桩中继看来都是可重试的 4xx，但**只有「没货」退本地引擎是有意义的**——
+  账户没钱时退本地只是本机主自己出电，中心侧该记的账一分都不会少。

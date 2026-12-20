@@ -40,6 +40,11 @@
 - `satnet-v1-protocol-and-data-plane.md` —— v1 数据面：19191 单端口双工面、stun/0 兼容基线
   （照抄中心现网行为）、增量帧（`drain`/`revoke`/`usage_signed`）、请求生命周期、
   额度与离线租约、本地账本与批量上报、排空迁移、错误码、每批要跑的测试
+- `satnet-inference-execution-sequence.md` —— **一次推理的多方执行时序（照 0.1.11 实现画的）**：
+  六个参与方各自攥着什么钥匙、主时序图（mermaid + 终端版）、每跳时间预算、
+  每个错误码定在第几步 / 中继会不会退回本地、计量点与「谁能重算」（reserve→settle→ack）、
+  四个并发闸（中继不占本机引擎闸是刻意的）、自消费的三个拦截点与 `satown/1` 缺口、
+  谁能看到 prompt 明文、排障对照表、以及「这张图里没有的东西」
 - `satnet-v1-trust-and-certificates.md` —— 信任边界、身份/密钥分层、证书方案（自建 CA + 长周期
   叶子 + SPKI pin；**不用** 90 天公共 CA）、降级语义、密钥运维、与现网 `link_secret`/公共 CA 的衔接
 
