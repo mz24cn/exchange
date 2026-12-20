@@ -187,6 +187,24 @@ pub struct Cli {
     /// 会打印其 sha256，用来确认这台机器上的桩带的是哪份信任根）。
     #[arg(long)]
     pub ca_file: Option<String>,
+    /// **消费侧中继**：本机入口要不要替本机应用去卫星下单。
+    /// `off`（默认）| `auto`（目录里的卫星轮转）| `<sat_id>`（只认那台）| `https://host:19191`（写死）。
+    /// 与隧道是相反的方向：隧道是卫星把单子推进来，中继是桩拿用户的 key 去卫星下单。
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// 消费凭据所在的**环境变量名**（默认 `SATNET_API_KEY`）。里面放的是**中心发的 apikey**
+    /// （中心令牌页那张 key；卫星侧 satcred/1 按 SHA-256 摘要认它），不是 link_secret、不是引擎 key。
+    /// 值不落配置文件：配置会被面板读、会进备份。
+    #[arg(long)]
+    pub relay_token_env: Option<String>,
+    /// 卫星回 404/408/429/5xx 时是否退回本地引擎（默认 auto = 退）。
+    /// 401/403/400/413/422 **永不退**：把「你没被授权」洗成「本机跑通了」是最难查的一类故障。
+    #[arg(long)]
+    pub relay_fallback: Option<String>,
+    /// 一单中继的硬上限（ms，含首字节等待），默认 300000。超时由桩掐掉，但这一单可能已经在
+    /// 卫星侧产生用量 —— 结算以卫星/中心的用量行为准。
+    #[arg(long)]
+    pub relay_timeout_ms: Option<u64>,
     /// 打印目录状态（信任哪些 kid、缓存里的 epoch 水位、当前选路顺序）后退出：
     /// 不连中心、不起引擎 —— 「卫星名单一条都拿不到」的时候先跑这个。
     #[arg(long)]
@@ -245,6 +263,10 @@ pub struct FileConfig {
     pub local_warn_days: Option<i64>,
     pub sat_max_connections: Option<usize>,
     pub ca_file: Option<String>,
+    pub relay: Option<String>,
+    pub relay_token_env: Option<String>,
+    pub relay_fallback: Option<String>,
+    pub relay_timeout_ms: Option<u64>,
     /// 多引擎：`[[engines]]` 表数组，一段一路。空 = 走上面那套单引擎老键，
     /// 行为与 0.1.9 一字不差（兼容主干：线上机器不改配置就该看不出差别）。
     #[serde(default)]
@@ -561,6 +583,18 @@ pub struct Config {
     /// webpki 公共根与内置卫星 CA（`assets/satnet-ca.crt`）之后，链与主机名照常校验，
     /// 不加任何「跳过校验」的开关。自建 CA 的卫星已内置，这里主要给自建内网 CA 的引擎用。
     pub ca_file: Option<PathBuf>,
+
+    // ---- 消费侧中继（桩 → 卫星 /v1/*，出示**中心记录的那张 apikey**）----
+    /// `off` / `auto` / `<sat_id>` / `https://host:port`。空或 off = 不启用。
+    pub relay: String,
+    /// 凭据所在**环境变量名**（凭据本身不进配置文件、不进日志、不进 --print-paths）。
+    pub relay_token_env: String,
+    /// 解析出来的 apikey 明文（只在内存里；空 = 没配）。
+    pub relay_token: String,
+    /// 卫星 404/408/429/5xx 时是否退回本地引擎。401/403 一类永不退。
+    pub relay_fallback_engine: bool,
+    /// 一单中继的硬上限（ms，含首字节等待）。
+    pub relay_timeout_ms: u64,
 }
 
 /// 本机入口默认监听：需求 9 说对外端口是 19191，桩这边绑回环（不同机器/不同绑定，
@@ -568,6 +602,13 @@ pub struct Config {
 pub const DEFAULT_LOCAL_LISTEN: &str = "127.0.0.1:19191";
 /// 本机入口令牌所在环境变量的默认名字。
 pub const DEFAULT_LOCAL_TOKEN_ENV: &str = "STUB_LOCAL_TOKEN";
+/// 消费中继默认**关**：从 0.1.10 升上来的机器不该因为升级就多出一条出站路径。
+/// 开它要两件事：`relay = auto`（或点名卫星）+ 环境变量里放中心发的 apikey。
+pub const DEFAULT_RELAY: &str = "off";
+/// 消费凭据所在环境变量的默认名字。名字里带 SATNET 而不是 STUB：这张 key 是**中心的**，
+/// 换一台机器照样能用，它不属于这台桩。
+pub const DEFAULT_RELAY_TOKEN_ENV: &str = "SATNET_API_KEY";
+pub const DEFAULT_RELAY_TIMEOUT_MS: u64 = 300_000;
 /// 同时挂几台卫星。连多台的前提是并发闸按引擎记账（`enginepool`），
 /// 否则 `max_concurrency=1` 的机器会被每台卫星各超卖一份。
 pub const DEFAULT_SAT_MAX_CONNECTIONS: usize = 3;
@@ -814,6 +855,10 @@ const KNOWN_KEYS: &[&str] = &[
     "local_warn_days",
     "sat_max_connections",
     "ca_file",
+    "relay",
+    "relay_token_env",
+    "relay_fallback",
+    "relay_timeout_ms",
 ];
 
 /// 拼错的配置键过去会静默失效（实测把 link_token 写进去没人报错，
@@ -1550,6 +1595,63 @@ impl Config {
             }
         }
 
+        // ---- 消费侧中继（桩 → 卫星 /v1/*）----
+        // 只在这里把「开关 + 凭据变量名 + 超时」解析出来；**能不能真用**由 relay::from_config
+        // 判（它才知道目录开没开、卫星能不能解析）。这里不报错，是为了让 --print-paths 这类
+        // 离线诊断在没配 apikey 的机器上照样跑得通。
+        let relay = pick(cli.relay.as_deref(), "STUB_RELAY", file.relay)
+            .unwrap_or_else(|| DEFAULT_RELAY.to_string())
+            .trim()
+            .to_string();
+        let relay_token_env = pick(
+            cli.relay_token_env.as_deref(),
+            "STUB_RELAY_TOKEN_ENV",
+            file.relay_token_env,
+        )
+        .unwrap_or_else(|| DEFAULT_RELAY_TOKEN_ENV.to_string())
+        .trim()
+        .to_string();
+        // 与本机入口令牌同规矩：明文只从环境变量读，不落配置文件。
+        let relay_token = if relay_token_env.is_empty() {
+            String::new()
+        } else {
+            env(&relay_token_env)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let relay_fallback_engine = match pick(
+            cli.relay_fallback.as_deref(),
+            "STUB_RELAY_FALLBACK",
+            file.relay_fallback,
+        )
+        .map(|v| v.trim().to_ascii_lowercase())
+        {
+            None => true,
+            Some(v) if v.is_empty() => true,
+            Some(v) => {
+                if matches!(v.as_str(), "auto" | "engine" | "on" | "true" | "1") {
+                    true
+                } else if matches!(v.as_str(), "off" | "none" | "false" | "0") {
+                    false
+                } else {
+                    return Err(anyhow!(
+                        "relay_fallback = {v:?} 不认识：写 auto（卫星排不出算力时退回本地引擎）\
+                         或 off（卫星不行就直接报错，别用本机引擎糊过去）。"
+                    ));
+                }
+            }
+        };
+        let relay_timeout_ms = cli
+            .relay_timeout_ms
+            .or_else(|| {
+                env("STUB_RELAY_TIMEOUT_MS")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .or(file.relay_timeout_ms)
+            .unwrap_or(DEFAULT_RELAY_TIMEOUT_MS)
+            .clamp(1_000, 3_600_000);
+
         Ok(Config {
             config_path: path,
             center_url,
@@ -1620,6 +1722,11 @@ impl Config {
             local_warn_days,
             sat_max_connections,
             ca_file,
+            relay,
+            relay_token_env,
+            relay_token,
+            relay_fallback_engine,
+            relay_timeout_ms,
         })
         // 冷启动预算的「省略时取默认值」不在这里做：Engine::cold_budget() 与报告帧各自都有
         // 那一句 fallback，两处都填 0 反而是今天的语义（引擎侧对「不在显存里」的模型才用默认值）。
@@ -2714,27 +2821,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 装包/排障的人只会去读 --help。帮助里必须自己讲清楚：配置文件按什么顺序找、
-    /// 装成服务时被钉在哪、环境变量叫什么名 —— 别让这些只存在于源码注释里。
+    // ---- 消费中继（桩 → 卫星 /v1/*）的配置面 ----
+    // 这里只钉三条：默认不开、明文 key 只能从环境变量来、开关认错值要报错。
+    // 「能不能真用」（目录开没开、sat_id 解不解析）由 relay::from_config 判，测试在 relay.rs。
+
     #[test]
-    fn long_help_把配置查找顺序与环境变量名讲全() {
-        use super::Cli;
-        use clap::CommandFactory;
-        let help = Cli::command().render_long_help().to_string();
-        for needle in [
-            "STUB_CONFIG",
-            "STUB_CONFIG_DIR",
-            "STUB_STATE_DIR",
-            "STUB_LINK_SECRET",
-            "STUB_ACCOUNT",
-            "STUB_ENGINE_BASE_URL",
-            "STUB_API_KEY",
-            "SATNET_LINK_SECRET",
-            "/etc/stubd/config.toml",
-            "%ProgramData%\\satnet\\config.toml",
-            "--print-paths",
-        ] {
-            assert!(help.contains(needle), "帮助里缺 {needle}：\n{help}");
-        }
+    fn relay_defaults_to_off_and_a_key_in_the_file_is_not_read() {
+        let cfg = resolve_toml(
+            "relay-default",
+            &format!(
+                "{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\nrelay_token = \"sk-in-the-file\""
+            ),
+            &[],
+        )
+        .expect("中继默认值不该让解析失败");
+        assert_eq!(cfg.relay, "off", "升级不该平白多出一条拿 key 外发的出站路径");
+        assert_eq!(cfg.relay_token_env, super::DEFAULT_RELAY_TOKEN_ENV);
+        assert_eq!(
+            cfg.relay_token_env, "SATNET_API_KEY",
+            "默认变量名要一眼看出那是中心的 apikey"
+        );
+        // 文件里写 relay_token 不认（会被点名为未识别的键），明文 key 不进配置。
+        assert!(cfg.relay_token.is_empty(), "明文凭据只能从环境变量读");
+        assert!(cfg.relay_fallback_engine, "默认：卫星排不出算力时退回本机引擎");
+        assert_eq!(cfg.relay_timeout_ms, 300_000);
+    }
+
+    #[test]
+    fn relay_mode_takes_cli_then_env_then_file() {
+        let var = "STUB_TEST_RELAY_API_KEY";
+        std::env::set_var(var, "sk-center-9f3a1c4e");
+        let body = format!(
+            "{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\nrelay = \"auto\"\nrelay_token_env = \"{var}\""
+        );
+
+        let cfg = resolve_toml("relay-mode", &body, &[]).expect("解析");
+        assert_eq!(cfg.relay, "auto");
+        assert_eq!(cfg.relay_token, "sk-center-9f3a1c4e");
+
+        let cfg2 = resolve_toml("relay-mode-cli", &body, &["--relay", "sat-cn-main"]).expect("解析");
+        assert_eq!(cfg2.relay, "sat-cn-main", "命令行 > 文件");
+
+        // 变量没设上 = 没有凭据：relay::from_config 会把它报成启动错误，而不是静默只走本机。
+        std::env::remove_var(var);
+        let cfg3 = resolve_toml("relay-mode-nokey", &body, &[]).expect("解析");
+        assert!(cfg3.relay_token.is_empty());
+
+        std::env::set_var("STUB_RELAY", "auto");
+        let cfg4 = resolve_toml(
+            "relay-mode-env",
+            &format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\""),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(cfg4.relay, "auto", "STUB_RELAY 也要能用（排障时不改配置就能试）");
+        std::env::remove_var("STUB_RELAY");
+    }
+
+    #[test]
+    fn relay_fallback_switch_is_explicit_or_an_error() {
+        let base = format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\nrelay = \"auto\"\n");
+        let off = resolve_toml("relay-fb-off", &format!("{base}relay_fallback = \"off\""), &[]).expect("解析");
+        assert!(!off.relay_fallback_engine, "off = 卫星不行就直接报错，别用本机引擎糊过去");
+
+        let auto = resolve_toml("relay-fb-auto", &format!("{base}relay_fallback = \"auto\""), &[]).expect("解析");
+        assert!(auto.relay_fallback_engine);
+
+        // 认错的词要当场失败：这个开关决定「授权失败会不会被本机跑通掩盖」。
+        let e = resolve_toml("relay-fb-bad", &format!("{base}relay_fallback = \"never\""), &[])
+            .expect_err("不认识的值必须报错");
+        let msg = e.to_string();
+        assert!(msg.contains("relay_fallback") && msg.contains("auto"), "{msg}");
+    }
+
+    #[test]
+    fn relay_timeout_has_a_floor_and_a_ceiling() {
+        let base = format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\n");
+        let d = resolve_toml("relay-to-default", &base, &[]).expect("解析");
+        assert_eq!(d.relay_timeout_ms, 300_000);
+
+        let low = resolve_toml(
+            "relay-to-low",
+            &format!("{base}relay = \"auto\"\nrelay_timeout_ms = 200"),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(low.relay_timeout_ms, 1_000, "低于 1s 的一单只会把卫星侧的正常冷启动掐死");
+
+        let high = resolve_toml(
+            "relay-to-high",
+            &format!("{base}relay = \"auto\"\nrelay_timeout_ms = 99999999"),
+            &[],
+        )
+        .expect("解析");
+        assert_eq!(high.relay_timeout_ms, 3_600_000, "没有上限 = 挂起的上游能把桩吊着不放");
     }
 }

@@ -4,13 +4,22 @@
 
 ## 它是什么
 
-stubd 是**你机器上的常驻进程**，做三件事：
+stubd 是**你机器上的常驻进程**，做三件事（供货方向）：
 
 1. 用本地协议问你的推理引擎有哪些模型（Ollama `/api/tags`，或 OpenAI 兼容 `/v1/models`）；
 2. 通过 **一条出站的 WebSocket 隧道**（STun v0）把模型目录报到中心；
 3. 中心把用户请求经同一条隧道转回你这台机器，由本地引擎生成，结果原路返回中心结算。
 
-不开放任何入站端口，不需要公网 IP。中心侧的渠道与结算记录**按 `link_secret` 认机器、按 `account` 认归属**：
+另外两个方向是**可选**的，都默认不改变上面这三条的行为：
+
+- **本机直连入口**：`127.0.0.1:19191` 上一个 OpenAI 兼容口，只跑本机引擎、不过卫星、
+  不产生结算。不配证书 = 明文只绑环回；配了证书 = HTTPS；绑非环回必须有令牌。
+  详见 `packaging/LOCAL-DIRECT-API.md`。
+- **消费中继**：这台机器也要**买**算力时，桩替本机应用去卫星的 `/v1/*` 下单，出示的是
+  **中心发的 apikey**（`SATNET_API_KEY`），不是 `link_secret`。默认 `relay = off`。
+  详见 `packaging/CONSUMER-RELAY.md`。
+
+不开公网入站端口，不需要公网 IP（本机入口只绑环回；中继是出站）。中心侧的渠道与结算记录**按 `link_secret` 认机器、按 `account` 认归属**：
 配置里的 `account` 是供应者账号名（中心用户名），收益进它；`link_secret` 是这台
 机器的凭据；编号（`node_id`）由中心生成，桩自己不保存身份。**换掉 `link_secret`
 = 换一台节点**，历史结算不会跟过来。重装系统前请备份配置文件（里面存着 link_secret）。
@@ -261,7 +270,9 @@ sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制
 再试 `config.json`；Windows 再试 `%USERPROFILE%\.satnet\config.json`。装成服务时路径是钉死的：
 systemd 单元与 macOS LaunchDaemon 用 `/etc/stubd/config.toml`（`root:stubd 0640`：服务用户读得到、
 别人读不到），Windows 计划任务用 `%ProgramData%\satnet\config.toml`。
-所有可用键见随包 `etc/stubd/config.example.toml`。
+所有可用键见随包 `etc/stubd/config.example.toml`。两个可选方向各有一篇专文：
+`packaging/LOCAL-DIRECT-API.md`（本机入口三态与证书轮换）、`packaging/CONSUMER-RELAY.md`
+（中继的开关、卫星回 401 时那四件前置事、什么情况下才退回本机引擎）。
 
 身份目录可以被显式钉死，优先级高于平台约定：
 

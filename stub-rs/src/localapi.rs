@@ -43,6 +43,7 @@ use crate::engine::Engine;
 use crate::enginepool::Pool;
 use crate::frames::{Frame, T_REQ};
 use crate::modelname::Policy;
+use crate::relay::Relay;
 use crate::session::Sessions;
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -536,6 +537,7 @@ pub async fn start(
     engine: Engine,
     pool: Pool,
     naming: Policy,
+    relay: Option<Arc<Relay>>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if !cfg.local_enabled {
         eprintln!("[stubd] 本机入口：已按配置关闭（--no-local）；本机应用要直连请去掉这个开关。");
@@ -650,6 +652,25 @@ pub async fn start(
         }
     );
 
+    if let Some(r) = &relay {
+        let n = r.target_labels().len();
+        eprintln!(
+            "[stubd] 消费中继：relay={}（凭据只从环境变量 {} 读，值是**中心发的 apikey**）；\
+             退回本机引擎={}；一单上限 {} ms；当前候选卫星 {} 台{}。",
+            r.want(),
+            r.token_env(),
+            if r.fallback_engine() { "开" } else { "关" },
+            cfg.relay_timeout_ms,
+            n,
+            if n == 0 {
+                "（目录还没给出候选，先跑 stubd --print-dir）"
+            } else {
+                ""
+            }
+        );
+    }
+
+    let relay_for_api = relay.clone();
     let sid_base = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
@@ -671,6 +692,7 @@ pub async fn start(
                 None => None,
             };
             let sessions = sessions.clone();
+            let relay = relay_for_api.clone();
             let token = token.clone();
             let engine_name = engine_name.clone();
             let actual_for_log = actual.clone();
@@ -707,7 +729,7 @@ pub async fn start(
                         }
                     }
                 };
-                handle_conn(io, sessions, token, engine_name, sid).await;
+                handle_conn(io, sessions, relay, token, engine_name, sid).await;
             });
         }
     });
@@ -770,6 +792,7 @@ impl tokio::io::AsyncWrite for Sess {
 async fn handle_conn<S>(
     mut io: S,
     sessions: Arc<Sessions>,
+    relay: Option<Arc<Relay>>,
     token: String,
     engine_name: String,
     sid: String,
@@ -819,6 +842,8 @@ async fn handle_conn<S>(
                 "rejected": c.rejected,
                 "peak": c.peak,
                 "holders": c.holders,
+                // 消费中继那一段：只有聚合计数与候选列表，永远没有凭据本身。
+                "relay": relay.as_ref().map(|r| r.status()).unwrap_or(json!(null)),
             })
             .to_string(),
             "application/json",
@@ -851,7 +876,6 @@ async fn handle_conn<S>(
     if let Some(v) = head.header("x-satnet-timeout-ms") {
         hdrs.insert("x-satnet-timeout-ms".to_string(), v.to_string());
     }
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let frame = Frame {
         t: T_REQ.to_string(),
         sid: Some(sid.clone()),
@@ -861,54 +885,121 @@ async fn handle_conn<S>(
         b64: Some(B64.encode(&head.body)),
         ..Frame::default()
     };
-    sessions.start(tx.clone(), frame);
 
-    let mut status: u16 = 200;
-    let mut content_type = "application/json".to_string();
-    let mut head_sent = false;
-    let mut buffered: Vec<u8> = Vec::new();
-    let mut wrote_any = false;
-    let mut last_err: Option<(u16, String)> = None;
+    // 这一单往哪儿走。中继（桩 → 卫星）在前，本机引擎在后：两路用的是同一套帧语义与同一段
+    // 出口渲染，调用方看不出差别。
+    //
+    // 只试一次中继，回退的条件卡在两条同时成立：
+    //   ① 一个字节都还没发给调用方（状态行都没发出去 —— 见 pump 的注释）；
+    //   ② 卫星的回话属于「排不出算力」这一类（404/408/429/5xx）。
+    // 401/403/400 一类不回退：把「这张 key 没被授权」洗成「本机引擎跑通了」是最难查的故障 ——
+    // 调用方拿到了回答，而平台上没有这一单，钱也没走到任何地方。
+    let via_relay = relay
+        .as_ref()
+        .map(|r| r.want_target(&head.method, &head.path))
+        .unwrap_or(false);
+    let may_fall_back = relay.as_ref().map(|r| r.fallback_engine()).unwrap_or(false);
+    let mut attempt = 0u8;
+    let out = loop {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        if attempt == 0 && via_relay {
+            if let Some(r) = relay.clone() {
+                r.start(tx, frame.clone());
+            }
+        } else {
+            // 注意 `pool` 是从 main 传进来的同一个池：本机直连口和卫星隧道共用一份名额。
+            sessions.start(tx, frame.clone());
+        }
+        let out = pump(&mut io, &mut rx, wants_stream).await;
+        if attempt == 0
+            && via_relay
+            && may_fall_back
+            && !out.committed
+            && crate::relay::retry_local(out.status)
+        {
+            eprintln!(
+                "[stubd] 本机入口：卫星这一路回 {} 且没有吐字节给调用方 —— 退回本机引擎（{engine_name}）",
+                out.status
+            );
+            if let Some(r) = &relay {
+                r.note_fallback();
+            }
+            attempt = 1;
+            continue;
+        }
+        break out;
+    };
+    finish(&mut io, out).await;
+}
 
+/// 一次尝试（中继或本机引擎）的产出。
+struct Packed {
+    status: u16,
+    content_type: String,
+    buffered: Vec<u8>,
+    last_err: Option<(u16, String)>,
+    /// 已经给调用方发过状态行/字节 = 这一单只能这么跑完了。
+    committed: bool,
+}
+
+/// 把 resp_head / resp_body / resp_end / err 渲染成给本机应用的 HTTP。
+///
+/// **状态行推迟到第一个响应字节**才发。理由不是好看：中继那条路允许在「卫星排不出算力」时
+/// 退回本机引擎，而状态行一旦发出去就没有第二路可走。流式客户端在第一个 token 之前本来也
+/// 没有内容可渲染，所以这个推迟不会让任何人多等一个 RTT。
+async fn pump<S>(io: &mut S, rx: &mut mpsc::UnboundedReceiver<Value>, wants_stream: bool) -> Packed
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut p = Packed {
+        status: 200,
+        content_type: "application/json".to_string(),
+        buffered: Vec::new(),
+        last_err: None,
+        committed: false,
+    };
     while let Some(v) = rx.recv().await {
         let kind = v.get("t").and_then(|t| t.as_str()).unwrap_or("");
         match kind {
             "resp_head" => {
-                status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
-                content_type = v
+                p.status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
+                p.content_type = v
                     .get("headers")
                     .and_then(|h| h.get("Content-Type"))
                     .and_then(|c| c.as_str())
                     .unwrap_or("application/json")
                     .to_string();
-                if wants_stream {
-                    let _ = io
-                        .write_all(
-                            format!("HTTP/1.1 {status} {}\r\n", status_text(status)).as_bytes(),
-                        )
-                        .await;
-                    let _ = io
-                        .write_all(format!("content-type: {content_type}\r\n").as_bytes())
-                        .await;
-                    let _ = io
-                        .write_all(b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n")
-                        .await;
-                    head_sent = true;
-                }
             }
             "resp_body" => {
                 let raw = B64
                     .decode(v.get("b64").and_then(|b| b.as_str()).unwrap_or(""))
                     .unwrap_or_default();
-                if wants_stream && head_sent {
-                    wrote_any = true;
+                if raw.is_empty() {
+                    continue;
+                }
+                if wants_stream {
+                    if !p.committed {
+                        let _ = io
+                            .write_all(
+                                format!("HTTP/1.1 {} {}\r\n", p.status, status_text(p.status))
+                                    .as_bytes(),
+                            )
+                            .await;
+                        let _ = io
+                            .write_all(format!("content-type: {}\r\n", p.content_type).as_bytes())
+                            .await;
+                        let _ = io
+                            .write_all(b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+                            .await;
+                        p.committed = true;
+                    }
                     let _ = io
                         .write_all(format!("{:x}\r\n", raw.len()).as_bytes())
                         .await;
                     let _ = io.write_all(&raw).await;
                     let _ = io.write_all(b"\r\n").await;
                 } else {
-                    buffered.extend_from_slice(&raw);
+                    p.buffered.extend_from_slice(&raw);
                 }
             }
             "err" => {
@@ -922,46 +1013,50 @@ async fn handle_conn<S>(
                     .and_then(|m| m.as_str())
                     .unwrap_or("")
                     .to_string();
-                last_err = Some((
-                    400,
-                    json!({"error":{"message":msg,"type":"stub_error","code":code}}).to_string(),
+                // 上游（卫星/引擎）在帧里带了状态码就用它的；没有就按协议错误算 400。
+                let st = v.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
+                p.last_err = Some((
+                    if st == 0 { 400 } else { st },
+                    json!({"error":{"message":msg,"type":"satnet_error","code":code}}).to_string(),
                 ));
             }
             "resp_end" => {
                 let end_status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
                 if end_status != 0 {
-                    status = end_status;
+                    p.status = end_status;
                 }
                 break;
             }
             _ => {}
         }
     }
+    p
+}
 
-    if wants_stream && head_sent {
-        if wrote_any {
-            let _ = io.write_all(b"0\r\n\r\n").await;
-        } else if let Some((_, body)) = last_err {
-            let _ = write_plain(&mut io, status, &body, "application/json").await;
-        }
+async fn finish<S>(mut io: S, p: Packed)
+where
+    S: AsyncWriteExt + Unpin,
+{
+    if p.committed {
+        let _ = io.write_all(b"0\r\n\r\n").await;
         let _ = io.flush().await;
         return;
     }
-    if !buffered.is_empty() {
+    if !p.buffered.is_empty() {
         let _ = write_plain(
             &mut io,
-            status,
-            &String::from_utf8_lossy(&buffered),
-            &content_type,
+            p.status,
+            &String::from_utf8_lossy(&p.buffered),
+            &p.content_type,
         )
         .await;
-    } else if let Some((_, body)) = last_err {
-        let _ = write_plain(&mut io, status, &body, "application/json").await;
+    } else if let Some((_, body)) = &p.last_err {
+        let _ = write_plain(&mut io, p.status, body, "application/json").await;
     } else {
         let _ = write_plain(
             &mut io,
-            status,
-            &json!({"error":{"message":"引擎没有返回内容","type":"stub_error","code":"empty_upstream"}}).to_string(),
+            p.status,
+            &json!({"error":{"message":"上游没有返回内容","type":"stub_error","code":"empty_upstream"}}).to_string(),
             "application/json",
         )
         .await;

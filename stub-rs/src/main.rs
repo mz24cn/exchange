@@ -5,6 +5,7 @@ mod frames;
 mod httpclient;
 mod localapi;
 mod modelname;
+mod relay;
 mod satdir;
 mod session;
 mod tls;
@@ -1165,6 +1166,7 @@ async fn dir_refresh_loop(
     keys: Arc<satdir::TrustKeys>,
     slot: Arc<DirSlot>,
     mut force: mpsc::UnboundedReceiver<()>,
+    consumer: Option<Arc<relay::Relay>>,
 ) {
     let period = std::time::Duration::from_secs(cfg.dir_refresh_secs.max(10));
     let mut tick = tokio::time::interval(period);
@@ -1179,6 +1181,11 @@ async fn dir_refresh_loop(
                 if before != a.payload.epoch {
                     log_dir_view(&a);
                 }
+                // 消费中继换候选：目录是**全集**语义，这一版没出现的卫星就是已被撤销，
+                // 中继那边也必须同时撤掉（留着旧候选 = 撤销链上最大的洞）。
+                if let Some(r) = &consumer {
+                    r.set_targets(relay_targets(&a));
+                }
             }
             Err(e) => eprintln!("[stubd] 目录刷新：{e}"),
         }
@@ -1187,6 +1194,10 @@ async fn dir_refresh_loop(
                 "[stubd] 目录过期（宽限 {}s 已过）且没拿到新的：清掉选路依据，退回 center_url",
                 cfg.dir_stale_grace_secs
             );
+            // 同一句话也要落到中继：拿一份过期名单去替用户花那张 apikey，比不消费更危险。
+            if let Some(r) = &consumer {
+                r.set_targets(Vec::new());
+            }
         }
         tokio::select! {
             _ = tick.tick() => {}
@@ -1219,6 +1230,15 @@ fn log_dir_view(a: &satdir::Accepted) {
     for (id, why) in satdir::skipped(&a.payload) {
         eprintln!("[stubd] 目录跳过 {id}：{why}");
     }
+}
+
+/// 同一份目录给消费中继的候选：`https://host:19191` 与 `wss://host:19191` 在这里归成同一个
+/// host:port（卫星的 19191 是一个端口两套表面），pin 照带 —— 有 pin 就必须匹配，不降级。
+fn relay_targets(a: &satdir::Accepted) -> Vec<relay::Target> {
+    satdir::ranked(&a.payload)
+        .into_iter()
+        .filter_map(|e| relay::Target::from_endpoint(&e.sat_id, &e.endpoint, e.spki_sha256))
+        .collect()
 }
 
 /// 一次拨号的**握手上限**：目录里的候选可能已换 IP、只开明文端口、或被中间设备静默
@@ -1504,6 +1524,20 @@ async fn main() -> Result<()> {
             config::mask_secret(&cfg.api_key),
             cfg.api_key_source
         );
+        // 消费中继是不是真配上了：这里只报开关、凭据变量名、以及那个变量**有没有值**。
+        // 明文 key 永远不出现在自检输出里 —— --print-paths 会被贴进工单和聊天记录。
+        println!(
+            "relay={} relay_token_env={} relay_token={} relay_fallback={} relay_timeout_ms={}",
+            cfg.relay,
+            cfg.relay_token_env,
+            if cfg.relay_token.is_empty() {
+                "<未读到值>"
+            } else {
+                "已读到（值不外泄）"
+            },
+            if cfg.relay_fallback_engine { "auto" } else { "off" },
+            cfg.relay_timeout_ms
+        );
         return Ok(());
     }
     if cli.print_engines {
@@ -1725,6 +1759,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // ---- 消费侧中继（桩 → 卫星 /v1/*，出示中心记录的 apikey）----
+    // 配错了就**当场停**：这是显式打开的功能，静默退回「只有本机引擎」会让调用方以为
+    // 平台通了，而实际上没有任何一单走到卫星、也没有一分钱走到 provider。
+    let consumer = match relay::Relay::from_config(&cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[stubd] 消费中继配置不成：{e}");
+            return Err(anyhow::anyhow!("消费中继配置不成（见上面那段处置）"));
+        }
+    };
+
     // ---- 中心签名目录：后台刷新 ----
     // 起不来不影响启动：那时选路列表只有 center_url，行为与 0.1.10 一字不差。
     let dir_slot = Arc::new(DirSlot::default());
@@ -1745,7 +1790,10 @@ async fn main() -> Result<()> {
     if let Some(keys) = dir_keys {
         let cfg2 = Arc::new(cfg.clone());
         let slot2 = dir_slot.clone();
-        tokio::spawn(async move { dir_refresh_loop(cfg2, keys, slot2, dir_force_rx).await });
+        let consumer_for_dir = consumer.clone();
+        tokio::spawn(async move {
+            dir_refresh_loop(cfg2, keys, slot2, dir_force_rx, consumer_for_dir).await;
+        });
         eprintln!(
             "[stubd] 目录：中心={} 缓存={} 刷新={}s 过期宽限={}s（只按验签通过的名单连节点）",
             cfg.dir_center_base, cfg.dir_cache, cfg.dir_refresh_secs, cfg.dir_stale_grace_secs
@@ -1765,6 +1813,7 @@ async fn main() -> Result<()> {
         engine.clone(),
         pool.clone(),
         naming.clone(),
+        consumer.clone(),
     )
     .await;
     if let Err(e) = local {

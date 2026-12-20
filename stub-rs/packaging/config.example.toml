@@ -184,6 +184,57 @@ engine_timeout_ms = 90000
 # 它们连接时用的名字）：本机口可以走公网证书，它跟卫星的自建 CA 是两件事。
 # local_token_env 默认 STUB_LOCAL_TOKEN：绑非环回必须有令牌，没有就拒起。
 
+# ---- 消费中继：这台机器也要买算力时（默认关）------------------------------
+# 方向与隧道正好相反。隧道是**卫星把单子推进来**（这台机器供货）；中继是**桩拿着
+# 你的 key 去卫星下单**（这台机器买东西），单子在谁的引擎上跑由卫星决定。
+# 默认 off：升级不会平白多出一条「拿着你的 key 往外发」的出站路径，要开得显式。
+#
+#   relay = "off"                       默认。只有本机引擎与隧道供货
+#   relay = "auto"                      中心签名目录里的卫星轮转（要配目录）
+#   relay = "sat-cn-main"               只认那台卫星（要配目录）
+#   relay = "https://x.ei.ac.cn:19191"  写死一台，不查目录
+#
+# 凭据只在环境变量里，值 = **中心发的 apikey**（令牌页上那张 sk-xxx）：
+#   export SATNET_API_KEY='sk-...'
+# 三张 key 各有各的位置，混了就当场失效：
+#   link_secret      供货侧隧道鉴权（/satnet/tunnel 的 Bearer）
+#   STUB_API_KEY     桩 → 本机引擎那一段（引擎开了 --api-key 才需要）
+#   SATNET_API_KEY   消费侧这一段（relay_token_env 指的那个变量）
+# 明文 key 不落配置文件：配置会被面板读、会被导出、会进备份；也不写日志、不进
+# --print-paths、不进 hello 帧。
+#
+# 卫星只按 SHA-256 摘要认这张 key（中心不发明文），所以要三件事都成立，否则每单 401：
+#   ① 中心 satnet.credentials_enabled = true（默认 false，刻意默认关）
+#   ② 这张 key 授予了这台卫星：POST /api/satnet/admin/credentials
+#      {"sat_id":"sat-cn-main","token_id":<key id>,"quota_micro":<微额度>,"expires_at":<unix 秒>}
+#   ③ 中心签的 satcred/1 快照真的下发到该卫星，且卫星 [credentials] 认中心签名公钥
+#      （默认复用 [directory].trust_keys）；卫星 /healthz 能看凭据快照的 epoch
+# 桩在 401 的回话里把这四条逐个写出来，不用你去猜是哪一条没成立。
+#
+# 退回本机引擎（relay_fallback）只在「卫星排不出算力」这一类发生：
+#   404 / 408 / 429 / 5xx 且一个字节都还没吐给调用方 → 退回，并在日志与
+#   /healthz 的 relay.fallback_used 留痕。
+#   401 / 403 / 400 / 413 / 422 **永不退回**：把「你没被授权」洗成「本机跑通了」
+#   是最难查的一类故障——调用方拿到了回答，而平台上没有这一单，钱没走到任何地方。
+#   relay_fallback = "auto"（默认，退） | "off"（不退，卫星回什么就是什么）
+#
+# 一单硬上限 relay_timeout_ms（默认 300000，含首字节等待）。超时由桩掐掉，但
+# 这一单可能已经在卫星侧产生用量——结算以卫星/中心的用量行为准，超时不等于没花钱。
+#
+# 中继**不领本机引擎的并发闸**：这一单在别的机器上跑。「只想买算力、不供货」的
+# 机器不必留一个空闲引擎才能下单；而若卫星把这一单又派回本机隧道，那条路径自己
+# 领闸（与卫星排期共用同一份名额），两处不会重复计数。
+#
+# 只转发推理与模型目录这几条路径（/v1/chat/completions、/v1/completions、
+# /v1/embeddings、/v1/responses、/v1/models、/api/chat、/api/generate、
+# /api/embed、/api/show、/api/tags）。通配转发等于让本机任意进程借这张 key 去敲
+# 卫星的其它路由。
+#
+# relay = "off"
+# relay_token_env = "SATNET_API_KEY"
+# relay_fallback = "auto"
+# relay_timeout_ms = 300000
+
 # ---- 信任根（一般都不用动）------------------------------------------------
 # 卫星 TLS 的信任根是**编译进二进制**的（assets/satnet-ca.crt），provider 不需要配任何
 # CA；`stubd --print-paths` 会打印它的 sha256，用来确认「这台机器上装的桩带的是哪份根」。
