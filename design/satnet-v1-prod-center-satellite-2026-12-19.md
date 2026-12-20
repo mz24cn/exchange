@@ -105,3 +105,46 @@ satnet.settle_price_version=prices-2026-12
 - 中心机的 satnetd 目录里权重仍是 100（active）；在桩真正接进来之前，可以先置 0 避免误判"已接量"。
 - `19191` 公网可达已确认（安全组未拦）。当前这颗星只有一把本地测试消费凭据、余额已降到
   50000 micro，且 `allow_unknown_nodes=true`（过渡，异地必须 false）。
+
+## 6. 2026-12-20 复核：中心机已迁移，桩仍直连中心（含一处空闲握手死锁，已修）
+
+中心已迁到新机：`ssh x.ei.ac.cn` 免密登录（主机 `iZ2ze7mhjzhpuldvp43qprZ`，
+`eth0 172.25.14.70`，`wg0 172.28.216.90/16`，公网解析 `x.ei.ac.cn → 60.205.216.90`）。
+`172.28.233.51` 起作废。迁移带过来的东西经当场核对：镜像 `satnet-24`、`options` 里 7 条
+satnet 选项一字不差、`satellite_registrations/satellite_endpoints` 各 1 行（epoch/权重/tier 未变）、
+`/etc/satnetd/{config.toml,env,tls/*,sat-cn-main-2026a.pem}` 齐全、`/usr/local/bin/satnetd`
+sha256 仍是 `a732f2eb…`、结算 bearer 三处（容器 env / `/etc/satnetd/env` 的 `SATNET_CENTER_TOKEN` /
+`/opt/new-api/.env`）sha256 相同。**没带过来**：`/var/lib/satnetd/store`（新盘 `ledger_rows=0
+ack_seq=0`）；satset 水位（中心 `settlement_rows` 仍 2 行、latest 是 12-19 的旧 ts）。
+
+桩的连接形态（当场取数，不是推断）：
+
+| 证据 | 读数 |
+|---|---|
+| `provider_nodes.stub_version` | `0.1.4+…linux-musl@2026-12-11` ×2、`0.1.8+…windows-gnu@2026-12-12`；离线那台 `0.1.9+aarch64-darwin` |
+| 在线与心跳 | 3 台 `online=t`，`last_seen_at` = 查询当下（12:17:18） |
+| 隧道落在哪 | nginx `x.ei.ac.cn.access.log` 里 `GET /satnet/tunnel` → `101`（443 反代到容器 3000），`wshub` 0 命中 |
+| 卫星侧 | `journalctl -u satnetd` 的 `tls accept` 0 条、`/healthz.models = 0` |
+
+→ **在用桩全部还是直连中心**（中心 443 反代的 `/satnet/tunnel`），卫星上一条桩都没有。
+顺带一条硬约束：桩侧自定义根 CA（`ca_file`）是 12-18 的 `bc8955b` 才进主干的，而卫星 19191
+发的是自签叶子（公网侧 `openssl` 报 `Verify return code: 21`）——所以 0.1.4/0.1.8 这类老桩
+**连不上现在这颗星**：要么升桩，要么把 19191 换成公共可信证书（LE 通配符可用，但 pin 就失去意义）。
+
+发现并修掉的死锁：新盘卫星 80 分钟里 `satnetd_meter_declared=0`，消费入口实测
+`HTTP 503 meter_context_unavailable`（报文自己写着 "no settle_hello_ack seen"）。原因是 satnetd
+空闲且队列为空时**只有 `lease_accounts` 非空才连中心**，而 `lease_accounts` 没配 → 永远不握手
+→ 永远没有中心口径 → 每条计费请求执行前被拒 → 永远产生不了行（自己咬自己）。配置层先止血
+（`[center].lease_accounts = ["satver-consumer"]`，diff 只有 3 行，备份 `config.toml.bak-20261220`）：
+重启后立刻拿到 `settle_hello_ack`，`meter_declared=true`、`meter_negotiated.spec_digest`
+= 钉住的 `2aaf4418…`、`price_version=prices-2026-12`、`policy_epoch=1`；消费入口从 503 变成
+`404 model_not_supplied`（正确：没有供给接）。根因仍要一处代码修：**空队列也必须跑一轮握手**，
+不能把"有没有中心口径"寄托在"恰好有没有账户/行要投"。
+
+运维上必须处理的两件事：
+
+1. 旧机 `172.28.233.51` 上 `satnetd` 当时仍是 enabled + active（重启会自动起）。它和新机是同一个
+   `sat_id=sat-cn-main` / `kid=sat-cn-main-2026a` / 同一把签名私钥 + 同一个结算 bearer，且旧机备份
+   目录里还留着含 `SATNET_SETTLEMENT_TOKEN` 的 `.env`。旧机要下线/禁用，并轮换结算 token。
+2. satmeter 回归（§1.1）在新机上同样成立：`satnet.meter_enforce_at_gateway=false` 也迁过来了，
+   把 `qwen3.8-flash-next-iq3_s` 登记进排除/支持表这条待办还没做。
