@@ -14,28 +14,30 @@
 //! scope（一路真实引擎）领取。所以本地正在跑一笔时，任何已连卫星派下来的单子
 //! 会被当场拒（`429 satnet_busy`），不会把 `max_concurrency=1` 的引擎卖两次。
 //!
-//! # 证书：长期证书 + 通用 API 客户端怎么信任（需求 9 原文口径）
+//! # 本机入口的传输：明文环回是默认，HTTPS 要证书（需求 9 的口径修正）
 //!
-//! 原文要求「按 HTTPS 建立连接和升级 websocket」，且**不要依赖三个月一换的 SSL 证书**。
-//! 这里的做法：
+//! 两条形态，取决于有没有证书：
 //!
-//! * 证书/私钥从 `[local] local_cert` / `local_key` 读（默认 `<状态目录>/local-tls/leaf.crt|.key`）；
-//! * 用 `scripts/gen-local-cert.sh` 签**长期**证书：一张 10 年有效期的本机私有 CA，
-//!   给叶子签 2 年（SAN 含 `IP:127.0.0.1`、`IP:::1`、`DNS:localhost`、以及 provider 自己的域名/IP）；
-//! * **通用客户端信任方式**（不是只给我们自己测）：把 `ca.crt` 交给客户端信任即可——
-//!   `curl --cacert ca.crt`、`SSL_CERT_FILE=/path/ca.crt`（Go/OpenSSL 全家）、
-//!   `REQUESTS_CA_BUNDLE=/path/ca.crt`（Python requests / openai sdk）、
-//!   `NODE_EXTRA_CA_CERTS=/path/ca.crt`（Node fetch/axios）、
-//!   Windows/macOS 直接把 `ca.crt` 导入系统信任库；
+//! * **没配证书 → 明文 HTTP，且只允许绑环回**（`127.0.0.1:19191`）。这是默认形态，
+//!   与 ollama/vLLM 本机口的心智一致：调用方（`curl`、openai sdk、任意 OpenAI 兼容
+//!   客户端）**不需要做任何信任动作**。代价要说清楚：同机其他进程 / 用 host network
+//!   的容器也能连进来，所以令牌仍然建议配（`local_token_env`）。
+//! * **配了 `local_cert`/`local_key` → HTTPS**。两条来路：
+//!   ① **公共 CA 签的证书**（Let's Encrypt 等，SAN 要覆盖客户端连接时用的名字）——
+//!      这是**首选**：通用客户端本来就信它，零配置；
+//!   ② `scripts/gen-local-cert.sh` 自签的长期 CA + 长期叶子（10 年 CA / 2 年叶子，
+//!      SAN 含 `IP:127.0.0.1`、`IP:::1`、`DNS:localhost` 加 provider 自己的域名/IP）——
+//!      **要求调用方显式信任那张 CA**（`--cacert` / `SSL_CERT_FILE` /
+//!      `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` / 系统信任库）。别人机器上的
+//!      通用应用做不到这一点，所以 ② 是兜底路线而不是默认路线，别把它当主路径宣传。
+//! * 非环回绑定（`0.0.0.0`、局域网 IP）必须 **HTTPS + 访问令牌**，缺一启动就失败：
+//!   明文过网等于把令牌和这台机器的引擎一起送出去。
 //! * **轮换**：换叶子不需要动客户端（CA 不变）——`gen-local-cert.sh --rotate-leaf`
 //!   重签 `leaf.crt|leaf.key`，桩这边**热加载**（见 `watch_cert`），不用重启进程；
-//!   CA 本身要换时，先发新 CA（客户端同时信任两份），再签新叶子，最后停旧 CA；
-//! * 剩余寿命低于 `local_warn_days`（默认 30 天）时启动日志点名；已经过期的证书
-//!   直接拒绝加载——过期的本机入口只会让客户端报一堆无法解释的 TLS 错误。
+//!   已经过期的证书直接拒绝加载——过期的本机入口只会让客户端报一堆无法解释的 TLS 错误。
 //!
-//! 桩连**卫星**那条 TLS（wss）走的是另一条信任路径：webpki 内置根 + 目录里的
-//! `spki_sha256` pin（`satdir.rs`），两边不共用信任根，也都没有「跳过校验」开关。
-
+//! 桩连**卫星**那条 TLS（wss）是另一条信任路径：内嵌 CA + 目录里的 `spki_sha256` pin，
+//! 两边不共用信任根，也都没有「跳过验证」开关（见 `httpclient.rs` / `satdir.rs`）。
 use crate::config::Config;
 use crate::engine::Engine;
 use crate::enginepool::Pool;
@@ -159,7 +161,14 @@ fn der_time(tag: u8, v: &[u8]) -> String {
             } else {
                 "19"
             };
-            format!("{pre}{yy}-{}-{} {}:{}:{}Z", &rest[0..2], &rest[2..4], &rest[4..6], &rest[6..8], &rest[8..10])
+            format!(
+                "{pre}{yy}-{}-{} {}:{}:{}Z",
+                &rest[0..2],
+                &rest[2..4],
+                &rest[4..6],
+                &rest[6..8],
+                &rest[8..10]
+            )
         }
         (24, x) if x.len() >= 15 => format!(
             "{}-{}-{} {}:{}:{}Z",
@@ -324,6 +333,7 @@ pub fn announce(info: &CertInfo, warn_days: i64, now: i64) {
 // HTTP/1.1 最小实现（够用、无 keep-alive、无依赖）
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct Head {
     method: String,
     path: String,
@@ -348,11 +358,24 @@ where
     let mut byte = [0u8; 1];
     let mut head_end: Option<usize> = None;
     while buf.len() < MAX_HEAD_BYTES {
-        let n = io.read(&mut byte).await.map_err(|e| anyhow!("读请求头: {e}"))?;
+        let n = io
+            .read(&mut byte)
+            .await
+            .map_err(|e| anyhow!("读请求头: {e}"))?;
         if n == 0 {
             return Err(anyhow!("连接在请求头之前关闭"));
         }
         buf.push(byte[0]);
+        // 明文口被 TLS 客户端敲：必须当场说破，不能让它变成"读取请求头: 无效的 HTTP
+        // version 格式"那种谁都对不上号的报错。TLS 记录首字节是 0x16（旧式兼容 ClientHello
+        // 是 0x80）；只可能出现在**第一个**字节上，所以判断就在第一次迭代里。
+        if buf.len() == 1 && (buf[0] == 0x16 || buf[0] == 0x80) {
+            return Err(anyhow!(
+                "这个入口是明文 HTTP，而对端发来的是 TLS ClientHello（首字节 0x16）。\n  \
+                 要么把连接地址写成 http://127.0.0.1:19191，要么给桩配 local_cert/local_key \
+                 起 HTTPS（配了证书，这个口就只走 TLS）"
+            ));
+        }
         if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
             head_end = Some(buf.len());
             break;
@@ -393,10 +416,7 @@ where
         None => 0,
     };
     if want > MAX_BODY_BYTES {
-        return Err(anyhow!(
-            "请求体 {want} 字节 > 上限 {} 字节",
-            MAX_BODY_BYTES
-        ));
+        return Err(anyhow!("请求体 {want} 字节 > 上限 {} 字节", MAX_BODY_BYTES));
     }
     let mut body: Vec<u8> = Vec::new();
     if want > 0 {
@@ -408,7 +428,10 @@ where
         body.extend_from_slice(&buf[head_end..]);
         while body.len() < want_us {
             let mut chunk = vec![0u8; (want_us - body.len()).min(64 * 1024)];
-            let n = io.read(&mut chunk).await.map_err(|e| anyhow!("读请求体: {e}"))?;
+            let n = io
+                .read(&mut chunk)
+                .await
+                .map_err(|e| anyhow!("读请求体: {e}"))?;
             if n == 0 {
                 return Err(anyhow!("请求体不完整：{} / {want_us}", body.len()));
             }
@@ -479,10 +502,35 @@ fn token_ok(have: Option<&str>, want: &str) -> bool {
 // 服务主体
 // ---------------------------------------------------------------------------
 
-/// 把 `[local]` 配置变成一台真在监听的 HTTPS 服务。
+/// `host:port` 里取 host（`[::1]:19191` 这种带方括号的也认）。取不出来时**不当环回**，
+/// 保守一点：宁可让调用方显式写对，也不要"看着像环回就明文绑出去"。
+fn listen_host(listen: &str) -> &str {
+    match listen.rsplit_once(':') {
+        Some((h, _)) => h.trim().trim_start_matches('[').trim_end_matches(']'),
+        None => listen.trim(),
+    }
+}
+
+/// 本机入口走 HTTPS 还是明文：**两个都在 = HTTPS；两个都不在 = 明文**。
 ///
-/// 返回 `Ok(None)` 表示**按配置应该不起**（没有证书文件），调用方按提示继续跑
-/// 纯供给模式；返回 `Err` 表示配了但要不起来（端口被占、证书过期、密钥不匹配）。
+/// 只有两种"配错了"是硬错误，不是降级：
+/// * 只有一半（多半是拼错路径）——静默降级成明文会把「我以为上了 TLS」这件事藏起来；
+/// * 明文却绑非环回——同网段谁都能花这台机器的引擎，令牌还会明文过网。
+fn https_mode(cert_exists: bool, key_exists: bool, loopback: bool) -> Result<bool, &'static str> {
+    if cert_exists != key_exists {
+        return Err("证书只有一半：要么两个都指对，要么两个都别配");
+    }
+    if !cert_exists && !loopback {
+        return Err("明文只允许绑环回：非环回必须配 local_cert/local_key");
+    }
+    Ok(cert_exists)
+}
+
+/// 把 `[local]` 配置变成一台真在监听的本机入口：**有证书 = HTTPS，没证书 = 明文 HTTP**。
+///
+/// 返回 `Ok(None)` 只有一种情况：`--no-local` / `STUB_LOCAL_DISABLE=1` 显式关掉。
+/// 返回 `Err` 表示"配了但要不起"（端口被占、证书只有一半、明文却要绑非环回、
+/// 证书过期、密钥不匹配）——调用方照常跑卫星隧道，但必须把原因原样打出来。
 pub async fn start(
     cfg: Arc<Config>,
     engine: Engine,
@@ -495,21 +543,67 @@ pub async fn start(
     }
     let cert_exists = Path::new(&cfg.local_cert).is_file();
     let key_exists = Path::new(&cfg.local_key).is_file();
-    if !cert_exists || !key_exists {
+    let loopback = crate::config::host_is_loopback(listen_host(&cfg.local_listen));
+    let tls_on = match https_mode(cert_exists, key_exists, loopback) {
+        Ok(v) => v,
+        Err(why) => {
+            return Err(anyhow!(
+                "本机入口不起（{why}）：cert={} exists={cert_exists}, key={} exists={key_exists}\n  \
+                 要 HTTPS：把 local_cert/local_key 指向一张覆盖「客户端连接时用的名字」的证书\n  \
+                 （公共 CA 签的最好，通用客户端零配置；自签用 scripts/gen-local-cert.sh --state-dir {}，\n  \
+                 但那样调用方必须显式信任那张 CA）；\n  \
+                 要明文：两个都别配，并把 local_listen 留在 {want}。\n  \
+                 （卫星隧道不受影响：这一条只影响本机应用直连。）",
+                cfg.local_cert,
+                cfg.local_key,
+                state_dir_hint(&cfg.local_cert),
+                want = crate::config::DEFAULT_LOCAL_LISTEN
+            ));
+        }
+    };
+    if !tls_on {
         eprintln!(
-            "[stubd] 本机入口：没有证书文件（cert={} exists={cert_exists}, key={} exists={key_exists}），\
-             本次**不起**本机直连口；卫星隧道不受影响。\n  \
-             要开：scripts/gen-local-cert.sh --state-dir {} --san IP:127.0.0.1 --san DNS:localhost\n  \
-             （签的是长期 CA + 长期叶子，不是 90 天证书；客户端只需信任一次 CA。）",
+            "[stubd] 本机入口：没有证书文件（cert={} key={}），本次按**明文 HTTP** 起，只绑环回；\
+             卫星隧道不受影响。\n  \
+             要转 HTTPS：① local_cert/local_key 填一张覆盖连接名字的证书（公共 CA 签的最省事：通用客户端\n  \
+             零配置）；② 或 scripts/gen-local-cert.sh --state-dir {} --san IP:127.0.0.1 --san DNS:localhost\n  \
+             自签长期 CA —— 走这条，调用方必须显式信任那张 CA，第三方应用做不到，所以它不是默认路线。",
             cfg.local_cert,
             cfg.local_key,
             state_dir_hint(&cfg.local_cert)
         );
-        return Ok(None);
     }
-    let (server_cfg, info) = build_server_config(&cfg.local_cert, &cfg.local_key, now_unix())?;
-    announce(&info, cfg.local_warn_days, now_unix());
+    // HTTPS 才有 acceptor 与证书热加载任务；明文没有证书可轮转。
+    let (acceptor, cert_note, cert_fp) = if tls_on {
+        let (server_cfg, info) = build_server_config(&cfg.local_cert, &cfg.local_key, now_unix())?;
+        announce(&info, cfg.local_warn_days, now_unix());
+        let acc = Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(server_cfg))));
+        let cert_for_watch = (cfg.local_cert.clone(), cfg.local_key.clone());
+        let warn_days = cfg.local_warn_days;
+        let acceptor_for_watch = acc.clone();
+        // 热加载：轮换叶子不需要重启（见模块头「轮换」）。
+        tokio::spawn(async move {
+            watch_cert(acceptor_for_watch, cert_for_watch, warn_days).await;
+        });
+        let note = Arc::new(format!(
+            "{}（有效期至 {}）",
+            info.path,
+            if info.not_after.is_empty() {
+                "读不到"
+            } else {
+                info.not_after.as_str()
+            }
+        ));
+        (Some(acc), note, info.fingerprint.clone())
+    } else {
+        (None, Arc::new("明文（无证书）".to_string()), String::new())
+    };
 
+    // 先探端口再绑：同机 satnetd 占着 0.0.0.0:19191 时，桩绑环回会成功但没人连得到桩
+    // （用户连到的还是 satnetd）。绑成功不代表这个端口能用。
+    if let Some(holder) = public_port_taken(&cfg.local_listen) {
+        return Err(anyhow!("{}", port_taken_error(&cfg.local_listen, &holder)));
+    }
     let listener = tokio::net::TcpListener::bind(&cfg.local_listen)
         .await
         .map_err(|e| anyhow!("本机入口绑 {} 失败：{e}", cfg.local_listen))?;
@@ -531,41 +625,29 @@ pub async fn start(
         "local",
     ));
 
-    let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(server_cfg))));
-    let cert_for_watch = (cfg.local_cert.clone(), cfg.local_key.clone());
-    let warn_days = cfg.local_warn_days;
-    let acceptor_for_watch = acceptor.clone();
-    // 热加载：轮换叶子不需要重启（见模块头「轮换」）。
-    tokio::spawn(async move {
-        watch_cert(acceptor_for_watch, cert_for_watch, warn_days).await;
-    });
-
     let token = cfg.local_token.clone();
     let token_env = cfg.local_token_env.clone();
     let engine_name = engine.name().to_string();
-    // 握手失败时要在这条日志里带上证书路径与有效期：现场只用对着这一行就能判断
-    // 「客户端是没信任 CA」还是「证书到期了」。
-    let cert_note = std::sync::Arc::new(format!(
-        "{}（有效期至 {}）",
-        info.path,
-        if info.not_after.is_empty() {
-            "读不到"
-        } else {
-            info.not_after.as_str()
-        }
-    ));
+
+    let scheme = if tls_on { "https" } else { "http" };
     eprintln!(
-        "[stubd] 本机直连入口：https://{actual}/v1/models（鉴权={}）；\
-         与卫星隧道共用同一道引擎闸（scope={}）；\
-         证书 {} sha256={}…",
+        "[stubd] 本机直连入口：{scheme}://{actual}/v1/models（鉴权={}）；\
+         与卫星隧道共用同一道引擎闸（scope={}）；{}",
         if token.is_empty() {
-            "无（仅回环）"
+            "无（仅环回）"
         } else {
             token_env.as_str()
         },
         sessions.scope(),
-        info.path,
-        info.fingerprint.get(..16).unwrap_or(&info.fingerprint)
+        if tls_on {
+            format!(
+                "证书 {cert_note} sha256={}…",
+                cert_fp.get(..16).unwrap_or(&cert_fp)
+            )
+        } else {
+            "明文（仅环回）：建议仍配 local_token_env 的令牌 —— 同机其他进程/容器也能连进来"
+                .to_string()
+        }
     );
 
     let sid_base = std::time::SystemTime::now()
@@ -584,7 +666,10 @@ pub async fn start(
                 }
             };
             let _ = tcp.set_nodelay(true);
-            let acceptor = { acceptor.read().await.clone() };
+            let acceptor = match acceptor.clone() {
+                Some(a) => Some(a.read().await.clone()),
+                None => None,
+            };
             let sessions = sessions.clone();
             let token = token.clone();
             let engine_name = engine_name.clone();
@@ -593,43 +678,110 @@ pub async fn start(
             seq = seq.wrapping_add(1);
             let sid = format!("local-{sid_base}-{seq}");
             tokio::spawn(async move {
-                let ho = tokio::time::timeout(
-                    std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-                    acceptor.accept(tcp),
-                );
-                let tls = match ho.await {
-                    Err(_) => {
-                        eprintln!("[stubd] 本机入口：{peer} TLS 握手超时（客户端在敲 http:// 还是证书没信任？）");
-                        return;
-                    }
-                    Ok(Err(e)) => {
-                        // 绝大多数是「客户端没信任这张 CA」——把办法说清楚，而不是只留一句 alert
-                        eprintln!(
-                            "[stubd] 本机入口：{peer} TLS 握手失败：{e}\n  \
-                             客户端信任方式：curl --cacert <ca.crt> / SSL_CERT_FILE / \
-                             REQUESTS_CA_BUNDLE / NODE_EXTRA_CA_CERTS（Java: -Djavax.net.ssl.trustStore）；\n  \
-                             本端证书 {cert_note}；监听 {actual_for_log}",
-                            cert_note = cert_note,
+                let io = match acceptor {
+                    // 明文（只可能绑环回）：直接读 HTTP 报文，不做 TLS 握手。
+                    None => Sess::Plain(tcp),
+                    Some(acc) => {
+                        let ho = tokio::time::timeout(
+                            std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                            acc.accept(tcp),
                         );
-                        return;
+                        match ho.await {
+                            Err(_) => {
+                                eprintln!("[stubd] 本机入口：{peer} TLS 握手超时（客户端在敲 http:// 还是证书没信任？）");
+                                return;
+                            }
+                            Ok(Err(e)) => {
+                                // 绝大多数是「客户端没信任这张 CA」——把出路说清楚，而不是只留一句 alert
+                                eprintln!(
+                                    "[stubd] 本机入口：{peer} TLS 握手失败：{e}\n  \
+                                     ① 客户端信任这张 CA：curl --cacert <ca.crt> / SSL_CERT_FILE / \
+                                     REQUESTS_CA_BUNDLE / NODE_EXTRA_CA_CERTS（Java: -Djavax.net.ssl.trustStore）；\n  \
+                                     ② 不想让调用方做任何信任动作：把 local_cert/local_key 换成**公共 CA 签的**\n  \
+                                     证书（通用客户端零配置）；③ 或退回明文环回（两个都不配，只绑 127.0.0.1）。\n  \
+                                     本端证书 {cert_note}；监听 {actual_for_log}"
+                                );
+                                return;
+                            }
+                            Ok(Ok(s)) => Sess::Tls(s),
+                        }
                     }
-                    Ok(Ok(s)) => s,
                 };
-                handle_conn(tls, sessions, token, engine_name, sid).await;
+                handle_conn(io, sessions, token, engine_name, sid).await;
             });
         }
     });
     Ok(Some(handle))
 }
 
+/// 本机入口的连接：明文（只可能环回）或 TLS。`handle_conn` 不必知道是哪一种。
+enum Sess {
+    Plain(tokio::net::TcpStream),
+    Tls(tokio_rustls::server::TlsStream<tokio::net::TcpStream>),
+}
+
+impl tokio::io::AsyncRead for Sess {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::into_inner(self) {
+            Sess::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Sess::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Sess {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match std::pin::Pin::into_inner(self) {
+            Sess::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Sess::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::into_inner(self) {
+            Sess::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Sess::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::into_inner(self) {
+            Sess::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Sess::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 /// 一条连接：读一个请求 → 走 Sessions（同一道闸、同一份台账）→ 回 HTTP。
-async fn handle_conn<S>(mut io: S, sessions: Arc<Sessions>, token: String, engine_name: String, sid: String)
-where
+async fn handle_conn<S>(
+    mut io: S,
+    sessions: Arc<Sessions>,
+    token: String,
+    engine_name: String,
+    sid: String,
+) where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let head = match read_head(&mut io).await {
         Ok(h) => h,
         Err(e) => {
+            // 运维侧必须看得见：这条同时覆盖了"明文口被 TLS 客户端敲"这种只有现场才知道的
+            // 误配，只回给客户端一个 400 等于把线索丢了。
+            eprintln!("[stubd] 本机入口：{sid} 请求头读不了：{e}");
             let _ = write_plain(
                 &mut io,
                 400,
@@ -683,7 +835,7 @@ where
             405,
             &json!({"error":{"message":format!("不支持的方法 {}", head.method),
                               "type":"stub_error","code":"method_not_allowed"}})
-                .to_string(),
+            .to_string(),
             "application/json",
         )
         .await;
@@ -731,12 +883,16 @@ where
                     .to_string();
                 if wants_stream {
                     let _ = io
-                        .write_all(format!("HTTP/1.1 {status} {}\r\n", status_text(status)).as_bytes())
+                        .write_all(
+                            format!("HTTP/1.1 {status} {}\r\n", status_text(status)).as_bytes(),
+                        )
                         .await;
                     let _ = io
                         .write_all(format!("content-type: {content_type}\r\n").as_bytes())
                         .await;
-                    let _ = io.write_all(b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n").await;
+                    let _ = io
+                        .write_all(b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+                        .await;
                     head_sent = true;
                 }
             }
@@ -766,7 +922,10 @@ where
                     .and_then(|m| m.as_str())
                     .unwrap_or("")
                     .to_string();
-                last_err = Some((400, json!({"error":{"message":msg,"type":"stub_error","code":code}}).to_string()));
+                last_err = Some((
+                    400,
+                    json!({"error":{"message":msg,"type":"stub_error","code":code}}).to_string(),
+                ));
             }
             "resp_end" => {
                 let end_status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
@@ -789,7 +948,13 @@ where
         return;
     }
     if !buffered.is_empty() {
-        let _ = write_plain(&mut io, status, &String::from_utf8_lossy(&buffered), &content_type).await;
+        let _ = write_plain(
+            &mut io,
+            status,
+            &String::from_utf8_lossy(&buffered),
+            &content_type,
+        )
+        .await;
     } else if let Some((_, body)) = last_err {
         let _ = write_plain(&mut io, status, &body, "application/json").await;
     } else {
@@ -805,16 +970,17 @@ where
 }
 
 /// 证书/私钥文件变了就重新装载（轮换不重启）。变了但装不上 → **保持旧的**继续服务。
-async fn watch_cert(
-    acceptor: Arc<RwLock<TlsAcceptor>>,
-    paths: (String, String),
-    warn_days: i64,
-) {
+async fn watch_cert(acceptor: Arc<RwLock<TlsAcceptor>>, paths: (String, String), warn_days: i64) {
     let mut last: Option<(Option<i64>, Option<i64>, usize, usize)> = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         let cur = match (std::fs::metadata(&paths.0), std::fs::metadata(&paths.1)) {
-            (Ok(a), Ok(b)) => (mtime_secs(&a), mtime_secs(&b), a.len() as usize, b.len() as usize),
+            (Ok(a), Ok(b)) => (
+                mtime_secs(&a),
+                mtime_secs(&b),
+                a.len() as usize,
+                b.len() as usize,
+            ),
             _ => continue,
         };
         if last == Some(cur) {
@@ -856,8 +1022,37 @@ fn state_dir_hint(cert: &str) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-fn local_fingerprint_hint(listen: &str) -> String {
-    format!("见本机入口启动日志（{listen}）")
+/// 绑之前先探：**这个端口在这台机器上是不是已经被别的进程占着了**。
+///
+/// 为什么必须主动探，而不是等 bind 报错：19191 是约定的对外入口端口，satnetd 也用它。
+/// 同机若跑着 satnetd（绑 `0.0.0.0:19191`），桩绑 `127.0.0.1:19191` 会**成功** ——
+/// 用户连上的却仍是 satnetd，现场只看到"配了没反应"。绑成功不等于这个端口能用。
+///
+/// 顺序很重要：必须**先探再绑**。自己绑上之后再探，wildcard 必然 EADDRINUSE，自证 occupied。
+fn public_port_taken(addr: &str) -> Option<String> {
+    let port = addr.rsplit(':').next()?.parse::<u16>().ok()?;
+    for probe in [format!("0.0.0.0:{port}"), format!("[::]:{port}")] {
+        match std::net::TcpListener::bind(&probe) {
+            Ok(l) => drop(l),
+            // 全网卡或别的地址上有人 → 这个端口不能再当入口用
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Some(probe),
+            // 权限不足、机器没 IPv6 之类：探测不下结论，别把能跑的桩拦死
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// 一条本机入口被拦下的说明。写得长是有意的：撞端口的人最需要知道"该改哪一侧"。
+fn port_taken_error(listen: &str, holder: &str) -> String {
+    format!(
+        "本机入口不起：{listen} 这个端口在这台机器上已被别的进程占用（探测 {holder} 时 EADDRINUSE）。\n  \
+         19191 是约定的**对外入口端口**，satnetd 也用它：一台机器上 19191 只能有一个进程。\n  \
+         默认部署本来就不冲突 —— satnetd 在卫星机、stubd 在 provider 机，各自 19191。\n  \
+         确实要同机（调试）：二选一并让客户端知道端口 ——\n  \
+         ① 给桩换端口：--local-listen 127.0.0.1:19192（或 config 的 local_listen）；\n  \
+         ② 或给 satnetd 换 listen，并同步更新中心目录里该卫星的 endpoint。"
+    )
 }
 
 fn engine_max_concurrency(cfg: &Config) -> usize {
@@ -879,6 +1074,89 @@ fn engine_timeout_ms(cfg: &Config) -> u64 {
 mod tests {
     use super::*;
 
+    /// 本机入口的传输形态：两个都在 = HTTPS；都不在且环回 = 明文；
+    /// 只有一半、或明文想绑非环回 = 启动失败（不静默降级）。
+    // ---- 同机端口归属（19191 是 satnetd 与 stubd 共用的约定入口端口）-------------
+    //
+    // 桩绑 127.0.0.1:19191 在 satnetd 已绑 0.0.0.0:19191 的机器上会**成功**，于是"看起来
+    // 起了、其实没人连得到"。唯一的拦法是绑之前自己去探全网卡层面。
+    /// 明文口被 TLS 客户端敲：报错必须当场说破"这一侧没开 TLS"。按 HTTP 解析只会得到
+    /// "无效的 HTTP version 格式"，那种报错没人会往端口模式上想。
+    #[tokio::test]
+    async fn a_tls_client_on_the_plaintext_port_is_named_not_misparsed() {
+        for first in [0x16u8, 0x80] {
+            let mut cur = std::io::Cursor::new(vec![first, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00]);
+            let msg = match read_head(&mut cur).await {
+                Ok(h) => panic!("ClientHello 被当成 HTTP 解析了：{h:?}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains("明文 HTTP"), "{msg}");
+            assert!(msg.contains("ClientHello"), "{msg}");
+            assert!(msg.contains("local_cert"), "没给出路：{msg}");
+        }
+        // 正常请求头照旧解析：首字节判断不能把普通 GET 误吞。
+        let mut ok =
+            std::io::Cursor::new(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec());
+        let head = read_head(&mut ok).await.expect("普通 GET 必须过");
+        assert_eq!(head.path, "/healthz");
+        assert_eq!(head.method, "GET");
+    }
+
+    #[test]
+    fn port_taken_probe_sees_another_process_on_the_same_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("占一个端口");
+        let port = l.local_addr().expect("local_addr").port();
+        let got = public_port_taken(&format!("127.0.0.1:{port}"));
+        assert!(
+            got.as_ref().map(|h| h.contains(&port.to_string())) == Some(true),
+            "别的进程占着 {port}，探测必须发现：{got:?}"
+        );
+        drop(l);
+        assert_eq!(
+            public_port_taken(&format!("127.0.0.1:{port}")),
+            None,
+            "释放之后必须认为可用，否则桩自己把自己拦死"
+        );
+    }
+
+    #[test]
+    fn port_taken_probe_does_not_invent_a_conflict() {
+        // 端口号都解析不出来时不能报"被占用"——那是配置写错，另一条路径会说清楚。
+        assert_eq!(public_port_taken("no-port-here"), None);
+        // 说明里必须给出"改哪一侧"，运维才不用猜 satnetd 和 stubd 谁该让路。
+        let msg = port_taken_error("127.0.0.1:19191", "0.0.0.0:19191");
+        assert!(msg.contains("已被别的进程占用"), "{msg}");
+        assert!(msg.contains("satnetd"), "{msg}");
+        assert!(msg.contains("19192"), "{msg}");
+    }
+
+    #[test]
+    fn local_transport_mode_is_explicit_never_a_silent_downgrade() {
+        assert_eq!(https_mode(true, true, true), Ok(true));
+        assert_eq!(https_mode(true, true, false), Ok(true));
+        assert_eq!(https_mode(false, false, true), Ok(false));
+        assert!(
+            https_mode(false, false, false).is_err(),
+            "明文绑非环回必须拒绝"
+        );
+        assert!(https_mode(true, false, true).is_err(), "证书只一半必须拒绝");
+        assert!(https_mode(false, true, true).is_err(), "私钥只一半必须拒绝");
+    }
+
+    /// 监听地址里的 host 解析：带方括号的 IPv6 也算对，空/无端口不算环回。
+    #[test]
+    fn listen_host_handles_ipv6_and_bare_host() {
+        assert_eq!(listen_host("127.0.0.1:19191"), "127.0.0.1");
+        assert_eq!(listen_host("[::1]:19191"), "::1");
+        assert_eq!(listen_host("0.0.0.0:19191"), "0.0.0.0");
+        assert_eq!(listen_host("localhost:19191"), "localhost");
+        assert_eq!(listen_host("127.0.0.1"), "127.0.0.1");
+        assert!(crate::config::host_is_loopback(listen_host("[::1]:19191")));
+        assert!(!crate::config::host_is_loopback(listen_host(
+            "0.0.0.0:19191"
+        )));
+    }
+
     /// PEM 块切分：证书链两块 + 中间夹注释/空行都得扛住。
     #[test]
     fn pem_blocks_tolerate_wrapping_and_chains() {
@@ -894,7 +1172,10 @@ mod tests {
         assert_eq!(got[0].0, "CERTIFICATE");
         assert_eq!(got[0].1, der);
         // PKCS#8 私钥块也要认
-        let text2 = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", b);
+        let text2 = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            b
+        );
         let got2 = pem_blocks(&text2).expect("parse key");
         assert_eq!(got2[0].0, "PRIVATE KEY");
         // 缺 END 必须报错，不能半块当整块

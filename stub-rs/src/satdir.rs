@@ -108,7 +108,11 @@ impl DirEnvelope {
     pub fn into_signed(self) -> Result<SignedDir> {
         // 协议标识不一致就当不认识：宁可不连，也不要把另一套线形当成目录。
         if !self.protocol.is_empty() && self.protocol != PROTOCOL {
-            return Err(anyhow!("目录协议不认识：{}/期望 {}", self.protocol, PROTOCOL));
+            return Err(anyhow!(
+                "目录协议不认识：{}/期望 {}",
+                self.protocol,
+                PROTOCOL
+            ));
         }
         Ok(SignedDir {
             header: self.header,
@@ -121,14 +125,26 @@ impl DirEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirError {
     NotJws(String),
-    UnknownKid { kid: String },
+    UnknownKid {
+        kid: String,
+    },
     SignatureMismatch,
     BadSigEncoding(String),
     BadPayload(String),
     BadIss(String),
-    BadAud { got: String, want: String },
-    EpochRollback { got: i64, have: i64 },
-    Expired { now: i64, expires_at: i64, grace: i64 },
+    BadAud {
+        got: String,
+        want: String,
+    },
+    EpochRollback {
+        got: i64,
+        have: i64,
+    },
+    Expired {
+        now: i64,
+        expires_at: i64,
+        grace: i64,
+    },
 }
 
 impl std::fmt::Display for DirError {
@@ -140,11 +156,17 @@ impl std::fmt::Display for DirError {
             DirError::BadSigEncoding(s) => write!(f, "sig 不是 base64url：{s}"),
             DirError::BadPayload(s) => write!(f, "载荷解析失败：{s}"),
             DirError::BadIss(s) => write!(f, "iss 不是 {ISS}：{s}"),
-            DirError::BadAud { got, want } => write!(f, "aud 是 {got}，这份目录不是发给桩的（要 {want}）"),
+            DirError::BadAud { got, want } => {
+                write!(f, "aud 是 {got}，这份目录不是发给桩的（要 {want}）")
+            }
             DirError::EpochRollback { got, have } => {
                 write!(f, "epoch {got} 不高于已接受的 {have}（旧目录回放）")
             }
-            DirError::Expired { now, expires_at, grace } => write!(
+            DirError::Expired {
+                now,
+                expires_at,
+                grace,
+            } => write!(
                 f,
                 "目录已过期：expires_at={expires_at} + 宽限 {grace} < now={now}"
             ),
@@ -333,7 +355,12 @@ fn dialable(e: &SatelliteEntry) -> bool {
 
 /// 选路顺序：权重降序，同权重按 sat_id 升序（两边确定，不靠 HashMap 顺序）。
 pub fn ranked(payload: &DirPayload) -> Vec<SatelliteEntry> {
-    let mut v: Vec<SatelliteEntry> = payload.satellites.iter().cloned().filter(dialable).collect();
+    let mut v: Vec<SatelliteEntry> = payload
+        .satellites
+        .iter()
+        .cloned()
+        .filter(dialable)
+        .collect();
     v.sort_by(|a, b| {
         b.weight
             .cmp(&a.weight)
@@ -475,6 +502,30 @@ pub fn tunnel_url(endpoint: &str) -> Option<String> {
 
 /// 一份**已验签**的目录 + 它的来源。运行期只允许通过 `Dir::accept` 构造，
 /// 所以这个结构存在就等于「签名、iss、aud、epoch、exp 全都过过」。
+/// 一次拨号的目标：地址 + 该卫星叶子的 SPKI pin（中心目录给的）。
+///
+/// pin 为什么必须一路带到拨号这一层：内置 CA / `ca_file` 只回答"这张证书是谁签的"，
+/// 回答不了"19191 上这台机器还是不是目录里那台"。地址、证书、机器是三件各自会变的东西。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialTarget {
+    pub sat_id: String,
+    pub url: String,
+    /// 目录给的叶子 SPKI pin（`base64(SHA-256(SPKI DER))`）。有就必须匹配（不符 = 拨号失败，
+    /// 不降级）；没有（center 兜底，或目录条目没填）则只做链 + 主机名验证。
+    pub spki_sha256: Option<String>,
+}
+
+impl DialTarget {
+    /// 配置里 `center_url` 的兜底目标：没有 pin 可钉（中心那条靠内置根/`ca_file` 验链）。
+    pub fn center(url: &str) -> Self {
+        DialTarget {
+            sat_id: "center".to_string(),
+            url: url.to_string(),
+            spki_sha256: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Accepted {
     pub payload: DirPayload,
@@ -485,15 +536,21 @@ pub struct Accepted {
 impl Accepted {
     /// 拨号顺序：目录里的卫星优先（这就是需求 2 的「卫星可动态漂移」），
     /// 中心地址兜底 —— 目录可能整份都是不可达节点，而隧道连中心这条路是通的。
-    pub fn dial_urls(&self, center_fallback: &str) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = ranked(&self.payload)
+    pub fn dial_urls(&self, center_fallback: &str) -> Vec<DialTarget> {
+        let mut out: Vec<DialTarget> = ranked(&self.payload)
             .into_iter()
-            .filter_map(|e| tunnel_url(&e.endpoint).map(|u| (e.sat_id, u)))
+            .filter_map(|e| {
+                tunnel_url(&e.endpoint).map(|u| DialTarget {
+                    sat_id: e.sat_id,
+                    url: u,
+                    spki_sha256: e.spki_sha256,
+                })
+            })
             .collect();
         if !center_fallback.trim().is_empty()
-            && !out.iter().any(|(_, u)| same_target(u, center_fallback))
+            && !out.iter().any(|t| same_target(&t.url, center_fallback))
         {
-            out.push(("center".to_string(), center_fallback.to_string()));
+            out.push(DialTarget::center(center_fallback));
         }
         out
     }
@@ -531,8 +588,8 @@ pub fn accept(
     let v: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("目录不是 JSON：{e}"))?;
     let signed = parse_envelope(&v).map_err(|e| format!("{e}"))?;
-    let (payload, next) = verify_dir(&signed, keys, now, grace, floor)
-        .map_err(|e| format!("{e}"))?;
+    let (payload, next) =
+        verify_dir(&signed, keys, now, grace, floor).map_err(|e| format!("{e}"))?;
     // 缓存里存的是**中心原样发来的那段 JSON**：重启读回来时验的还是同一串字节，
     // 不需要「重新序列化一遍再祈祷签名还对」。
     save_cache(cache_path, raw).map_err(|e| format!("{e}"))?;
@@ -582,8 +639,12 @@ mod tests {
         assert_eq!(got, vec!["a", "c", "b"], "明文和退役节点都不该出现在选路里");
         let skip = skipped(&p);
         assert_eq!(skip.len(), 2);
-        assert!(skip.iter().any(|(id, why)| id == "d" && why.contains("http")));
-        assert!(skip.iter().any(|(id, why)| id == "e" && why.contains("weight=0")));
+        assert!(skip
+            .iter()
+            .any(|(id, why)| id == "d" && why.contains("http")));
+        assert!(skip
+            .iter()
+            .any(|(id, why)| id == "e" && why.contains("weight=0")));
     }
 
     #[test]
@@ -604,14 +665,15 @@ mod tests {
             source: "cache",
             seen_at: 100,
         };
-        let got: Vec<(String, String)> = a.dial_urls("ws://127.0.0.1:19191/satnet/tunnel");
+        let got: Vec<DialTarget> = a.dial_urls("ws://127.0.0.1:19191/satnet/tunnel");
         assert_eq!(
-            got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            got.iter().map(|t| t.sat_id.as_str()).collect::<Vec<_>>(),
             vec!["sat-a", "center"],
             "目录优先 + center 兜底都要在，去重不能跨 scheme"
         );
-        assert_eq!(got[0].1, "wss://127.0.0.1:19191/satnet/tunnel");
-        assert_eq!(got[1].1, "ws://127.0.0.1:19191/satnet/tunnel");
+        assert_eq!(got[0].url, "wss://127.0.0.1:19191/satnet/tunnel");
+        assert_eq!(got[1].url, "ws://127.0.0.1:19191/satnet/tunnel");
+        assert_eq!(got[1].spki_sha256, None, "center 兜底不带 pin");
         // 真正同一目标（连 scheme 都一样）才只留一条。
         let same = a.dial_urls("wss://127.0.0.1:19191/satnet/tunnel");
         assert_eq!(same.len(), 1, "同一个拨号目标不该连两次");
@@ -650,7 +712,14 @@ mod tests {
         save_cache(&path, raw).unwrap();
         let got = load_cache(&path).unwrap().unwrap();
         assert_eq!(got.payload, "{\"iss\":\"satnet-center\"}");
-        save_epoch(&path, DirState { accepted_epoch: 7, accepted_at: 1 }).unwrap();
+        save_epoch(
+            &path,
+            DirState {
+                accepted_epoch: 7,
+                accepted_at: 1,
+            },
+        )
+        .unwrap();
         assert_eq!(load_epoch(&path).accepted_epoch, 7);
         // 水位读不出来时当 0，不误拒也不误放行了别的检查
         std::fs::write(format!("{path}.epoch"), "nonsense").unwrap();
@@ -658,7 +727,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
 
 // ---- 契约：中心签的那份目录，必须就是桩这边验的那份 ----
 //
@@ -697,9 +765,8 @@ mod center_corpus {
     #[test]
     fn center_signed_stub_directory_is_accepted() {
         let signed = artifact("ok_stub_epoch3");
-        let (payload, next) =
-            verify_dir(&signed, &keys(), ISSUED + 60, 300, DirState::default())
-                .expect("中心签给桩的目录必须验得过");
+        let (payload, next) = verify_dir(&signed, &keys(), ISSUED + 60, 300, DirState::default())
+            .expect("中心签给桩的目录必须验得过");
         assert_eq!(payload.iss, ISS);
         assert_eq!(payload.aud, AUD_STUB);
         assert_eq!(payload.epoch, 3);
@@ -726,7 +793,7 @@ mod center_corpus {
             seen_at: ISSUED + 60,
         };
         let urls = acc.dial_urls("wss://center.example:19191/satnet/tunnel");
-        let got: Vec<&str> = urls.iter().map(|(_, u)| u.as_str()).collect();
+        let got: Vec<&str> = urls.iter().map(|t| t.url.as_str()).collect();
         assert_eq!(
             got,
             vec![
@@ -735,6 +802,21 @@ mod center_corpus {
                 "wss://center.example:19191/satnet/tunnel",
             ],
             "目录里的卫星要排在前面，center_url 只在后面兜底"
+        );
+        // 目录给的 SPKI pin 必须跟到拨号目标上：地址 + pin 是一套，漏了 pin 就等于
+        // "连哪台机器按目录、验不验证书按运气"。
+        assert_eq!(
+            urls[0].spki_sha256.as_deref(),
+            Some("3q2+7w=="),
+            "目录条目里的 spki_sha256 必须带到拨号目标（sat-berlin-1）"
+        );
+        assert_eq!(
+            urls[1].spki_sha256, None,
+            "目录没填 pin 的条目就是 None（不编造 pin）"
+        );
+        assert_eq!(
+            urls[2].spki_sha256, None,
+            "center 兜底不带目录 pin：那条路径由内置根/ca_file 验链"
         );
         // 同址不同路径不该被当成两个节点重复连
         let dup = acc.dial_urls("wss://198.51.100.7:19191/other/path");
@@ -793,7 +875,9 @@ mod center_corpus {
                 accepted_at: ISSUED,
             },
         ) {
-            Err(DirError::Expired { expires_at, grace, .. }) => {
+            Err(DirError::Expired {
+                expires_at, grace, ..
+            }) => {
                 assert_eq!(expires_at, EXPIRES);
                 assert_eq!(grace, 300);
             }
@@ -822,15 +906,23 @@ mod center_corpus {
         let ranked: Vec<String> = ranked(&payload).into_iter().map(|e| e.sat_id).collect();
         assert_eq!(ranked, vec!["sat-good"], "明文端点和退役节点都不进选路");
         let skip = skipped(&payload);
-        assert!(skip.iter().any(|(id, why)| id == "sat-plain" && why.contains("http")));
-        assert!(skip.iter().any(|(id, why)| id == "sat-drain" && why.contains("weight=-1")));
+        assert!(skip
+            .iter()
+            .any(|(id, why)| id == "sat-plain" && why.contains("http")));
+        assert!(skip
+            .iter()
+            .any(|(id, why)| id == "sat-drain" && why.contains("weight=-1")));
         let acc = Accepted {
             payload,
             source: "center",
             seen_at: ISSUED + 60,
         };
-        for (_, u) in acc.dial_urls("wss://center.example:19191/satnet/tunnel") {
-            assert!(u.starts_with("wss://"), "拨出去的一律得是 wss：{u}");
+        for t in acc.dial_urls("wss://center.example:19191/satnet/tunnel") {
+            assert!(
+                t.url.starts_with("wss://"),
+                "拨出去的一律得是 wss：{}",
+                t.url
+            );
         }
         assert!(tunnel_url("http://198.51.100.7:19191").is_none());
     }
@@ -896,18 +988,23 @@ mod center_corpus {
 
     #[test]
     fn accepted_directory_is_persisted_verbatim_and_the_floor_blocks_rollback() {
-        let dir = std::env::temp_dir().join(format!(
-            "satdir-golden-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("satdir-golden-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dir.json").to_string_lossy().to_string();
         let k = keys();
 
         let raw_ok = corpus()["artifacts"]["ok_stub_epoch3"].to_string();
-        let acc = accept(&raw_ok, &k, &path, ISSUED + 60, 300, DirState::default(), "center")
-            .expect("中心目录应落盘");
+        let acc = accept(
+            &raw_ok,
+            &k,
+            &path,
+            ISSUED + 60,
+            300,
+            DirState::default(),
+            "center",
+        )
+        .expect("中心目录应落盘");
         assert_eq!(acc.payload.epoch, 3);
         assert_eq!(load_epoch(&path).accepted_epoch, 3);
 

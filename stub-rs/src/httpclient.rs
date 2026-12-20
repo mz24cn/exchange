@@ -5,8 +5,11 @@
 //   - https 用 rustls + webpki 内置根证书，验链 + 验主机名，一条都不放宽，也没有「跳过校验」开关。
 //     接第三方必须走 https：同一个 `Authorization: Bearer …`，明文发到 443 就等于把 key 送出去。
 use anyhow::{anyhow, Context, Result};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -198,13 +201,14 @@ pub fn trust_root_count() -> usize {
 /// rustls 没开 pem feature（桩的依赖面刻意保持小），PEM 用 localapi 那套自己切块。
 fn load_extra_roots(roots: &mut RootCertStore, path: &str) -> Result<(usize, usize), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {path} 失败：{e}"))?;
-    let blocks = crate::localapi::pem_blocks(&text).map_err(|e| format!("解析 {path} 失败：{e}"))?;
+    let blocks =
+        crate::localapi::pem_blocks(&text).map_err(|e| format!("解析 {path} 失败：{e}"))?;
     let mut valid = 0usize;
     for (label, der) in &blocks {
         if label != "CERTIFICATE" {
             continue;
         }
-        if roots.add(CertificateDer::from(der.as_slice())).is_ok() {
+        if roots.add(CertificateDer::from(der.clone())).is_ok() {
             valid += 1;
         }
     }
@@ -214,6 +218,7 @@ fn load_extra_roots(roots: &mut RootCertStore, path: &str) -> Result<(usize, usi
 fn build_roots() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    install_embedded_ca(&mut roots);
     if let Some(path) = EXTRA_CA.get() {
         match load_extra_roots(&mut roots, path) {
             Ok((total, valid)) => {
@@ -233,6 +238,291 @@ fn build_roots() -> RootCertStore {
     roots
 }
 
+// ---------------------------------------------------------------------------
+// 内置信任根（选项 A：CA 烧进二进制）与 SPKI 钉扎
+// ---------------------------------------------------------------------------
+
+/// 出厂内置的 satnet 卫星 CA（PEM）。**公开材料**：卫星在 19191 上做 TLS 握手时本来
+/// 就把链发给每个连接者，它没有保密价值，只有分发价值。
+///
+/// 为什么烧进二进制而不是让 provider 配 `ca_file`：卫星用的是自建长期 CA，如果每台桩
+/// 都要自己拿到那张 CA 并配对路径，"装完连不上"就成了默认体验；而配错的排查成本全在
+/// 运维身上。代价要说清楚：**换这张 CA 是一次发版事件**，已装的桩必须重装（滚动窗口见
+/// `assets/README.md`），所以 `ca.key` 的保管等级高于一切。
+pub const EMBEDDED_CA_PEM: &[u8] = include_bytes!("../assets/satnet-ca.crt");
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
+fn hex_lower(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// 内置 CA 的证书指纹（`sha256(整张证书 DER)`，hex）。两个不同版本的包可能版本号相同、
+/// 信任根不同；现场必须能在 `--print-paths` 里一眼分清装的是哪一份。
+pub fn embedded_ca_fingerprint() -> String {
+    let text = match std::str::from_utf8(EMBEDDED_CA_PEM) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    match crate::localapi::pem_blocks(text) {
+        Ok(blocks) => blocks
+            .iter()
+            .find(|(label, _)| label == "CERTIFICATE")
+            .map(|(_, der)| hex_lower(&sha256(der)))
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+/// 把内置 CA 装进信任根。装不进去是**构建期事故**（资产被改坏/不是 PEM），必须打印出来：
+/// 否则后面全是 UnknownIssuer，而没人会怀疑到编译进二进制的那张证书上。
+fn install_embedded_ca(roots: &mut RootCertStore) {
+    let text = match std::str::from_utf8(EMBEDDED_CA_PEM) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[stubd] 内置 CA 不是 UTF-8 PEM：{e}（本次只有公共根）");
+            return;
+        }
+    };
+    let blocks = match crate::localapi::pem_blocks(text) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[stubd] 内置 CA 解析失败：{e}（本次只有公共根）");
+            return;
+        }
+    };
+    let mut n = 0usize;
+    for (label, der) in &blocks {
+        if label != "CERTIFICATE" {
+            continue;
+        }
+        if roots.add(CertificateDer::from(der.clone())).is_ok() {
+            n += 1;
+        }
+    }
+    if n == 0 {
+        eprintln!("[stubd] 内置 CA 一条都没装进信任根（assets/satnet-ca.crt 里要有证书 PEM）");
+    }
+    EMBEDDED_N.set(n).ok();
+}
+
+/// 内置根实际装入条数（诊断用；`build_roots()` 第一次被调用时填上）。
+static EMBEDDED_N: OnceLock<usize> = OnceLock::new();
+
+/// DER 的一个 TLV：返回 `(元素起点, 内容起点, 元素终点)`，全部相对传入切片。
+///
+/// 只解析桩自己需要的那几种标签，长度字段超过 4 字节的直接拒（证书里不该出现）。
+fn tlv(d: &[u8], at: usize) -> Result<(usize, usize, usize), String> {
+    let first = *d.get(at).ok_or("DER 截断：读不到 tag")?;
+    let l0 = *d.get(at + 1).ok_or("DER 截断：读不到长度")?;
+    let (len, hdr) = if l0 < 0x80 {
+        (l0 as usize, 2usize)
+    } else {
+        let n = (l0 & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return Err(format!("DER 长度字段不接受（长 {n} 字节）"));
+        }
+        let mut v = 0usize;
+        for i in 0..n {
+            let b = *d.get(at + 2 + i).ok_or("DER 截断：长长度不全")?;
+            v = (v << 8) | b as usize;
+        }
+        (v, 2 + n)
+    };
+    let cs = at + hdr;
+    let ce = cs.checked_add(len).ok_or("DER 长度溢出")?;
+    if ce > d.len() {
+        return Err("DER 截断：内容不够长".into());
+    }
+    let _ = first;
+    Ok((at, cs, ce))
+}
+
+/// 从证书 DER 里取 `subjectPublicKeyInfo` 的**整段**（含自己的 TLV 头）。
+///
+/// 这一段才是 `openssl x509 -pubkey | openssl pkey -pubout -outform DER` 的输出，
+/// 也就是 `gen-tls-cert.sh` 算 `spki_pin` 时哈希的东西 —— 少一个字节都对不上 pin。
+/// 手写跳字段而不是引 x509 crate：桩的依赖面刻意保持小，这里只要走到 tbs 的第 7 个字段。
+pub fn spki_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (_, cs, ce) = tlv(cert_der, 0)?;
+    let body = &cert_der[cs..ce];
+    // TBSCertificate ::= SEQUENCE { ... } —— 要走进它**里面**再按字段走；停在元素起点
+    // 会把 signatureAlgorithm 当成第二个字段，整条链跳错。
+    let (_, tcs, tce) = tlv(body, 0)?;
+    let tbs = &body[tcs..tce];
+    let mut p = 0usize;
+    // [0] EXPLICIT version（构造类 0xA0）—— 老证书可能没有，按 tag 判断
+    if let Some(&b) = tbs.get(p) {
+        if b & 0xc0 == 0x80 && b & 0x1f == 0 {
+            let (_, _, nx) = tlv(tbs, p)?;
+            p = nx;
+        }
+    }
+    // serialNumber, signature, issuer, validity, subject —— 各跳一个元素
+    for _ in 0..5 {
+        let (_, _, nx) = tlv(tbs, p)?;
+        p = nx;
+    }
+    let (es, _, ee) = tlv(tbs, p)?;
+    Ok(tbs[es..ee].to_vec())
+}
+
+/// 证书叶子的 SPKI pin：`base64(SHA-256(SPKI DER))`，与中心目录 `spki_sha256` 同一编码。
+pub fn spki_sha256_b64(cert_der: &[u8]) -> Result<String, String> {
+    use base64::Engine;
+    let spki = spki_der(cert_der)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(sha256(&spki)))
+}
+
+/// pin 归一化成 32 字节：标准 base64 与 base64url、带不带 padding 都认
+/// （中心与脚本给的是标准带 padding，但手抄/换行容易变成 url-safe）。
+fn decode_pin(pin: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let p = pin.trim();
+    if p.is_empty() {
+        return Err("pin 为空".into());
+    }
+    for eng in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(v) = eng.decode(p) {
+            if v.len() == 32 {
+                return Ok(v);
+            }
+        }
+    }
+    Err(format!("{p} 不是 base64(SHA-256)"))
+}
+
+/// 链 + 主机名验证照旧，验完再比 SPKI pin：**pin 不符 = 握手失败**，不降级、不警告后放行。
+///
+/// 这一层存在的意义：`ca_file` / 内置根只回答"这张证书是谁签的"，回答不了"这台机器还是
+/// 不是目录里那台"。换机器、换叶子、CA 私钥被复制，都只有 pin 拦得住。
+#[derive(Clone)]
+struct Pinned {
+    inner: Arc<WebPkiServerVerifier>,
+    want: String,
+    want_bytes: Vec<u8>,
+}
+
+impl core::fmt::Debug for Pinned {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pinned").field("want", &self.want).finish()
+    }
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let ok = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let spki = match spki_der(end_entity.as_ref()) {
+            Ok(v) => v,
+            Err(e) => return Err(rustls::Error::General(format!("算 SPKI pin 失败：{e}"))),
+        };
+        let got = sha256(&spki);
+        // 比字节而不是比字符串：目录里写标准 base64 还是 url-safe 都不影响判定。
+        let same = got
+            .iter()
+            .zip(self.want_bytes.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if same == 0 && got.len() == self.want_bytes.len() {
+            return Ok(ok);
+        }
+        Err(rustls::Error::General(format!(
+            "卫星证书 SPKI pin 不符（期望 {}，实际 {}）：这台机器被换过、目录是旧的、\
+             或有人在 19191 上顶替它 —— 桩不降级，这条直接判失败",
+            self.want,
+            spki_sha256_b64(end_entity.as_ref()).unwrap_or_default()
+        )))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// 带钉扎的客户端配置：每个 pin 建一次，缓存复用（卫星数量本来就少）。
+static PINNED_CONFIGS: OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, Arc<ClientConfig>>>,
+> = OnceLock::new();
+
+///
+/// `Err` = 装不出 verifier。**调用方必须让这次拨号失败**：退回不钉扎的配置等于把
+/// pin 变成建议，而这正是我们要防的那件事。
+pub fn tls_config_pinned(pin: &str) -> Result<Arc<ClientConfig>, String> {
+    crate::tls::install_crypto_provider();
+    let key = pin.trim().to_string();
+    let map =
+        PINNED_CONFIGS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    if let Some(c) = map.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(c);
+    }
+    let want_bytes = decode_pin(&key)?;
+    let roots = Arc::new(build_roots());
+    let inner = WebPkiServerVerifier::builder(roots)
+        .build()
+        .map_err(|e| format!("装 verifier 失败：{e}"))?;
+    // 链 + 主机名验证由 inner 做，pin 由外层 Pinned 做：任何一层不过 = 握手失败。
+    let arc = Arc::new(
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned {
+                inner,
+                want: key.clone(),
+                want_bytes,
+            }))
+            .with_no_client_auth(),
+    );
+    if let Ok(mut m) = map.lock() {
+        m.insert(key, arc.clone());
+    }
+    Ok(arc)
+}
+
+/// 内置根的条数（诊断）：`build_roots()` 跑过才有值，没跑过返回 0。
+pub fn embedded_ca_count() -> usize {
+    *EMBEDDED_N.get().unwrap_or(&0)
+}
+
 pub fn tls_config() -> Arc<ClientConfig> {
     if let Some(c) = TLS_CONFIG.get() {
         return c.clone();
@@ -246,10 +536,15 @@ pub fn tls_config() -> Arc<ClientConfig> {
 }
 
 /// 建到引擎的出站流。`tls = true` 时做完整握手：验链、验主机名，任何一步不过**都不回退明文**。
-async fn connect(host: &str, port: u16, tls: bool, cfg: Arc<ClientConfig>) -> Result<(Reader, Writer)> {
-    let sock = TcpStream::connect((host, port))
-        .await
-        .with_context(|| format!("连接 {host}:{port} 失败（对端没起、地址或端口写错、或中间设备拦了，都走到这句）"))?;
+async fn connect(
+    host: &str,
+    port: u16,
+    tls: bool,
+    cfg: Arc<ClientConfig>,
+) -> Result<(Reader, Writer)> {
+    let sock = TcpStream::connect((host, port)).await.with_context(|| {
+        format!("连接 {host}:{port} 失败（对端没起、地址或端口写错、或中间设备拦了，都走到这句）")
+    })?;
     sock.set_nodelay(true).ok();
     if !tls {
         let (r, w) = sock.into_split();
@@ -275,7 +570,10 @@ pub fn tls_help(e: &std::io::Error) -> &'static str {
         "证书里的名字与 engine base 的主机名不一致（换域名、走 CDN 时常见）：把 base 写成证书覆盖的那个名字"
     } else if s.contains("Expired") || s.contains("expired") {
         "引擎证书已过期：先续证书，桩这边不放宽校验"
-    } else if s.contains("invalid peer certificate") || s.contains("UnknownIssuer") || s.contains("unknown issuer") {
+    } else if s.contains("invalid peer certificate")
+        || s.contains("UnknownIssuer")
+        || s.contains("unknown issuer")
+    {
         "证书链验不过：桩只认 webpki 内置根证书（不读系统信任库，也没有跳过校验的开关）。\n  \
          自签或内网 CA 签的证书认不出——要么给引擎配一张公网可信 CA 的证书，\n  \
          要么在引擎那台机器上放个明文反代做 TLS 终止，桩只连本机那一段"
@@ -334,17 +632,18 @@ async fn request_with(
     };
     // 密钥会被拼进 HTTP 请求头，CRLF 就是「请求头注入」：宁可直接拒了，也不让一行
     // 多余的头 / 一个伪造的请求体从配置里溜出去（配置来自文件、env 或命令行）。
-    if api_key
-        .chars()
-        .any(|c| matches!(c, '\r' | '\n' | '\0'))
-    {
-        return Err(anyhow!("api-key 含 CR/LF/NUL，拒绝发给引擎（会被当成 HTTP 头分隔符）"));
+    if api_key.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(anyhow!(
+            "api-key 含 CR/LF/NUL，拒绝发给引擎（会被当成 HTTP 头分隔符）"
+        ));
     }
     let host = u
         .host_str()
         .ok_or_else(|| anyhow!("engine base 缺少 host: {base}"))?
         .to_string();
-    let port = u.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
+    let port = u
+        .port_or_known_default()
+        .unwrap_or(if tls { 443 } else { 80 });
     let base_path = u.path().trim_end_matches('/').to_string();
     let req_path = format!("{base_path}{path}");
 
@@ -537,11 +836,9 @@ mod tests {
                 .await
                 .unwrap_or(0);
             // 像明文 HTTP 服务那样回一句：桩应当当成握手失败，而不是把这句当响应解析。
-            let _ = tokio::io::AsyncWriteExt::write_all(
-                &mut sock,
-                b"HTTP/1.1 400 Bad Request\r\n\r\n",
-            )
-            .await;
+            let _ =
+                tokio::io::AsyncWriteExt::write_all(&mut sock, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    .await;
             buf[..n].to_vec()
         });
         let base = format!("https://localhost:{}", addr.port());
@@ -581,7 +878,10 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(msg.contains("证书链验不过"), "报错没点到证书链：{msg}");
-        assert!(msg.contains("反代") || msg.contains("公网可信 CA"), "没给出路：{msg}");
+        assert!(
+            msg.contains("反代") || msg.contains("公网可信 CA"),
+            "没给出路：{msg}"
+        );
     }
 
     #[tokio::test]
@@ -691,6 +991,161 @@ mod tests {
         ));
         std::fs::write(&p, content).expect("write bundle");
         p.display().to_string()
+    }
+
+    // ---- 内置卫星 CA（选项 A：信任根烧进二进制）与 SPKI 钉扎 --------------------
+    //
+    // 下面四个常量是用 openssl 独立算出来的（`x509 -pubkey | pkey -pubin -outform DER |
+    // dgst -sha256 -binary | base64`），不是从 Rust 实现里抄的：换掉 assets/satnet-ca.crt
+    // 或换掉测试证书而不改这里，测试必须失败。内置 CA 是"发版事件"级别的输入，不能被
+    // 静默替换 —— 这正是把 CA 烧进二进制换来的那道门。
+    const EMBEDDED_CA_FP: &str = "793a5cbe8acb9530c36ac4e096e85e5f4d7fc8b4499ddd3a80b07126b86fcf08";
+    const EMBEDDED_CA_SPKI_PIN: &str = "twtiyJBUN0XjAve0UqL+LRTERtRz7euO603Wh1Ed/j4=";
+    const ENGINE_LEAF_PIN: &str = "Z3P+LDoYnOjtV8DlYj5zZUqqhIgPz6LDO4tSs0KuJ3Q=";
+    const EXTRA_CA_PIN: &str = "X1taT/MB2SrKbGolq0suRc5klqkKNX2HsGhcsuM2ndI=";
+    const EXTRA_CA_PEM: &str = include_str!("../tests/fixtures/extra-ca-test.crt");
+
+    fn der_of(pem: &str) -> Vec<u8> {
+        rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+            .next()
+            .expect("PEM 里得有证书")
+            .expect("证书 PEM 解析")
+            .to_vec()
+    }
+
+    /// 只信 `roots` 里那份证书、并额外要求叶子 SPKI 等于 `pin` 的 verifier。
+    fn pinned_verifier(root_pem: &str, pin: &str) -> Pinned {
+        crate::tls::install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(
+                rustls::pki_types::CertificateDer::pem_slice_iter(root_pem.as_bytes())
+                    .next()
+                    .expect("root PEM")
+                    .expect("root 解析"),
+            )
+            .expect("root 进信任库");
+        Pinned {
+            inner: WebPkiServerVerifier::builder(Arc::new(roots))
+                .build()
+                .expect("verifier"),
+            want: pin.to_string(),
+            want_bytes: decode_pin(pin).expect("pin 解码"),
+        }
+    }
+
+    fn check(v: &Pinned, leaf_pem: &str, name: &str) -> Result<(), rustls::Error> {
+        let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(leaf_pem.as_bytes())
+            .next()
+            .expect("leaf PEM")
+            .expect("leaf 解析");
+        let sn = rustls::pki_types::ServerName::try_from(name.to_string()).expect("ServerName");
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            2_000_000_000,
+        ));
+        v.verify_server_cert(&leaf, &[], &sn, &[], now).map(|_| ())
+    }
+
+    #[test]
+    fn embedded_ca_is_shipped_in_the_binary_and_identifiable() {
+        // 指纹必须能打印出来（同一版本号可能带不同信任根，现场靠这个分辨装的是哪份）。
+        assert_eq!(
+            embedded_ca_fingerprint(),
+            EMBEDDED_CA_FP,
+            "内置 CA 变了：换信任根 = 发版事件，必须显式改这里并同步打包"
+        );
+        let pem = std::str::from_utf8(EMBEDDED_CA_PEM).expect("内置 CA 是 UTF-8 PEM");
+        assert_eq!(
+            spki_sha256_b64(&der_of(pem)).expect("内置 CA 的 SPKI"),
+            EMBEDDED_CA_SPKI_PIN,
+            "内置 CA 的公钥变了（同一指纹不同密钥也是这件事）"
+        );
+        // 装没装进信任根必须能查出来：装失败只剩公共根，后面全是 UnknownIssuer。
+        let _ = build_roots();
+        assert_eq!(embedded_ca_count(), 1, "内置 CA 必须实际装进信任根");
+    }
+
+    #[test]
+    fn spki_pin_extraction_matches_openssl_on_real_certs() {
+        // 手写 DER _walk 换依赖面最小，代价是必须拿真证书对着 openssl 的结果钉死。
+        let pem = std::str::from_utf8(EMBEDDED_CA_PEM).expect("utf8");
+        for (label, der, want) in [
+            ("内置 CA", der_of(pem), EMBEDDED_CA_SPKI_PIN),
+            ("测试叶子", der_of(TEST_ENGINE_CERT_PEM), ENGINE_LEAF_PIN),
+            ("测试 CA", der_of(EXTRA_CA_PEM), EXTRA_CA_PIN),
+        ] {
+            assert_eq!(
+                spki_sha256_b64(&der).expect(label),
+                want,
+                "{label} 的 pin 对不上"
+            );
+        }
+    }
+
+    #[test]
+    fn spki_der_refuses_garbage_instead_of_panicking() {
+        // 解析器不能 panic：拿到的证书是对端发的，畸形 DER 必须变成"握手失败"。
+        for bad in [
+            vec![],
+            vec![0x30],
+            vec![0x30, 0x00],
+            vec![0x04, 0x82],
+            b"not a certificate at all".to_vec(),
+        ] {
+            assert!(spki_der(&bad).is_err(), "畸形 DER {bad:?} 必须返回 Err");
+        }
+    }
+
+    #[test]
+    fn pinned_verifier_accepts_only_the_exact_pin() {
+        let good = pinned_verifier(TEST_ENGINE_CERT_PEM, ENGINE_LEAF_PIN);
+        check(&good, TEST_ENGINE_CERT_PEM, "localhost").expect("pin 相符必须放行");
+
+        // 换个 pin（另一张证书的）就必须拦下，且报错说清楚是 pin 不符。
+        let wrong = pinned_verifier(TEST_ENGINE_CERT_PEM, EXTRA_CA_PIN);
+        let e = check(&wrong, TEST_ENGINE_CERT_PEM, "localhost")
+            .err()
+            .expect("pin 不符必须拒");
+        assert!(
+            e.to_string().contains("SPKI pin 不符"),
+            "报错没点到 pin：{e}"
+        );
+    }
+
+    #[test]
+    fn a_matching_pin_does_not_excuse_an_untrusted_chain() {
+        // pin 是第二道门，不是替代链验证：叶子不在信任根里，即使 pin 完全正确也拒。
+        let v = pinned_verifier(TEST_ENGINE_CERT_PEM, EXTRA_CA_PIN);
+        let e = check(&v, EXTRA_CA_PEM, "localhost")
+            .err()
+            .expect("不被信任的链必须拒（pin 相符也不行）");
+        assert!(
+            !e.to_string().contains("SPKI pin 不符"),
+            "这里该报的是链不通过，而不是 pin：{e}"
+        );
+    }
+
+    #[test]
+    fn hostname_mismatch_is_still_rejected_with_a_matching_pin() {
+        // 钉扎不放宽主机名核对：pin 相符而名字不对（打错 IP/串了机器）照样失败。
+        let v = pinned_verifier(TEST_ENGINE_CERT_PEM, ENGINE_LEAF_PIN);
+        assert!(check(&v, TEST_ENGINE_CERT_PEM, "other.example").is_err());
+    }
+
+    #[test]
+    fn pin_forms_are_tolerant_but_garbage_fails_the_dial() {
+        // 目录/脚本给的是标准 base64；手抄成 url-safe 也应该能用（比对走字节）。
+        let url_safe = ENGINE_LEAF_PIN.replace('+', "-").replace('/', "_");
+        assert!(
+            tls_config_pinned(&url_safe).is_ok(),
+            "url-safe 写法的 pin 必须能用"
+        );
+        // 但畸形的 pin 不能"降级成不钉扎"：调用方必须让这次拨号失败。
+        let mut bad: Vec<String> = vec!["".into(), "not-base64!!".into(), "aGVsbG8=".into()];
+        bad.push(ENGINE_LEAF_PIN.replace('=', "") + "xy");
+        for b in &bad {
+            assert!(tls_config_pinned(b).is_err(), "畸形 pin {b:?} 必须 Err");
+        }
     }
 
     #[test]

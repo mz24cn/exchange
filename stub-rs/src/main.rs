@@ -73,16 +73,34 @@ mod tests {
     #[test]
     fn the_plaintext_key_warning_only_fires_when_all_three_hold() {
         // 三件凑齐才警告：有密钥、非本机、非 https。逐个拆开验，防止把该警告的那例改成不警告。
-        assert!(should_warn_plaintext_key("sk-1", "http://192.168.1.20:11434"));
-        assert!(should_warn_plaintext_key("sk-1", "http://api.vendor.example/v1"));
+        assert!(should_warn_plaintext_key(
+            "sk-1",
+            "http://192.168.1.20:11434"
+        ));
+        assert!(should_warn_plaintext_key(
+            "sk-1",
+            "http://api.vendor.example/v1"
+        ));
         // https：TLS 罩着，不该再吓人。
-        assert!(!should_warn_plaintext_key("sk-1", "https://api.vendor.example/v1"));
-        assert!(!should_warn_plaintext_key("sk-1", "https://10.0.0.9:8443/v1"));
+        assert!(!should_warn_plaintext_key(
+            "sk-1",
+            "https://api.vendor.example/v1"
+        ));
+        assert!(!should_warn_plaintext_key(
+            "sk-1",
+            "https://10.0.0.9:8443/v1"
+        ));
         // 本机：不出网卡。
         assert!(!should_warn_plaintext_key("sk-1", "http://127.0.0.1:11434"));
-        assert!(!should_warn_plaintext_key("sk-1", "http://localhost:8080/v1"));
+        assert!(!should_warn_plaintext_key(
+            "sk-1",
+            "http://localhost:8080/v1"
+        ));
         // 没配密钥：根本没东西可泄。
-        assert!(!should_warn_plaintext_key("", "http://api.vendor.example/v1"));
+        assert!(!should_warn_plaintext_key(
+            "",
+            "http://api.vendor.example/v1"
+        ));
     }
 
     #[test]
@@ -207,7 +225,10 @@ mod tests {
         }
     }
 
-    async fn fake_engine(routes: &[(&'static str, u16, &'static str)], delay_ms: u64) -> FakeEngine {
+    async fn fake_engine(
+        routes: &[(&'static str, u16, &'static str)],
+        delay_ms: u64,
+    ) -> FakeEngine {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("假引擎绑定失败");
@@ -310,14 +331,31 @@ mod tests {
     #[tokio::test]
     async fn a_running_local_request_blocks_every_connected_satellite() {
         let fake =
-            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 250).await;
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 250)
+                .await;
         let engine = openai_engine(format!("{}/v1", fake.base));
         let pool = Pool::default();
-        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
-        let sat_a =
-            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
-        let sat_b =
-            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-b", 1);
+        let local = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "local",
+            1,
+        );
+        let sat_a = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "tunnel:sat-a",
+            1,
+        );
+        let sat_b = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "tunnel:sat-b",
+            1,
+        );
         // 三条连接说的是同一个引擎：scope 必须同一个，否则「共用名额」是假话
         assert_eq!(local.scope(), sat_a.scope());
         assert_eq!(local.scope(), sat_b.scope());
@@ -357,7 +395,10 @@ mod tests {
 
         // 恢复：本机跑完，名额回到池里，卫星马上能接单（需求 6「恢复后可接单」）
         let local_frames = drain(&mut lrx).await;
-        assert_eq!(local_frames[0]["status"], 200, "本机这一笔本身要成：{local_frames:?}");
+        assert_eq!(
+            local_frames[0]["status"], 200,
+            "本机这一笔本身要成：{local_frames:?}"
+        );
         // 引擎侧真的只接到了本机那一笔：卫星那两笔被拒在闸上，压根没落到引擎
         assert_eq!(fake.bodies("/v1/chat/completions").len(), 1);
         let (stx, mut srx) = mpsc::unbounded_channel::<Value>();
@@ -373,14 +414,31 @@ mod tests {
     #[tokio::test]
     async fn racing_callers_never_oversell_a_capacity_one_engine() {
         let fake =
-            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 120).await;
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 120)
+                .await;
         let engine = openai_engine(format!("{}/v1", fake.base));
         let pool = Pool::default();
-        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
-        let sat_a =
-            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
-        let sat_b =
-            sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-b", 1);
+        let local = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "local",
+            1,
+        );
+        let sat_a = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "tunnel:sat-a",
+            1,
+        );
+        let sat_b = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "tunnel:sat-b",
+            1,
+        );
 
         // 同一瞬间 9 笔：3 个 caller 各 3 笔
         let mut rxs = Vec::new();
@@ -413,10 +471,17 @@ mod tests {
     #[tokio::test]
     async fn tunnel_close_returns_in_flight_permits_to_the_pool() {
         let fake =
-            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 600).await;
+            FakeEngine::start_slow(&[("/v1/chat/completions", 200, r#"{"choices":[]}"#)], 600)
+                .await;
         let engine = openai_engine(format!("{}/v1", fake.base));
         let pool = Pool::default();
-        let sat = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "tunnel:sat-a", 1);
+        let sat = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "tunnel:sat-a",
+            1,
+        );
 
         let (tx, _rx) = mpsc::unbounded_channel::<Value>();
         sat.start(tx.clone(), req("in-flight-1"));
@@ -432,11 +497,20 @@ mod tests {
 
         assert_eq!(sat.close_all("tunnel_closed"), 1, "在途那一笔必须被中止");
         // 名额当场可用（不等引擎那侧的 600ms 跑完）
-        let local = sessions_with(&engine, modelname::Policy::default(), pool.clone(), "local", 1);
+        let local = sessions_with(
+            &engine,
+            modelname::Policy::default(),
+            pool.clone(),
+            "local",
+            1,
+        );
         let (ltx, mut lrx) = mpsc::unbounded_channel::<Value>();
         local.start(ltx.clone(), req("local-after"));
         let frames = drain(&mut lrx).await;
-        assert_eq!(frames[0]["status"], 200, "隧道断开后名额没还回来：{frames:?}");
+        assert_eq!(
+            frames[0]["status"], 200,
+            "隧道断开后名额没还回来：{frames:?}"
+        );
         assert!(pool.capacity(local.scope()).peak <= 1);
     }
 
@@ -476,7 +550,10 @@ mod tests {
         assert_eq!(models[1]["name"], "UI-Venus-2-9B-Q6_K_L");
         assert_eq!(models[1]["platform_model"], "UI-Venus-2-9B-Q6_K_L");
         for raw in ["/root/models/UI-Venus-2-9B-Q6_K_L.gguf", "/srv/models/sub/"] {
-            assert!(!frame.to_string().contains(raw), "上报帧里出现了本机路径 {raw}：{frame}");
+            assert!(
+                !frame.to_string().contains(raw),
+                "上报帧里出现了本机路径 {raw}：{frame}"
+            );
         }
         // 撞名的两条靠 native_id 区分：sha256(引擎原串)，与中心 satnet/nodes.go::nativeModelID
         // 同一算法。中心只拿它对「上一次登记的原串」作匹配来接旧选择，不拿它路由。
@@ -497,7 +574,8 @@ mod tests {
     /// 是失败请求。清空后这台机器暂时不可路由，等 provider 给模型一个稳定名字再恢复。
     #[tokio::test]
     async fn reports_an_empty_list_when_no_usable_name_can_be_derived() {
-        let fake = FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"/root/models/"}]}"#)]).await;
+        let fake =
+            FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"/root/models/"}]}"#)]).await;
         let engine = openai_engine(format!("{}/v1", fake.base));
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -569,7 +647,11 @@ mod tests {
         assert_eq!(data[0]["id"], "UI-Venus-2-9B-Q6_K_L");
         // 目录里**不再有 native_name**：引擎原生名常常是 /root/models/x.gguf 这种本地路径，
         // 多报一份就是往别人手里发 provider 机器上的目录结构（排障在桩本机 --self-check 看）。
-        assert!(data[0].get("native_name").is_none(), "目录里不该再有 native_name：{}", data[0]);
+        assert!(
+            data[0].get("native_name").is_none(),
+            "目录里不该再有 native_name：{}",
+            data[0]
+        );
         let flat: String = data[0]
             .as_object()
             .expect("对象")
@@ -632,7 +714,10 @@ mod tests {
             .next()
             .expect("引擎没收到请求");
         let sent: Value = serde_json::from_str(&sent).expect("引擎收到的不是 JSON");
-        assert_eq!(sent["model"], "UI-Venus-2-9B-Q6_K_L", "桩改了请求里的模型名：{sent}");
+        assert_eq!(
+            sent["model"], "UI-Venus-2-9B-Q6_K_L",
+            "桩改了请求里的模型名：{sent}"
+        );
 
         let head = frames
             .iter()
@@ -683,7 +768,10 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["qwen2.5:7b-instruct-q4_K_M", "hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M"],
+            vec![
+                "qwen2.5:7b-instruct-q4_K_M",
+                "hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M"
+            ],
             "Ollama / HF 风格的名字被改写了"
         );
 
@@ -704,9 +792,14 @@ mod tests {
             },
         );
         let frames = drain(&mut rx).await;
-        let sent: Value =
-            serde_json::from_str(&fake.bodies("/api/chat").into_iter().next().expect("引擎没收到请求"))
-                .expect("引擎收到的不是 JSON");
+        let sent: Value = serde_json::from_str(
+            &fake
+                .bodies("/api/chat")
+                .into_iter()
+                .next()
+                .expect("引擎没收到请求"),
+        )
+        .expect("引擎收到的不是 JSON");
         assert_eq!(sent["model"], "qwen2.5:7b-instruct-q4_K_M");
         let end = frames
             .iter()
@@ -739,7 +832,10 @@ mod tests {
         let models = frame["models"].as_array().expect("数组");
         assert_eq!(models.len(), 1, "{frame}");
         assert_eq!(models[0]["platform_model"], "ui-venus");
-        assert_eq!(models[0]["name"], "ui-venus", "上报帧里 name 也是对外规范名");
+        assert_eq!(
+            models[0]["name"], "ui-venus",
+            "上报帧里 name 也是对外规范名"
+        );
         assert_eq!(
             models[0]["native_id"],
             "2fca38bb203d771d6dd2144c6924b8d94fe36ce53b48b0531a8a83a9081d0aad",
@@ -760,7 +856,10 @@ mod tests {
             "还有 3 个在途就必须再等一轮，不能直接关"
         );
         // 延长到上限为止。
-        assert!(matches!(drain_step(now, due, 1, 1), DrainStep::Hold { round: 2 }));
+        assert!(matches!(
+            drain_step(now, due, 1, 1),
+            DrainStep::Hold { round: 2 }
+        ));
         assert!(
             matches!(drain_step(now, due, 1, 2), DrainStep::Close),
             "延长到上限后必须关，否则一个卡死的请求就能把隧道永远占着"
@@ -777,11 +876,20 @@ mod tests {
         );
     }
 
+    /// 拨号目标（pin 给不给都要能构造：选路测试不关心 pin，钉扎测试关心）。
+    fn tgt(id: &str, url: &str, pin: Option<&str>) -> satdir::DialTarget {
+        satdir::DialTarget {
+            sat_id: id.into(),
+            url: url.into(),
+            spki_sha256: pin.map(|p| p.into()),
+        }
+    }
+
     #[test]
     fn a_draining_tunnel_leaves_its_slot_for_the_replacement() {
-        let targets: Vec<(String, String)> = vec![
-            ("sat-a".into(), "wss://127.0.0.1:1/satnet/tunnel".into()),
-            ("sat-b".into(), "wss://127.0.0.1:2/satnet/tunnel".into()),
+        let targets: Vec<satdir::DialTarget> = vec![
+            tgt("sat-a", "wss://127.0.0.1:1/satnet/tunnel", None),
+            tgt("sat-b", "wss://127.0.0.1:2/satnet/tunnel", Some("22CSGP9x")),
         ];
         let now = Instant::now();
         let retry: HashMap<String, Instant> = HashMap::new();
@@ -794,23 +902,33 @@ mod tests {
         );
         let picked = tunnel_slots(&targets, &live, &retry, 1, 1, now);
         assert_eq!(picked.len(), 1, "迁移期必须补出一条：{picked:?}");
-        assert_eq!(picked[0].0, "sat-b");
+        assert_eq!(picked[0].sat_id, "sat-b");
     }
 
     /// 同一条规则的边界：临时名额只给「正在迁移」的那些，不能变成无限扇出。
     #[test]
     fn migration_headroom_does_not_become_a_dial_flood() {
-        let targets: Vec<(String, String)> = (1..=6)
-            .map(|i| (format!("sat-{i}"), format!("wss://127.0.0.1:{i}/satnet/tunnel")))
+        let targets: Vec<satdir::DialTarget> = (1..=6)
+            .map(|i| {
+                tgt(
+                    &format!("sat-{i}"),
+                    &format!("wss://127.0.0.1:{i}/satnet/tunnel"),
+                    None,
+                )
+            })
             .collect();
         let now = Instant::now();
         let retry: HashMap<String, Instant> = HashMap::new();
         let mut live: HashMap<String, Instant> = HashMap::new();
         live.insert("sat-1".into(), now); // 正在排空的那条
         let picked = tunnel_slots(&targets, &live, &retry, 2, 1, now);
-        assert_eq!(picked.len(), 2, "want=2 + 迁移 1 = 上限 3，已占 1：{picked:?}");
+        assert_eq!(
+            picked.len(),
+            2,
+            "want=2 + 迁移 1 = 上限 3，已占 1：{picked:?}"
+        );
         // 已经在连的不会被重复拨
-        assert!(!picked.iter().any(|(l, _)| l == "sat-1"), "{picked:?}");
+        assert!(!picked.iter().any(|t| t.sat_id == "sat-1"), "{picked:?}");
 
         // 没有迁移时，同一个集合只能拨到 want 条
         let plain = tunnel_slots(&targets, &live, &retry, 2, 0, now);
@@ -821,9 +939,9 @@ mod tests {
     /// 但退避不能挡住「目录刚换上来的一台」——那条路径靠的是下一轮 targets。
     #[test]
     fn a_backing_off_candidate_is_skipped_not_removed() {
-        let targets: Vec<(String, String)> = vec![
-            ("bad".into(), "wss://127.0.0.1:1/satnet/tunnel".into()),
-            ("good".into(), "wss://127.0.0.1:2/satnet/tunnel".into()),
+        let targets: Vec<satdir::DialTarget> = vec![
+            tgt("bad", "wss://127.0.0.1:1/satnet/tunnel", None),
+            tgt("good", "wss://127.0.0.1:2/satnet/tunnel", Some("22CSGP9x")),
         ];
         let now = Instant::now();
         let live: HashMap<String, Instant> = HashMap::new();
@@ -831,15 +949,39 @@ mod tests {
         retry.insert("bad".into(), now + std::time::Duration::from_secs(9));
         let picked = tunnel_slots(&targets, &live, &retry, 2, 0, now);
         assert_eq!(picked.len(), 1, "{picked:?}");
-        assert_eq!(picked[0].0, "good");
+        assert_eq!(picked[0].sat_id, "good");
 
         // 退避到期后同一台又能被拨：不能把它永久拉黑
         let later = now + std::time::Duration::from_secs(10);
         let picked2 = tunnel_slots(&targets, &live, &retry, 2, 0, later);
-        assert!(picked2.iter().any(|(l, _)| l == "bad"), "{picked2:?}");
+        assert!(picked2.iter().any(|t| t.sat_id == "bad"), "{picked2:?}");
     }
 
     /// 退避递增但封顶：坏候选不能把重试间隔推到没人愿意等的长度。
+    /// 卫星 TLS 失败时给运维的两条出路完全不同，报错必须分清：有 pin 时报的是"目录里的
+    /// pin 旧了 / 这台机器不是目录里那台"，没 pin 时报的才是 CA 与链，并且要说明信任根
+    /// 来自二进制而不是 ca_file。
+    #[test]
+    fn satellite_tls_failure_distinguishes_pinned_and_unpinned_dials() {
+        let with = pin_help(Some("22CSGP9xCxlvCDXhxUsvpngLfDZrbDENAXZMn9X6jM8="));
+        assert!(
+            with.contains("SPKI pin") && with.contains("healthz"),
+            "{with}"
+        );
+        assert!(with.contains("spki_sha256"), "{with}");
+        assert!(
+            !with.contains("内置卫星 CA sha256="),
+            "有 pin 的分支不该去讲 CA：{with}"
+        );
+        let without = pin_help(None);
+        assert!(without.contains("没有 pin"), "{without}");
+        assert!(without.contains("链 + 主机名"), "{without}");
+        assert!(
+            without.contains("内置卫星 CA sha256="),
+            "无 pin 时要说明信任根在二进制里：{without}"
+        );
+    }
+
     #[test]
     fn retry_backoff_grows_but_stays_bounded() {
         let mut retry: HashMap<String, Instant> = HashMap::new();
@@ -847,7 +989,10 @@ mod tests {
         for round in 0..8 {
             let step = backoff_for(&mut retry, "sat-bad");
             assert!(step >= 2, "第 {round} 轮退避 {step}：太短就是在忙等");
-            assert!(step <= 30, "第 {round} 轮退避 {step}：超过 30s 会错过目录换新的卫星");
+            assert!(
+                step <= 30,
+                "第 {round} 轮退避 {step}：超过 30s 会错过目录换新的卫星"
+            );
             assert!(step >= prev, "退避必须单调不减：{prev} -> {step}");
             prev = step;
         }
@@ -895,10 +1040,7 @@ fn unix_now() -> i64 {
 impl DirSlot {
     fn snapshot(&self) -> Option<satdir::Accepted> {
         // 中毒（某个 panic 持有过写锁）不该让桩失去选路依据：把内容取回来继续判断。
-        self.cur
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn set(&self, a: satdir::Accepted) {
@@ -937,7 +1079,10 @@ impl DirSlot {
     }
 
     fn last_error(&self) -> String {
-        self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -1087,10 +1232,10 @@ const HELLO_ACK_TIMEOUT_SECS: u64 = 20;
 
 /// 这一轮要拨的地址：目录里的卫星优先，center_url 兜底。
 /// 目录没启用 / 还没验签成功过时，列表就只有 center_url —— 与 0.1.10 行为一致。
-fn dial_targets(cfg: &Config, slot: &DirSlot) -> Vec<(String, String)> {
+fn dial_targets(cfg: &Config, slot: &DirSlot) -> Vec<satdir::DialTarget> {
     match slot.snapshot() {
         Some(a) => a.dial_urls(&cfg.center_url),
-        None => vec![("center".to_string(), cfg.center_url.clone())],
+        None => vec![satdir::DialTarget::center(&cfg.center_url)],
     }
 }
 
@@ -1101,9 +1246,45 @@ fn dial_targets(cfg: &Config, slot: &DirSlot) -> Vec<(String, String)> {
 /// 这里没有任何「跳过校验」的口子：验链 + 验主机名（SNI），失败就把 rustls 的原因
 /// 原样抛出去（`tls_help` 只加解释，不放宽任何一步）。`ws://` 只可能来自配置里的
 /// `center_url`（本机/内网调试），目录里下发的明文端点在 `satdir` 那侧就被拒了。
+/// 卫星 TLS 失败时的处置说明（按这次有没有 pin 分两种）。
+///
+/// 分成两种是因为这两类故障的出路完全不同：有 pin 时报错多半是**目录里的 pin 旧了**
+/// 或**这台机器不是目录里那台**；没 pin 时报错才是 CA/叶子本身的问题，并且要提醒运维
+/// "现在只有链验证这一层"。
+fn pin_help(pin: Option<&str>) -> String {
+    match pin {
+        Some(p) => format!(
+            "这条按中心目录给的 SPKI pin 钉扎（pin={}…）。报 \"SPKI pin 不符\" 时不要动证书
+  \
+             猜着试：先在卫星上 `curl -fsS https://<卫星>/healthz` 看 tls.leaf_pin，
+  \
+             与目录里的 spki_sha256 对不上就让中心重签目录（satdirctl）；对得上而仍失败，
+  \
+             说明 19191 上这台机器不是目录里那台。桩不会为连上而放宽 pin。",
+            &p[..p.len().min(12)]
+        ),
+        None => format!(
+            "这次没有 pin（目录条目没填 spki_sha256，或走的是配置里的 center_url）：
+  \
+             只有链 + 主机名验证这一层。生产应让目录带上 pin，桩才有第二道防线。
+  \
+             内置卫星 CA sha256={}（信任根烧在二进制里，不是 ca_file 配的）。",
+            {
+                let fp = httpclient::embedded_ca_fingerprint();
+                if fp.is_empty() {
+                    "<读不出来>".into()
+                } else {
+                    fp
+                }
+            }
+        ),
+    }
+}
+
 async fn ws_dial(
     url: &str,
     req: tokio_tungstenite::tungstenite::http::Request<()>,
+    pin: Option<&str>,
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::handshake::client::Response,
@@ -1129,13 +1310,20 @@ async fn ws_dial(
                      对端证书要用 IP 访问就得带 IP SAN（见 scripts/gen-satellite-cert.sh）"
                 )
             })?;
-            let tls = tokio_rustls::TlsConnector::from(httpclient::tls_config())
+            // pin 装不出来就判这次拨号失败：绝不退回"不钉扎也能连"，那样 pin 就成了建议。
+            let tls_cfg = match pin {
+                None => httpclient::tls_config(),
+                Some(p) => httpclient::tls_config_pinned(p)
+                    .map_err(|e| anyhow!("卫星 {host} 配了 SPKI pin 但钉扎配置建不起来：{e}"))?,
+            };
+            let tls = tokio_rustls::TlsConnector::from(tls_cfg)
                 .connect(name, tcp)
                 .await
                 .map_err(|e| {
                     anyhow!(
-                        "与 {host}:{port} 建立 TLS 失败：{e}\n  {}",
-                        httpclient::tls_help(&e)
+                        "与 {host}:{port} 建立 TLS 失败：{e}\n  {}\n  {}",
+                        httpclient::tls_help(&e),
+                        pin_help(pin)
                     )
                 })?;
             MaybeTlsStream::Rustls(tls)
@@ -1170,8 +1358,12 @@ fn print_accepted(a: &satdir::Accepted, center_fallback: &str) {
         a.payload.expires_at,
         a.payload.satellites.len()
     );
-    for (id, url) in a.dial_urls(center_fallback) {
-        println!("  dial {id} {url}");
+    for t in a.dial_urls(center_fallback) {
+        let pin = match t.spki_sha256.as_deref() {
+            Some(p) => &p[..p.len().min(12)],
+            None => "-",
+        };
+        println!("  dial {} {} pin={}", t.sat_id, t.url, pin);
     }
     for (id, why) in satdir::skipped(&a.payload) {
         println!("  skip {id}: {why}");
@@ -1192,6 +1384,20 @@ async fn main() -> Result<()> {
     // 必须在任何 TLS 之前注册：httpclient 的 ClientConfig 是 OnceLock，谁先用谁定死，
     // 之后再 register 就来不及了（那种「时好时坏」最难查）。
     // 注意这里只加根：链校验、主机名校验照旧，没有任何「跳过校验」的口子。
+    // 内置卫星 CA 是编译进二进制的信任根（选项 A）：provider 不需要配 ca_file。
+    // 指纹必须打印 —— 同一版本号可能带着不同的信任根，出问题时这是唯一的分辨手段。
+    eprintln!(
+        "[stubd] 内置卫星 CA sha256={}（换这张 CA = 发版事件：已装的桩必须重装）",
+        {
+            let fp = httpclient::embedded_ca_fingerprint();
+            if fp.is_empty() {
+                "读不出来（assets/satnet-ca.crt 有问题）".to_string()
+            } else {
+                fp
+            }
+        }
+    );
+    httpclient::trust_root_count();
     if let Some(p) = &cfg.ca_file {
         httpclient::register_extra_ca(&p.display().to_string());
         eprintln!(
@@ -1217,16 +1423,49 @@ async fn main() -> Result<()> {
         );
         println!(
             "account={} (source={})",
-            if cfg.account.is_empty() { "<未配置>" } else { &cfg.account },
+            if cfg.account.is_empty() {
+                "<未配置>"
+            } else {
+                &cfg.account
+            },
             cfg.account_source
         );
         // 桩不再保存节点身份：身份 = link_secret + account，编号由中心给。
         println!(
             "node_id={} ({})",
-            if cfg.node_id.is_empty() { "<由中心编号>" } else { &cfg.node_id },
-            if cfg.node_id.is_empty() { "默认：桩不带 id，中心编号" } else { "兼容 override" }
+            if cfg.node_id.is_empty() {
+                "<由中心编号>"
+            } else {
+                &cfg.node_id
+            },
+            if cfg.node_id.is_empty() {
+                "默认：桩不带 id，中心编号"
+            } else {
+                "兼容 override"
+            }
         );
-        println!("center={} engine={} base={}", cfg.center_url, cfg.engine, cfg.engine_base);
+        println!(
+            "center={} engine={} base={}",
+            cfg.center_url, cfg.engine, cfg.engine_base
+        );
+        // 信任根必须出现在自检里：内置 CA 是哪一份、有没有再追加 ca_file、合计几条。
+        println!(
+            "built_in_ca_sha256={} built_in_ca_roots={} ca_file={} trust_roots={}",
+            {
+                let fp = httpclient::embedded_ca_fingerprint();
+                if fp.is_empty() {
+                    "<读不出来>".to_string()
+                } else {
+                    fp
+                }
+            },
+            httpclient::embedded_ca_count(),
+            cfg.ca_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<未配>".into()),
+            httpclient::trust_root_count()
+        );
         // 目录这条路是不是真配上了：--print-paths 是安装/升级自检的一等入口，
         // 「配了公钥但没配缓存」这类事要在这一行看出来，而不是等运行时日志。
         println!(
@@ -1255,7 +1494,9 @@ async fn main() -> Result<()> {
             cfg.ca_file
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<未配置：只信 webpki 根>".to_string())
+                .unwrap_or_else(
+                    || "<未配（逃生口）：默认信任根 = webpki 公共根 + 内置卫星 CA>".to_string()
+                )
         );
         // 密钥只报「设了没 / 多长 / 从哪来」，值本身不进这行 —— 这个输出会被贴进工单。
         println!(
@@ -1281,7 +1522,10 @@ async fn main() -> Result<()> {
             }
         }
         // 节点级一层只收窄目录，引擎级各有一份，两层的交集在 session.rs 里算：这里把两份都摊开。
-        println!("node_allow={:?} node_deny={:?}", cfg.model_allow, cfg.model_deny);
+        println!(
+            "node_allow={:?} node_deny={:?}",
+            cfg.model_allow, cfg.model_deny
+        );
         println!("merged_alias={:?}", cfg.model_alias);
         if cfg.engines.len() > 1 {
             eprintln!(
@@ -1442,7 +1686,10 @@ async fn main() -> Result<()> {
     if cli.self_check {
         // 自检先把解析出的各路引擎摊开再探：多引擎配置最常见的疑问是「这路到底配没配上、
         // 名单里有没有它」，只看排在最前那一路的探活结果答不了。
-        println!("[stubd] 配置里的引擎：{} 路（本轮探活只探排在最前那一路）", cfg.engines.len());
+        println!(
+            "[stubd] 配置里的引擎：{} 路（本轮探活只探排在最前那一路）",
+            cfg.engines.len()
+        );
         for e in &cfg.engines {
             println!("  {}", e.describe());
         }
@@ -1547,8 +1794,10 @@ async fn main() -> Result<()> {
 
     loop {
         let targets = dial_targets(&cfg, &dir_slot);
-        for (label, url) in tunnel_slots(&targets, &live, &retry_at, want, migrating, Instant::now())
-        {
+        for t in tunnel_slots(&targets, &live, &retry_at, want, migrating, Instant::now()) {
+            let label = t.sat_id.clone();
+            let url = t.url.clone();
+            let pin = t.spki_sha256.clone();
             live.insert(label.clone(), Instant::now());
             let cfg = cfg.clone();
             let engine = engine.clone();
@@ -1562,7 +1811,16 @@ async fn main() -> Result<()> {
             let url = url.clone();
             tokio::spawn(async move {
                 let err = run_tunnel(
-                    &cfg, &engine, &naming, pool, &label, &url, &dir, &force, &drain,
+                    &cfg,
+                    &engine,
+                    &naming,
+                    pool,
+                    &label,
+                    &url,
+                    pin.as_deref(),
+                    &dir,
+                    &force,
+                    &drain,
                 )
                 .await;
                 let _ = done.send(TunnelEnd {
@@ -1620,28 +1878,28 @@ async fn main() -> Result<()> {
 ///
 /// `migrating` = 当前正在「等 A 关、先建 B」的数量，它只加宽上限，不占 live。
 fn tunnel_slots(
-    targets: &[(String, String)],
+    targets: &[satdir::DialTarget],
     live: &HashMap<String, Instant>,
     retry_at: &HashMap<String, Instant>,
     want: usize,
     migrating: usize,
     now: Instant,
-) -> Vec<(String, String)> {
+) -> Vec<satdir::DialTarget> {
     let headroom = want + migrating;
     let mut out = Vec::new();
-    for (label, url) in targets {
-        if live.contains_key(label) {
+    for t in targets {
+        if live.contains_key(&t.sat_id) {
             continue;
         }
         if live.len() + out.len() >= headroom {
             break;
         }
-        if let Some(at) = retry_at.get(label) {
+        if let Some(at) = retry_at.get(&t.sat_id) {
             if now < *at {
                 continue;
             }
         }
-        out.push((label.clone(), url.clone()));
+        out.push(t.clone());
     }
     out
 }
@@ -1668,7 +1926,9 @@ fn drain_step(now: Instant, deadline: Instant, active: usize, extra_used: usize)
         return DrainStep::Hold { round: extra_used };
     }
     if active > 0 && extra_used < DRAIN_EXTRA_ROUNDS {
-        return DrainStep::Hold { round: extra_used + 1 };
+        return DrainStep::Hold {
+            round: extra_used + 1,
+        };
     }
     DrainStep::Close
 }
@@ -1691,7 +1951,10 @@ fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
         _ => 2,
     }
     .min(30);
-    retry_at.insert(label.to_string(), now + std::time::Duration::from_secs(step));
+    retry_at.insert(
+        label.to_string(),
+        now + std::time::Duration::from_secs(step),
+    );
     step
 }
 
@@ -1714,6 +1977,8 @@ async fn run_tunnel(
     pool: Pool,
     label: &str,
     url: &str,
+    // 目录给的叶子 SPKI pin：有就必须匹配才发 Bearer（见 `ws_dial`）
+    pin: Option<&str>,
     dir: &DirSlot,
     force: &mpsc::UnboundedSender<()>,
     drain_tx: &mpsc::UnboundedSender<String>,
@@ -1745,7 +2010,7 @@ async fn run_tunnel(
         std::time::Duration::from_secs(DIAL_TIMEOUT_SECS),
         // 拨号自己握 TLS（见 ws_dial）：信任根与引擎 / 目录 HTTPS 同一套
         // （webpki + `ca_file` 追加的私有 CA），链与主机名照旧严格校验。
-        ws_dial(url, req),
+        ws_dial(url, req, pin),
     )
     .await
     {
@@ -2013,4 +2278,3 @@ async fn advertise_models(
     let _ = tx.send(json!({"t": T_MODELS, "engine": engine.name(), "models": ms}));
     true
 }
-

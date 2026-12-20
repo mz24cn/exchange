@@ -161,7 +161,8 @@ pub struct Cli {
     #[arg(long)]
     pub local_listen: Option<String>,
     /// 本机入口的 TLS 证书（PEM，含 SAN）。没配就用 `<状态目录>/local-tls/leaf.crt`；
-    /// 两处都没有 = 本机入口不起（日志里给出长期证书的签发命令）。
+    /// 两处都没有 = 这个口按**明文 HTTP** 起（只允许绑环回），日志里给出长期证书的签发命令。
+    /// 反过来：配了证书这个口就只走 TLS，不再接受明文 —— 没有"两种都收"的模式。
     #[arg(long)]
     pub local_cert: Option<String>,
     /// 本机入口的 TLS 私钥（PEM/PKCS#8，权限 0600）。
@@ -180,9 +181,10 @@ pub struct Cli {
     /// 同时挂几条卫星隧道（需求 2；默认 3，上限 8）。1 = 退回「只连一台」的旧行为。
     #[arg(long)]
     pub sat_max_connections: Option<usize>,
-    /// 额外信任根（PEM bundle）：追加进 webpki 内置根，用来连**私有长期 CA**（自建 satnet CA、
-    /// 内网 CA）签的卫星与引擎。只追加、不替换、不放宽：仍然完整验链 + 验主机名，
-    /// 桩这边没有任何「跳过校验」开关。
+    /// 额外信任根（PEM bundle）：追加在 webpki 公共根**和内置卫星 CA** 之后，用来连自建
+    /// 内网 CA 签的引擎/中心。只追加、不替换、不放宽：仍然完整验链 + 验主机名，桩这边没有
+    /// 任何「跳过校验」开关。接卫星**不需要**配它：平台 CA 已随二进制内置（`--print-paths`
+    /// 会打印其 sha256，用来确认这台机器上的桩带的是哪份信任根）。
     #[arg(long)]
     pub ca_file: Option<String>,
     /// 打印目录状态（信任哪些 kid、缓存里的 epoch 水位、当前选路顺序）后退出：
@@ -354,7 +356,11 @@ impl EngineSpec {
             key,
             self.timeout_ms,
             self.max_concurrency,
-            if self.prefix.is_empty() { "-" } else { self.prefix.as_str() },
+            if self.prefix.is_empty() {
+                "-"
+            } else {
+                self.prefix.as_str()
+            },
         );
         // 硬件标注打出来才有用：一眼能看出哪一路是本地卡、哪一路是云 API
         if !self.device.is_empty() {
@@ -551,9 +557,9 @@ pub struct Config {
     pub local_warn_days: i64,
     /// 同时挂几条卫星隧道（需求 2）。
     pub sat_max_connections: usize,
-    /// 额外的信任根（PEM CA bundle），给自建 CA 的卫星/中心用（需求 8）。
-    /// 只**追加**：webpki 根照常生效，链与主机名照常校验，不加任何
-    /// 「跳过校验」的开关。
+    /// 额外的信任根（PEM CA bundle）：**逃生口/自用场景**（需求 8）。只**追加**在
+    /// webpki 公共根与内置卫星 CA（`assets/satnet-ca.crt`）之后，链与主机名照常校验，
+    /// 不加任何「跳过校验」的开关。自建 CA 的卫星已内置，这里主要给自建内网 CA 的引擎用。
     pub ca_file: Option<PathBuf>,
 }
 
@@ -660,7 +666,11 @@ fn base_dirs_from(
     // 否则换运行账号（例如计划任务从当前用户改成 SYSTEM）时，node_id 会跟着账号
     // 搬到另一个 AppData —— 中心侧看到的是「老节点掉了，多了个新节点」，
     // 通道和历史账本就此断链。
-    let pick2 = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let pick2 = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
     let overridden = pick2("STUB_CONFIG_DIR").is_some() || pick2("STUB_STATE_DIR").is_some();
     if let Some(c) = pick2("STUB_CONFIG_DIR") {
         cfg = PathBuf::from(c);
@@ -679,7 +689,11 @@ fn platform_dirs(
     os: &str,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> (PathBuf, PathBuf, &'static str, bool) {
-    let pick = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let pick = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
 
     if os == "windows" {
         if let (Some(roaming), Some(local)) = (pick("APPDATA"), pick("LOCALAPPDATA")) {
@@ -692,8 +706,14 @@ fn platform_dirs(
         }
         if let Some(profile) = pick("USERPROFILE").or_else(|| pick("HOME")) {
             return (
-                PathBuf::from(&profile).join("AppData").join("Roaming").join("stubd"),
-                PathBuf::from(&profile).join("AppData").join("Local").join("stubd"),
+                PathBuf::from(&profile)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("stubd"),
+                PathBuf::from(&profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("stubd"),
                 "USERPROFILE",
                 false,
             );
@@ -709,7 +729,10 @@ fn platform_dirs(
     let home = pick("HOME");
     let cfg = pick("XDG_CONFIG_HOME")
         .map(|v| PathBuf::from(v).join("stubd"))
-        .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".config").join("stubd")));
+        .or_else(|| {
+            home.as_ref()
+                .map(|h| PathBuf::from(h).join(".config").join("stubd"))
+        });
     let state = pick("XDG_STATE_HOME")
         .map(|v| PathBuf::from(v).join("stubd"))
         .or_else(|| {
@@ -877,7 +900,9 @@ fn normalize_api_key(raw: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     if v.eq_ignore_ascii_case("bearer") {
-        return Err(anyhow!("api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"));
+        return Err(anyhow!(
+            "api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"
+        ));
     }
     let mut stripped_prefix = false;
     if let Some(head) = v.get(..7) {
@@ -887,7 +912,9 @@ fn normalize_api_key(raw: &str) -> Result<Option<String>> {
         }
     }
     if v.is_empty() {
-        return Err(anyhow!("api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"));
+        return Err(anyhow!(
+            "api-key 只剩一个 \"Bearer\"，没有实际密钥（--api-key 传错了）"
+        ));
     }
     if v.chars().any(|c| c <= ' ' || c == '\x7f') {
         return Err(anyhow!(
@@ -902,7 +929,9 @@ fn normalize_api_key(raw: &str) -> Result<Option<String>> {
         ));
     }
     if stripped_prefix {
-        eprintln!("[stubd] 提示：--api-key 里粘了 \"Bearer \" 前缀，已去掉（桩自己会加这个前缀）。");
+        eprintln!(
+            "[stubd] 提示：--api-key 里粘了 \"Bearer \" 前缀，已去掉（桩自己会加这个前缀）。"
+        );
     }
     if v.chars().count() < 8 {
         eprintln!(
@@ -978,8 +1007,8 @@ fn engines_shape_hint(text: &str) -> &'static str {
 impl Config {
     pub fn resolve(cli: &Cli) -> Result<Config> {
         let mut file = FileConfig::default();
-        let explicit_config = cli.config.is_some()
-            || std::env::var_os("STUB_CONFIG").is_some_and(|v| !v.is_empty());
+        let explicit_config =
+            cli.config.is_some() || std::env::var_os("STUB_CONFIG").is_some_and(|v| !v.is_empty());
         let path = cli
             .config
             .clone()
@@ -1001,14 +1030,11 @@ impl Config {
             Err(e) => return Err(config_access_error(&path, &e)),
         };
         if loaded {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| config_access_error(&path, &e))?;
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| config_access_error(&path, &e))?;
             // Windows PowerShell 写出来的 UTF-8 常带 BOM。BOM 不算空白，TOML 会把
             // 它并进第一个键名（报 invalid key），桩起不来且线索很难懂，这里吃掉。
-            let text = text
-                .strip_prefix('\u{feff}')
-                .unwrap_or(&text)
-                .to_string();
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
             // 两种格式都支持：.toml（生产，人手写）与 .json（harness，程序生成）
             let is_toml = path.ends_with(".toml") || !text.trim_start().starts_with('{');
             for k in unknown_keys(&text, is_toml) {
@@ -1018,7 +1044,11 @@ impl Config {
             }
             file = if is_toml {
                 toml::from_str::<FileConfig>(&text).map_err(|e| {
-                    anyhow!("解析配置文件 {path} 失败: {}{}", e, engines_shape_hint(&text))
+                    anyhow!(
+                        "解析配置文件 {path} 失败: {}{}",
+                        e,
+                        engines_shape_hint(&text)
+                    )
                 })?
             } else {
                 serde_json::from_str::<FileConfig>(&text)
@@ -1052,12 +1082,11 @@ impl Config {
             }
             (String::new(), "unset")
         };
-        let pick_i64 =
-            |cli_v: Option<i64>, envk: &str, file_v: Option<i64>| -> Option<i64> {
-                cli_v
-                    .or_else(|| env(envk).and_then(|v| v.trim().parse().ok()))
-                    .or(file_v)
-            };
+        let pick_i64 = |cli_v: Option<i64>, envk: &str, file_v: Option<i64>| -> Option<i64> {
+            cli_v
+                .or_else(|| env(envk).and_then(|v| v.trim().parse().ok()))
+                .or(file_v)
+        };
 
         // 中心侧变量沿用 SATNET_ 前缀（与中心进程同源），但 provider 手写的 STUB_ 也接受：
         // 实测踩坑——同一份配置里 STUB_ENGINE/STUB_NAME 生效而 STUB_LINK_SECRET 被忽略，非常费解。
@@ -1080,8 +1109,8 @@ impl Config {
         // 「这台机器属于哪个账号」，编号（node_id）归中心。桩只在对接老中心时
         // 才显式带 node_id；正常留空，也不再往状态目录写 node_id 文件（以前即使
         // 配置里写了 id 也会顺手落一个，换目录/换账号跑一次就可能读到别人的 id）。
-        let node_id = pick(cli.node_id.as_deref(), "STUB_NODE_ID", file.node_id)
-            .unwrap_or_default();
+        let node_id =
+            pick(cli.node_id.as_deref(), "STUB_NODE_ID", file.node_id).unwrap_or_default();
         let (account, account_source) = pick_src(
             cli.account.as_deref(),
             &["STUB_ACCOUNT", "SATNET_ACCOUNT"],
@@ -1094,10 +1123,13 @@ impl Config {
             file.api_key,
         );
 
-
         let node_alias = parse_alias_list(
-            &pick(cli.model_alias.as_deref(), "STUB_MODEL_ALIAS", file.model_alias)
-                .unwrap_or_default(),
+            &pick(
+                cli.model_alias.as_deref(),
+                "STUB_MODEL_ALIAS",
+                file.model_alias,
+            )
+            .unwrap_or_default(),
         );
 
         // ---- 节点级标量：既是老键的落点，也是每一路没写那个字段时的缺省值 ----------
@@ -1112,21 +1144,30 @@ impl Config {
             .or_else(|| env("STUB_ENGINE_TIMEOUT_MS").and_then(|v| v.parse().ok()))
             .or(file.engine_timeout_ms)
             .unwrap_or(90_000);
-        let node_device = pick(cli.device.as_deref(), "STUB_DEVICE", file.device).unwrap_or_default();
+        let node_device =
+            pick(cli.device.as_deref(), "STUB_DEVICE", file.device).unwrap_or_default();
         let node_vram_mb = pick_i64(cli.vram_mb, "STUB_VRAM_MB", file.vram_mb).unwrap_or(0);
         let node_cold_start_ms =
             pick_i64(cli.cold_start_ms, "STUB_COLD_START_MS", file.cold_start_ms).unwrap_or(0);
         let node_sla_ttft_ms =
             pick_i64(cli.sla_ttft_ms, "STUB_SLA_TTFT_MS", file.sla_ttft_ms).unwrap_or(0);
         let node_allow = split_list(
-            &pick(cli.model_allow.as_deref(), "STUB_MODEL_ALLOW", file.model_allow)
-                .unwrap_or_default(),
+            &pick(
+                cli.model_allow.as_deref(),
+                "STUB_MODEL_ALLOW",
+                file.model_allow,
+            )
+            .unwrap_or_default(),
         );
         // 节点级名单只收窄目录，不放开任何东西；引擎级还各有一份，两层的交集在 session.rs 里算
         // （文档 09 §5：引擎级、节点级、中心供应页三层都是 AND）。
         let node_deny = split_list(
-            &pick(cli.model_deny.as_deref(), "STUB_MODEL_DENY", file.model_deny)
-                .unwrap_or_default(),
+            &pick(
+                cli.model_deny.as_deref(),
+                "STUB_MODEL_DENY",
+                file.model_deny,
+            )
+            .unwrap_or_default(),
         );
 
         // ---- 引擎列表（[[engines]]）------------------------------------------------
@@ -1255,8 +1296,21 @@ impl Config {
                 timeout_ms: ef.timeout_ms.unwrap_or(engine_timeout_ms),
                 max_concurrency: ef.max_concurrency.unwrap_or(max_concurrency),
                 prefix,
-                device: ef.device.clone().or_else(|| if first { Some(node_device.clone()) } else { None }).unwrap_or_default(),
-                vram_mb: ef.vram_mb.or(if first { Some(node_vram_mb) } else { None }).unwrap_or(0),
+                device: ef
+                    .device
+                    .clone()
+                    .or_else(|| {
+                        if first {
+                            Some(node_device.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default(),
+                vram_mb: ef
+                    .vram_mb
+                    .or(if first { Some(node_vram_mb) } else { None })
+                    .unwrap_or(0),
                 cold_start_ms: ef.cold_start_ms.unwrap_or(node_cold_start_ms),
                 sla_ttft_ms: ef.sla_ttft_ms.unwrap_or(node_sla_ttft_ms),
                 model_allow: split_list(&ef.model_allow.clone().unwrap_or_default()),
@@ -1268,11 +1322,16 @@ impl Config {
         // 同一个 base 写多段是**合法**的：一台网关挂两把 key、或两套不同的名单。只提醒一句，
         // 免得看日志的人以为重复 = 配错了；真正会受影响的是对外撞名时谁赢（按声明顺序）。
         {
-            let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+            let mut counts: std::collections::BTreeMap<&str, usize> =
+                std::collections::BTreeMap::new();
             for e in &engines {
                 *counts.entry(e.base.as_str()).or_insert(0) += 1;
             }
-            let dup: Vec<&str> = counts.into_iter().filter(|(_, n)| *n > 1).map(|(b, _)| b).collect();
+            let dup: Vec<&str> = counts
+                .into_iter()
+                .filter(|(_, n)| *n > 1)
+                .map(|(b, _)| b)
+                .collect();
             if !dup.is_empty() {
                 eprintln!(
                     "[stubd] 提示：{} 路引擎地址重复（{}）—— 同一网关写多段是合法的（各自的密钥与名单不同），\n  \
@@ -1326,8 +1385,8 @@ impl Config {
             file.dir_trust_keys,
         )
         .unwrap_or_default();
-        let dir_cache = pick(cli.dir_cache.as_deref(), "SATNET_DIR_CACHE", file.dir_cache)
-            .unwrap_or_default();
+        let dir_cache =
+            pick(cli.dir_cache.as_deref(), "SATNET_DIR_CACHE", file.dir_cache).unwrap_or_default();
         let dir_enabled = !dir_trust_keys.trim().is_empty();
         if dir_enabled {
             // 解不开就退出：带着一份「谁都验不过」的白名单启动，症状是「卫星名单永远拿不到」，
@@ -1385,8 +1444,12 @@ impl Config {
             .max(10);
 
         // ---- 本机直连入口（需求 1；19191 是对外端口口径，桩绑回环）----
-        let local_listen = pick(cli.local_listen.as_deref(), "STUB_LOCAL_LISTEN", file.local_listen)
-            .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN.to_string());
+        let local_listen = pick(
+            cli.local_listen.as_deref(),
+            "STUB_LOCAL_LISTEN",
+            file.local_listen,
+        )
+        .unwrap_or_else(|| DEFAULT_LOCAL_LISTEN.to_string());
         let (local_host, local_port) = match split_host_port(&local_listen) {
             Some(v) => v,
             None => {
@@ -1398,8 +1461,12 @@ impl Config {
             }
         };
         let local_tls_dir = state_dir().join("local-tls");
-        let local_cert = pick(cli.local_cert.as_deref(), "STUB_LOCAL_CERT", file.local_cert)
-            .unwrap_or_else(|| local_tls_dir.join("leaf.crt").to_string_lossy().to_string());
+        let local_cert = pick(
+            cli.local_cert.as_deref(),
+            "STUB_LOCAL_CERT",
+            file.local_cert,
+        )
+        .unwrap_or_else(|| local_tls_dir.join("leaf.crt").to_string_lossy().to_string());
         let local_key = pick(cli.local_key.as_deref(), "STUB_LOCAL_KEY", file.local_key)
             .unwrap_or_else(|| local_tls_dir.join("leaf.key").to_string_lossy().to_string());
         let local_token_env = pick(
@@ -1412,7 +1479,10 @@ impl Config {
         let local_token = if local_token_env.trim().is_empty() {
             String::new()
         } else {
-            env(local_token_env.trim()).unwrap_or_default().trim().to_string()
+            env(local_token_env.trim())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
         let local_warn_days = cli
             .local_warn_days
@@ -1453,7 +1523,9 @@ impl Config {
             }
         };
         let local_enabled = !cli.no_local
-            && env("STUB_LOCAL_DISABLE").map(|v| v.trim() != "1").unwrap_or(true);
+            && env("STUB_LOCAL_DISABLE")
+                .map(|v| v.trim() != "1")
+                .unwrap_or(true);
         if local_enabled && !host_is_loopback(&local_host) && local_token.is_empty() {
             return Err(anyhow!(
                 "本机入口绑到非回环地址 {local_host}:{local_port}，但没有访问令牌：\n  \
@@ -1489,8 +1561,7 @@ impl Config {
             // 没名字的档案在新中心按 node_id 显示；已登记的档案之后补一次 --name 就会被补上
             // （中心只给「还没有名字」的档案补名，不改已有名字），不用重装、不换 link_secret。
             // （以前默认 local-gpu，会让中心里一排机器都叫 local-gpu，分不清是谁的哪台）。
-            name: pick(cli.name.as_deref(), "STUB_NAME", file.name)
-                .unwrap_or_default(),
+            name: pick(cli.name.as_deref(), "STUB_NAME", file.name).unwrap_or_default(),
             engine: legacy.kind,
             api_key: legacy.api_key,
             api_key_source: legacy.api_key_source,
@@ -1505,7 +1576,12 @@ impl Config {
                 .unwrap_or(32 * 1024),
             ledger_path: env("STUB_LEDGER_PATH")
                 .or(file.ledger_path)
-                .unwrap_or_else(|| state_dir().join("ledger.jsonl").to_string_lossy().to_string()),
+                .unwrap_or_else(|| {
+                    state_dir()
+                        .join("ledger.jsonl")
+                        .to_string_lossy()
+                        .to_string()
+                }),
             advertise_interval_secs: env("STUB_ADVERTISE_INTERVAL")
                 .and_then(|v| v.parse().ok())
                 .or(file.advertise_interval_secs)
@@ -1570,13 +1646,19 @@ mod tests {
             &lookup(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/xdg/cfg")]),
         );
         assert_eq!(cfg, std::path::PathBuf::from("/xdg/cfg/stubd"));
-        assert_eq!(state, std::path::PathBuf::from("/home/u/.local/share/stubd"));
+        assert_eq!(
+            state,
+            std::path::PathBuf::from("/home/u/.local/share/stubd")
+        );
         assert_eq!(src, "XDG");
         assert!(!fb);
 
         let (cfg, state, src, fb) = base_dirs_from("linux", &lookup(&[("HOME", "/home/u")]));
         assert_eq!(cfg, std::path::PathBuf::from("/home/u/.config/stubd"));
-        assert_eq!(state, std::path::PathBuf::from("/home/u/.local/share/stubd"));
+        assert_eq!(
+            state,
+            std::path::PathBuf::from("/home/u/.local/share/stubd")
+        );
         assert_eq!(src, "HOME");
         assert!(!fb);
     }
@@ -1586,24 +1668,40 @@ mod tests {
         // Windows 服务/计划任务里常见：HOME 缺失，只有 APPDATA/LOCALAPPDATA。
         let (cfg, state, src, fb) = base_dirs_from(
             "windows",
-            &lookup(&[("APPDATA", r"C:\Users\u\AppData\Roaming"), ("LOCALAPPDATA", r"C:\Users\u\AppData\Local")]),
+            &lookup(&[
+                ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+                ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+            ]),
         );
-        assert_eq!(cfg, std::path::PathBuf::from(r"C:\Users\u\AppData\Roaming").join("stubd"));
-        assert_eq!(state, std::path::PathBuf::from(r"C:\Users\u\AppData\Local").join("stubd"));
+        assert_eq!(
+            cfg,
+            std::path::PathBuf::from(r"C:\Users\u\AppData\Roaming").join("stubd")
+        );
+        assert_eq!(
+            state,
+            std::path::PathBuf::from(r"C:\Users\u\AppData\Local").join("stubd")
+        );
         assert_eq!(src, "APPDATA/LOCALAPPDATA");
         assert!(!fb);
     }
 
     #[test]
     fn windows_falls_back_to_userprofile_not_cwd() {
-        let (cfg, state, src, fb) = base_dirs_from("windows", &lookup(&[("USERPROFILE", r"C:\Users\u")]));
+        let (cfg, state, src, fb) =
+            base_dirs_from("windows", &lookup(&[("USERPROFILE", r"C:\Users\u")]));
         assert_eq!(
             cfg,
-            std::path::PathBuf::from(r"C:\Users\u").join("AppData").join("Roaming").join("stubd")
+            std::path::PathBuf::from(r"C:\Users\u")
+                .join("AppData")
+                .join("Roaming")
+                .join("stubd")
         );
         assert_eq!(
             state,
-            std::path::PathBuf::from(r"C:\Users\u").join("AppData").join("Local").join("stubd")
+            std::path::PathBuf::from(r"C:\Users\u")
+                .join("AppData")
+                .join("Local")
+                .join("stubd")
         );
         assert_eq!(src, "USERPROFILE");
         assert!(!fb);
@@ -1659,7 +1757,10 @@ mod tests {
             "center_url=\"ws://x\"\nlink_token=\"abc\"\nmax_concurency=4\n",
             true,
         );
-        assert_eq!(u, vec!["link_token".to_string(), "max_concurency".to_string()]);
+        assert_eq!(
+            u,
+            vec!["link_token".to_string(), "max_concurency".to_string()]
+        );
         assert!(super::unknown_keys("center_url=\"ws://x\"\nlink_secret=\"s\"\n", true).is_empty());
     }
 
@@ -1682,7 +1783,11 @@ mod tests {
             "出厂默认中心必须是 wss://，got {}",
             super::DEFAULT_CENTER_URL
         );
-        assert!(fc.engine_base.as_deref().unwrap_or("").starts_with("http://"));
+        assert!(fc
+            .engine_base
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("http://"));
         assert_eq!(
             fc.account.as_deref().unwrap_or(""),
             "你的中心用户名",
@@ -1747,7 +1852,10 @@ mod tests {
             "#,
         )
         .expect("解析");
-        assert!(fc.engines[0].api_key.is_none(), "列表里没写密钥就必须是 None");
+        assert!(
+            fc.engines[0].api_key.is_none(),
+            "列表里没写密钥就必须是 None"
+        );
     }
 
     /// 密钥写进文件会被备份/截图带走，所以列表里推荐写变量名。
@@ -1842,15 +1950,24 @@ mod tests {
         assert_eq!(cfg.engines[0].kind, "openai");
         assert_eq!(cfg.engines[0].api_key, "sk-vendor");
         assert_eq!(cfg.engines[0].api_key_source, "config file [[engines]]");
-        assert_eq!(cfg.engines[0].timeout_ms, 30000, "引擎级 timeout 覆盖节点级");
+        assert_eq!(
+            cfg.engines[0].timeout_ms, 30000,
+            "引擎级 timeout 覆盖节点级"
+        );
         assert_eq!(cfg.engines[0].max_concurrency, 1, "这一路自己的闸");
         assert_eq!(cfg.engines[0].prefix, "vendor/", "prefix 自动补尾斜杠");
         assert_eq!(cfg.engines[0].model_allow, vec!["gpt-4o-mini", "gpt-4o"]);
         // 没写标量的那一路用内置缺省（90s）；而 cfg 上那两个标量跟着「真正执行的那一路」走，
         // 因为 hello/capacity 帧得说出实际生效的闸（见 node_level_scalars_follow_the_engine_in_use）
         assert_eq!(cfg.engines[1].timeout_ms, 90_000);
-        assert_eq!(cfg.engine_timeout_ms, 30_000, "帧里的超时 = 正在执行那一路的超时");
-        assert_eq!(cfg.max_concurrency, 1, "帧里的并发上限 = 正在执行那一路的闸");
+        assert_eq!(
+            cfg.engine_timeout_ms, 30_000,
+            "帧里的超时 = 正在执行那一路的超时"
+        );
+        assert_eq!(
+            cfg.max_concurrency, 1,
+            "帧里的并发上限 = 正在执行那一路的闸"
+        );
         // describe() 给人看，永远不带密钥值：这行会被贴进工单
         let d = cfg.engines[0].describe();
         assert!(d.contains("key=set") && !d.contains("sk-vendor"), "{d}");
@@ -1903,7 +2020,11 @@ mod tests {
         assert!(cfg.engines[0].from_legacy_keys);
         assert_eq!(cfg.engines[0].api_key, "sk-local-llama");
         // 列表里那一路没写密钥 = 没有密钥，不是「跟着节点级走」
-        let vendor = cfg.engines.iter().find(|e| e.id == "vendor").expect("vendor 在");
+        let vendor = cfg
+            .engines
+            .iter()
+            .find(|e| e.id == "vendor")
+            .expect("vendor 在");
         assert_eq!(vendor.api_key, "", "引擎级 api_key 不得继承节点级");
         assert_eq!(vendor.api_key_source, "unset");
     }
@@ -1944,7 +2065,11 @@ mod tests {
             &[],
         )
         .expect("解析");
-        let vendor = cfg2.engines.iter().find(|e| e.id == "vendor").expect("vendor 在");
+        let vendor = cfg2
+            .engines
+            .iter()
+            .find(|e| e.id == "vendor")
+            .expect("vendor 在");
         assert_eq!(vendor.api_key, "");
     }
 
@@ -2099,7 +2224,10 @@ mod tests {
             &[],
         )
         .expect("字符串形状的别名应能解析");
-        assert_eq!(via_string.engines[0].model_alias, via_table.engines[0].model_alias);
+        assert_eq!(
+            via_string.engines[0].model_alias,
+            via_table.engines[0].model_alias
+        );
 
         // 引擎级别名压过节点级同名条目（两种形状一样）
         let both = resolve_toml(
@@ -2144,9 +2272,7 @@ mod tests {
     fn single_engine_table_tells_the_array_form() {
         let err = resolve_toml(
             "single-table",
-            &format!(
-                "{SECRET}\n[engines]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\""
-            ),
+            &format!("{SECRET}\n[engines]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\""),
             &[],
         )
         .expect_err("[engines] 单表不是列表，必须在解析这一步停");
@@ -2190,7 +2316,8 @@ mod tests {
         .expect("写临时配置");
 
         let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
-        let cfg = super::Config::resolve(&cli).expect("只给 link_secret + 引擎地址也该能解析出配置");
+        let cfg =
+            super::Config::resolve(&cli).expect("只给 link_secret + 引擎地址也该能解析出配置");
         assert_eq!(cfg.center_url, super::DEFAULT_CENTER_URL);
 
         // 显式 --center 必须压过默认值（自建中心的唯一出路）。
@@ -2254,7 +2381,10 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("读取配置"), "报错得说是读配置失败：{msg}");
         assert!(msg.contains("chmod 750"), "报错得给出目录的修法：{msg}");
-        assert!(!msg.contains("link_secret"), "别把权限问题说成令牌问题：{msg}");
+        assert!(
+            !msg.contains("link_secret"),
+            "别把权限问题说成令牌问题：{msg}"
+        );
 
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2268,7 +2398,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let file = dir.join("config.toml");
         // 「多卡」的 GBK 字节（0xB6E0 0xBFA8）：不是合法 UTF-8 —— 记事本另存为 ANSI 就这样
-        std::fs::write(&file, [0x61u8, 0x3d, 0x22, 0xb6, 0xe0, 0xbf, 0xa8, 0x22, 0x0a]).expect("写 GBK 配置");
+        std::fs::write(
+            &file,
+            [0x61u8, 0x3d, 0x22, 0xb6, 0xe0, 0xbf, 0xa8, 0x22, 0x0a],
+        )
+        .expect("写 GBK 配置");
         let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
         let err = super::Config::resolve(&cli).expect_err("非法 UTF-8 必须报错，不能当没配置");
         let msg = err.to_string();
@@ -2343,14 +2477,19 @@ mod tests {
                 "这种值不该进 HTTP 头：{bad:?}"
             );
         }
-        assert!(super::normalize_api_key("Bearer ").is_err(), "只剩 Bearer 也算传错了");
+        assert!(
+            super::normalize_api_key("Bearer ").is_err(),
+            "只剩 Bearer 也算传错了"
+        );
         assert!(super::normalize_api_key("").unwrap().is_none(), "空 = 不配");
     }
 
     #[test]
     fn blank_env_values_do_not_count_as_set() {
-        let (_, _, src, fb) =
-            base_dirs_from("windows", &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]));
+        let (_, _, src, fb) = base_dirs_from(
+            "windows",
+            &lookup(&[("APPDATA", "  "), ("USERPROFILE", " ")]),
+        );
         assert_eq!(src, "cwd");
         assert!(fb);
     }
@@ -2374,13 +2513,24 @@ mod tests {
         let cfg = super::Config::resolve(&super::Cli::parse_from(["stubd", "--config", &p]))
             .expect("默认配置应能解析");
         assert_eq!(cfg.local_listen, super::DEFAULT_LOCAL_LISTEN);
-        assert_eq!(cfg.local_listen, "127.0.0.1:19191", "对外端口口径就是 19191");
+        assert_eq!(
+            cfg.local_listen, "127.0.0.1:19191",
+            "对外端口口径就是 19191"
+        );
         assert!(cfg.local_enabled, "默认开本机入口：桩的主用途是自用");
         assert_eq!(cfg.sat_max_connections, super::DEFAULT_SAT_MAX_CONNECTIONS);
         assert!(cfg.ca_file.is_none(), "默认不追加任何私有根");
         // 证书默认落状态目录，而不是仓库里某个固定文件（打包/多实例都靠这个）
-        assert!(cfg.local_cert.ends_with("local-tls/leaf.crt"), "{}", cfg.local_cert);
-        assert!(cfg.local_key.ends_with("local-tls/leaf.key"), "{}", cfg.local_key);
+        assert!(
+            cfg.local_cert.ends_with("local-tls/leaf.crt"),
+            "{}",
+            cfg.local_cert
+        );
+        assert!(
+            cfg.local_key.ends_with("local-tls/leaf.key"),
+            "{}",
+            cfg.local_key
+        );
 
         // 覆盖：冒烟测试用临时端口，默认值本身不动
         let cfg2 = super::Config::resolve(&super::Cli::parse_from([
@@ -2407,7 +2557,9 @@ mod tests {
         assert_eq!(cfg3.sat_max_connections, 2);
         assert_eq!(
             cfg3.ca_file,
-            Some(std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt"))
+            Some(std::path::PathBuf::from(
+                "/etc/ssl/certs/ca-certificates.crt"
+            ))
         );
         // CLI 压过文件（同一台机器上临时改一次不必动配置）
         let cfg4 = super::Config::resolve(&super::Cli::parse_from([
@@ -2516,7 +2668,10 @@ mod tests {
         ]))
         .err()
         .expect("相对路径必须报错");
-        assert!(e.to_string().contains("绝对路径"), "错误要说清要绝对路径：{e}");
+        assert!(
+            e.to_string().contains("绝对路径"),
+            "错误要说清要绝对路径：{e}"
+        );
 
         let missing = dir.join("nope.pem");
         let e2 = super::Config::resolve(&super::Cli::parse_from([
@@ -2528,11 +2683,17 @@ mod tests {
         ]))
         .err()
         .expect("不存在的 ca_file 必须报错");
-        assert!(e2.to_string().contains("不存在"), "错误要说清文件不存在：{e2}");
+        assert!(
+            e2.to_string().contains("不存在"),
+            "错误要说清文件不存在：{e2}"
+        );
 
         let real = dir.join("ca.pem");
-        std::fs::write(&real, "-----BEGIN CERTIFICATE-----\nxxxx\n-----END CERTIFICATE-----\n")
-            .expect("写假 CA");
+        std::fs::write(
+            &real,
+            "-----BEGIN CERTIFICATE-----\nxxxx\n-----END CERTIFICATE-----\n",
+        )
+        .expect("写假 CA");
         let cfg = super::Config::resolve(&super::Cli::parse_from([
             "stubd",
             "--config",
