@@ -161,6 +161,28 @@ relay.fallback_used = 1
 3. 看 `/healthz` 的 `relay`：`targets` 空 = 目录没给候选；`failed` 涨 = 没到卫星；`sat_non2xx` 涨 = 到了卫星但被拒；
 4. 401 就按 §2 四条核；404 先看卫星有没有那个模型（`GET /v1/models` 走中继也能问）。
 
+### 8.1 桩重启之后目录"看着有、其实没给"（0.1.11 实测）
+
+`--print-dir` 同时说两句话时就是这种状态：
+
+```
+dir_epoch_floor=2 (水位文件 ~/.local/share/stubd/satdir.json.epoch)
+中心发来的目录**不被接受**：epoch 2 不高于已接受的 2（旧目录回放）
+缓存目录可用：epoch=2 entries=1 expires_at=…
+```
+
+此时 `/healthz` 的 `relay.targets` 是空的，每一发都记 `failed`+`fallback_used` ——
+**中继不会用缓存目录里的候选**，只有"这一轮真的接受了一份新目录"才会把候选灌进中继。
+而中心那边目录不是每刷一次就换 epoch（没变化就不 bump），所以重启的桩最长要等到
+`directory_ttl_secs` 之后才拿到下一份。
+
+两条解法（任选）：
+
+- 中心侧把目录 epoch 抬一格（运维动作，不动卫星/桩的进程）；
+- 或者清掉本机水位：`rm <dir_cache> <dir_cache>.epoch`，桩下一轮就重新接受（等于回到首次安装的状态）。
+
+别把这条坑当成"卫星不可达"：拨号失败是 `failed`，目录没给候选是 `targets` 为空——先看 `targets`。
+
 ## 9. 这条路径在整张图里的位置
 
 一次请求从本机到别人机器上的引擎，中间每一步**谁做决定、花谁的钱、失败落到哪个码**，
