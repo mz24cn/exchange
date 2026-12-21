@@ -1,10 +1,15 @@
-# 单机一套怎么跑起来测（0.1.11，中心 = 卫星 = 桩 都在 x.ei.ac.cn）
+# 一套怎么跑起来测（0.1.11：中心 + 卫星在 x.ei.ac.cn，两份桩在**本地开发机**）
 
 日期：2026-12-21。中心主机 `x.ei.ac.cn`（`iZ2ze7mhjzhpuldvp43qprZ`，内网 172.25.14.70）。
 **`172.28.233.51` 已停用，本文之后出现的所有地址只写 `x.ei.ac.cn`。**
 
-这份文档只做一件事：把"中心 + 一台卫星 + 两种桩"在一台机器上摆好，给你一条能反复测的路径，
+这份文档只做一件事：把「中心 + 一台卫星 + 两种桩」摆好，给你一条能反复测的路径，
 并把测试时会撞到的坑提前写明（每个坑都有现象 / 根因 文件:行 / 绕法）。
+
+**位置要说清（我此前说错过一次）：桩 = 本地开发机，不是服务器上。**
+`x.ei.ac.cn` 上只有 `new-api`（中心）和 `satnetd`（卫星）两个常驻进程；
+`stubd` 只是本地测试件，服务器上没有、也不该有（`ssh x.ei.ac.cn 'ps -C stubd'` 应当是空的）。
+引擎（Ollama + GTX 1080）也在本地这台。
 
 ---
 
@@ -27,16 +32,35 @@
 
 ## 2. 摆好的东西（端口与文件）
 
-中心机 `x.ei.ac.cn`（同一台）：
+**中心机 `x.ei.ac.cn`（只有这两个常驻进程）**
 
 | 端口 | 谁 | 用途 | 配置/数据位置 |
 |---|---|---|---|
 | 3000 | new-api 容器（`satnet/new-api:v0.1.0-satnet-24`） | 中心 API、`/satnet/tunnel`、`/satnet/settle`、包分发 | `/opt/new-api/`，公网走 nginx `https://x.ei.ac.cn` |
-| 19191 | satnetd（卫星 `sat-cn-main`） | **双面**：`wss://…/satnet/tunnel` 供给隧道 + `https://…/v1/*` 消费入口 | `/etc/satnetd/config.toml`，账本 `/var/lib/satnetd/store/ledger.jsonl` |
-| 19192 | satnetd | 诊断口（仅环回）：`/healthz` `/v1/models` `/metrics` | 同上 |
-| 11434 | Ollama | 本机引擎（测的是 `qwen3:4b`，2.50 GB） | — |
-| 19291 | 桩 A（**供给侧**） | 把本机 GPU 挂成供给；本机入口 `http://127.0.0.1:19291` | `/root/satnet/stubd/config.toml`，日志 `/root/satnet/stubd/stubd.log` |
-| 19292 | 桩 B（**消费中继**） | 消费者侧 `http://127.0.0.1:19292`，往卫星付费转发 | `/root/satnet/stubd-consumer/config.toml`，日志 `/root/satnet/stubd-consumer/stubd.log` |
+| 19191 | satnetd（卫星 `sat-cn-main`） | **同一个口两面用**：`wss://…/satnet/tunnel` 供给隧道 + `https://…/v1/*` 消费入口 | `/etc/satnetd/config.toml`，账本 `/var/lib/satnetd/store/ledger.jsonl` |
+| 19192 | satnetd | 诊断口（**仅环回**）：`/healthz` `/v1/models` `/metrics` | 同上 |
+
+为什么 satnetd 要开两个口：19191 是**对外那一面**（隧道 + 消费入口，必须 TLS + pin）；
+19192 是**只给自己看的另一面**（`/metrics` 会暴露模型名、路由与余额口径，绑到 0.0.0.0
+就被 `problems()` 直接拒启动）。从公网打 19192 是 connection refused —— 这是设计，不是故障。
+`/v1/models` 挂在 19191 上没问题：没有 `Authorization` 直接 401 `missing_credential`，
+它不会把模型清单白送出去（诊断口上才有免鉴权的那份）。
+
+**本地开发机（桩 + 引擎都在这台）**
+
+| 端口 | 谁 | 用途 | 配置/数据位置 |
+|---|---|---|---|
+| 11434 | Ollama（GTX 1080 8 GiB） | 真跑模型的引擎（测的是 `qwen3:4b`，2.50 GB） | — |
+| 19191 | 桩 B（**消费中继**） | 消费者侧入口 `http://127.0.0.1:19191`，往卫星付费转发 | `/root/satnet/stubd-consumer/config.toml` |
+| 19291 | 桩 A（**供给侧**） | 把本机 GPU 挂成供给；本机入口 `http://127.0.0.1:19291` | `/root/satnet/stubd/config.toml` |
+
+两个 19191 不打架：一个是**服务器上卫星的公网口**，一个是**本地环回的桩口**。
+`19191` 恰好是 satnetd 和 stubd **共同的默认本地入口端口**（`stub-rs/src/config.rs`
+`DEFAULT_LOCAL_LISTEN = 127.0.0.1:19191`，有测试 `local_entry_defaults_to_19191_and_is_overridable` 钉着），
+所以「桩为什么不开 19191」的正常答案就是：**它默认就是 19191**。本轮之所以出现 19291/19292，
+是我早先在这台机器上跑了一个开发用 `satnetd` 占了 19191、而两份桩又必须各占一个口 ——
+那是当时的现场条件，不是设计。现在开发 `satnetd` 已经不在这台机器上，
+消费中继桩已回到默认的 **127.0.0.1:19191**，供给桩留在 **19291**（两个进程不能共用同一个口）。
 
 两份桩用的是**同一个二进制** `/root/satnet/stubd/bin/stubd`（0.1.11，从中心清单下载并核对过），
 状态目录分开：`STUB_STATE_DIR=/root/.local/share/stubd`（A）与 `/root/.local/share/stubd-consumer`（B）。
@@ -51,15 +75,16 @@
 ### 3.1 消费中继：桩 B → 卫星（这条是 0.1.11 的新东西）
 
 ```bash
-curl -sS -m 120 http://127.0.0.1:19292/v1/chat/completions \
-  -H "Content-Type: application/json" \
+KEY=$(cat /root/satnet/relay-key.txt)              # 中心签发的 apikey（48 字节）
+curl -sS -m 120 http://127.0.0.1:19191/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"model":"qwen3:4b","messages":[{"role":"user","content":"只回复 好"}],"max_tokens":16}'
 ```
 
 判定是不是真走了卫星，看桩自己的计数（**不要只看 HTTP 200**——200 也可能是退回本机引擎）：
 
 ```bash
-curl -sS -m 8 http://127.0.0.1:19292/healthz | python3 -m json.tool
+curl -sS -m 8 http://127.0.0.1:19191/healthz | python3 -m json.tool
 #   "relay": {"mode":"auto","ok":3,"failed":0,"fallback_used":2,"sat_non2xx":2,
 #             "targets":["sat-cn-main https://x.ei.ac.cn:19191 +pin"],
 #             "token_env":"SATNET_API_KEY","token_set":true}
@@ -129,8 +154,8 @@ ssh x.ei.ac.cn 'journalctl -u satnetd --since "-10 min" --no-pager | grep 批次
 
 | 开关（中心 options 表） | 现值 | 含义 |
 |---|---|---|
-| `satnet.directory_enabled` | `true` | 中心签目录（kid `satdir-cn-2026a`，ttl 86400，epoch 现为 **3**） |
-| `satnet.credentials_enabled` | `true` | 中心发消费凭据快照（`satnet_credentials` 里 1 条：`sat-cn-main` × `satver-consumer`，quota_micro 500 000） |
+| `satnet.directory_enabled` | `true` | 中心签目录（kid `satdir-cn-2026a`，ttl 86400，epoch 现为 **4**） |
+| `satnet.credentials_enabled` | `true` | 中心发消费凭据快照（`satnet_credentials` 里 1 条：`sat-cn-main` × `satver-consumer`，quota_micro 500 000；快照 epoch 现为 **4**，TTL `credentials_ttl_secs` 默认 900 s） |
 | `satnet.settle_token_enabled` | 未设 → **false** | 卫星的计量口径 `token_enabled=false` → 请求照做、账照记，但 `money_state=none`、`skip_reason=sat_declared_not_settleable` |
 | `satnet.lease_max_quota_per_sat` | 未设 → **0** | 配额租赁闸门关着（`lease_gate_closed`），不给 lease 额度 |
 | `satnet.clearing_enabled` | **false** | 不清算（中心收账但不结） |
@@ -204,18 +229,93 @@ ssh x.ei.ac.cn 'journalctl -u satnetd --since "-10 min" --no-pager | grep 批次
   换完后把 `retry_backoff_ms` 退回 **1000**（就是要压这个自愈路径），连打 6 发付费请求
   （让卫星学到计费账户、租约循环开始空转）：12 分钟窗口内 `auth_failed`/停闸 **0 条**，
   `attached=true gate_closed=false center_fail_streak=0`，批次照投（seq 追到 14）。
-- 还剩一条没修：**空队列 + 有账户时每 500 ms 一次租约握手**本身太吵（中心一路"拒绝给额度"，
-  日志和连接都是白烧）。该改成指数退避，或让中心在 `lease_gate_closed` 时明确回一个
-  「别再问了，直到闸门开」的回执。
+- 节奏这条**已修**（见坑 5）：中心持续拒约时按 `retry_backoff_ms → 30 s` 退避，
+  纯刷快照的轮按凭据剩余寿命的一半定节奏，不再按 `poll_ms` 猛撞。
 
 ---
+
+
+### 坑 4：租约轮不刷快照 → 凭据一过期，19191 全站 403，而且**不会自愈**
+
+- 现象：`https://x.ei.ac.cn:19191/v1/models` 与推理都回 `403 expired_credential`
+  （桩侧看到的是 `sat_403` → `fallback_used++`）。但卫星 `/healthz` 上
+  `attached=true`、`center_fail_streak=0`，看上去一切正常；`credentials` 里
+  `epoch=2`、`usable_until` 早已过、`stale_offline=true`。
+- 根因：中心把凭据快照 epoch 从 2 顶到 3，但**卫星看不见**。空队列时结算循环只跑租约连接，
+  而租约连接的 `settle_hello` 里 `wants_dir=false / wants_cred=false`
+  （`satnet-rs/crates/satnetd/src/center.rs`，0.1.11 及之前）—— 中心只对显式声明的能力发帧，
+  于是 `settle_cred_get` 永远不会发出。快照 TTL 900 s（中心 `satnet.credentials_ttl_secs`）
+  + 离线宽限 ≤3600 s 一到，本机把**所有中心签发的消费 key** 判成过期。
+- 为什么难查：这条路上**没有任何失败日志**。没去问 = 不会错，`center_fail_streak` 也不涨。
+- **已修（代码）**：`lease_exchange` 现在也声明 `wants_dir/wants_cred`（配了中心公钥才 true），
+  ack 之后走与结算连接**同一份** `pull_snapshots()`，不复制一遍语义。
+  新增 `crates/satnetd/tests/cred_on_lease_round.rs` 钉住三件事：租约轮要取回快照、
+  空账户那一轮也要取回快照、中心没开凭据就不白要一帧也不谎报 `wants_*`。
+- 实测：换二进制后 **15 s** 内 `[satnetd cred] 已应用中心凭据快照 epoch=4 生效=1 摘除=1
+  usable_until=+4500s fresh=true`，`credentials{epoch:4, center_epoch:4, center_authoritative:true}`，
+  19191 直连与消费中继都回到 200。
+- 另注意语义：**装载即换血**。中心这一版没给的 key 在这台机器上立刻失效
+  （`摘除=1` 就是把本机 TOML 里那条 `consumer_token` 摘掉了）—— 开了中心凭据就别再指望本地手写 key。
+
+### 坑 5：坑 3 的补丁带来第二个坑 —— 撞顶时重复发同一个 ts
+
+- 现象：坑 3 修完（封顶 `now+60`）之后，journal 里出现每秒一条
+  `[satnetd lease] 预租/握手失败：… hello_ts_replay: 握手 ts 已被使用过（重放）: ts=…`。
+- 根因：封顶之后 `next_hello_ts` 返回 `min(cur+1, now+60)`，**已经顶住时两者相等** →
+  同一秒内第二次握手拿到**同一个 ts**。中心的判据是
+  `WHERE id=? AND (last_hello_ts <> ? OR last_hello_at < now-300)`
+  （`new-api/satnet/satset.go:313-344 noteHelloTs`）：同一个注册 satellite 的同一个 ts 再用一次
+  且上次握手还在新窗内 → `hello_ts_replay`。`poll_ms=500` 一秒两轮**必然**互撞。
+  危害不是日志：握手拿不到 ack，就**拿不到 `cred_epoch`/`dir_epoch`**，快照与计量事实刷不回来
+  → 正好把坑 4 钉死。
+- **已修（代码）**：`next_hello_ts` 撞顶返回 `None`；`try_hello_ts() -> Option<String>`，
+  `hello_ts_ready()` 等墙钟跨秒再取，**绝不重复 ts**。测试 `hammering_a_refusing_center_never_leaves_the_window`
+  额外断言「撞顶后第二次必须 `None`」（旧写法会在这里放行重复 ts）。
+- 顺带把节奏收住（坑 3 遗留）：中心持续拒约时 `idle_backoff` 指数退到 30 s；
+  没有租约账户、只为刷快照的那一轮按**本机凭据剩余寿命的一半**定间隔（夹在 `poll_ms` 与 30 s）。
+- 还有**没修**的：闸门被 `close_settlement_gate` 关掉时，那条 10 s 慢轮询不做快照刷新 ——
+  即「结算凭据被拒」期间消费凭据也一起停止回血。要不要让停闸期间仍走一次控制面心跳，
+  是个策略问题（停闸语义 = 等人工对账），先记下不动。
+
+### 坑 6：`qwen3:4b` 这类带 thinking 的模型，经卫星会返回**空 content**
+
+- 现象：三条路都 200，`usage.completion_tokens=300`，但 `choices[0].message.content=""`。
+- 根因：Ollama 把思考放在 `message.thinking`（本地 `POST /api/chat` 直连同样如此），
+  300 token 预算全花在 thinking 上就没正文了；而卫星的 OpenAI 兼容层**没有把 `thinking`
+  映射成 `reasoning_content`**，客户端于是两头看不见。
+- 结论：这不是链路故障，是**模型适配 + 计量口径**问题。给消费者之前要么映射 `thinking`，
+  要么在计费/质量口径里把 thinking token 说清楚（现在它按 engine_claim 全额计费）。
+
+## 6.5 本轮收口时这台机器上的数（12:5x–13:0x CST）
+
+```
+卫星 sat-cn-main（19192 环回 /healthz）
+  dir      epoch=4 center_epoch=4 entries=1 trusted=true
+  cred     epoch=4 center_epoch=4 entries=1 usable_until=+3702s center_authoritative=true
+  settle   attached=true ack_seq=23 ledger_rows=23 pending_rows=0
+           center_fail_streak=0 gate_closed=false metering_basis=evidence_only
+  tunnels  2   models 1   mode=local-test
+本地消费中继桩（127.0.0.1:19191 /healthz）
+  relay    mode=auto ok=3 failed=0 fallback_used=0 sat_non2xx=3
+           targets=['sat-cn-main https://x.ei.ac.cn:19191 +pin']
+```
+
+三条路同一时刻都是 HTTP 200：`x.ei.ac.cn:19191` 直连、`127.0.0.1:19191` 中继 → 卫星、
+`127.0.0.1:19291` 供给桩本机入口。`sat_non2xx=3` 是坑 4 期间留下的（换二进制之前），
+换完之后 `ok++` 且 `fallback_used` 不再动。
+
+**手动改中心 DB 的那两处，记下来别当成正常运维路径**：本轮为了逼桩与卫星重新取一遍，
+把 `satnet_directory_state.epoch` 顶到 4、`satnet_credential_state`(sat-cn-main) 的 epoch 顶到 3。
+部署中的中心镜像（`v0.1.0-satnet-24`）**没有**暴露这两个 epoch 的管理接口
+（`/api/satnet/admin/satdir/preview`、`/api/satnet/admin/credentials`、`/api/satnet/admin/nodes`
+探测都是 Invalid URL），所以只能 psql。要长期这么干就先补管理口，别把 psql 当流程。
 
 ## 7. 重启顺序（照着做，少踩坑）
 
 ```bash
 # 中心机
 ssh x.ei.ac.cn 'systemctl restart satnetd'          # 然后等 60s（坑 2）
-# 本机两份桩
+# 本地开发机两份桩（服务器上没有 stubd，别在服务器上 pkill）
 pkill -f stubd; sleep 2
 /root/satnet/stubd/start.sh
 /root/satnet/stubd-consumer/start.sh                # 若中继 targets 为空 → 坑 1 的绕法
@@ -232,6 +332,9 @@ pkill -f stubd; sleep 2
 - 付费闸门（第 5 节）没开：账只是证据账，跨账户守恒还没跑到；
 - 卫星仍是 `mode = local-test`（配置里有本地 `consumer_token`）；
 - 自消费拦截：这台机器**既是供给又是消费**，自路由/自消费的拦截行为值得单独测一轮；
+- 凭据快照开着的时候，卫星**必须**能连上中心：连不上 = 快照过期 = 消费者全 403（坑 4）。
+  这条在纯 P2P 口径下是「降级继续跑」，在中心签发凭据口径下是**硬依赖**；两者不能混着说。
+- `qwen3:4b` 这类 thinking 模型经卫星会返回空 content（坑 6）：能通、能计费，但不好用；
 - 模型命名：`[[engines]]` 必须给出稳定名字（Ollama 的 `qwen3:4b` 可以；llama-server 用文件名、
   vLLM 用 `--served-model-name`）。桩日志里"上报空模型清单"就是名字取不出来，中心会把这台机器的清单清空不再路由。
 
