@@ -135,10 +135,10 @@ ssh x.ei.ac.cn 'journalctl -u satnetd --since "-10 min" --no-pager | grep 批次
 | `satnet.lease_max_quota_per_sat` | 未设 → **0** | 配额租赁闸门关着（`lease_gate_closed`），不给 lease 额度 |
 | `satnet.clearing_enabled` | **false** | 不清算（中心收账但不结） |
 | `satnet.meter_enforce_at_gateway` | `false` | 中心自己转发的代理路（渠道口径）不做执行前计量 |
+| `satnet.settle_price_version` | `prices-2026-12` | 计价版本（卫星落账要带） |
 | 卫星 `lease_enforce` | `false` | 卫星不因缺租约拒单 |
-| 卫星 `lease_accounts` | **已注释掉** | 见坑 3 |
-| `satnet.settle_price_version` | `prices-2026-12` | 计价版本 |
-| 卫星 `[center].retry_backoff_ms` | 30000（本轮从 1000 调大） | 见坑 3 |
+| 卫星 `lease_accounts` | 注释掉了 | 对触发条件**没有**影响：要照顾的账户还包括流量里学来的（见坑 3） |
+| 卫星 `[center].retry_backoff_ms` | 1000（默认快节奏） | ts 封顶修好后就不靠它保命了；本轮故意留快节奏压这条路径 |
 
 所以你现在测到的是：**推理能通、账能记、批次能投递并被中心收账**，
 但**不会真扣中心账户额度、不会给供给侧入账**。要把钱那条路打开，需要
@@ -182,18 +182,31 @@ ssh x.ei.ac.cn 'journalctl -u satnetd --since "-10 min" --no-pager | grep 批次
   `[satnetd settle] 停闸：中心拒绝结算凭据: auth_failed（不再投递，需人工对账）`，
   `center_fail_streak` 冲到十几万，投递全停。
 - 根因：卫星的握手时间戳是**进程内单调递增**（`satnet-rs/crates/satnetd/src/center.rs:84-96`，
-  `LAST_HELLO_TS`：`next = if now > cur { now } else { cur + 1 }`），**不封顶、不回贴真实时钟**。
-  中心的验收窗口是 300 s（`new-api/satnet/satset.go:319-345 noteHelloTs`，`SettleClockSkew` 默认 300）。
-  中心拒绝 lease（现在 `lease_gate_closed`，不给额度）不算成功握手，桩按 `retry_backoff_ms` 再来一次，
-  每次 ts 再 +1：重试快过 1 次/秒 → 大约 5 分钟后 ts 比真实时钟快过 300 s → **连结算握手也被拒**，
-  自己维持自己的故障（只有重启才复位）。本轮实测：10:53 起，11:00 开始成片失败。
-- 已做的缓解（生产机上，改了配置）：
-  1. `/etc/satnetd/config.toml`：`retry_backoff_ms` 1000 → **30000**（留了备份
-     `/root/satnet-backup/config.toml.before-backoff-*`）；
-  2. `lease_accounts` 先注释掉（闸门关着时它只是空转握手源）。
-  实测改后 75 s 窗口内 lease/停闸噪声 **0 条**，`attached=true gate_closed=false`。
-- 建议的修法：`hello_ts()` 加封顶（例如不超过 `now + 几秒`，或超过窗口就复位到 `now`）；
-  并且**终局性拒绝**（`lease_gate_closed`、`auth_failed`）要指数退避，不能按固定 1 s 重试。
+  `LAST_HELLO_TS`：`next = if now > cur { now } else { cur + 1 }`），**不封顶**。
+  中心的新鲜度窗口是 300 s（`new-api/satnet/satset.go:319-345 noteHelloTs`，`SettleClockSkew` 默认 300）：
+  ts 比中心时钟快过窗口 → 回执 **`auth_failed`**（不是可重试的 `hello_ts_replay`）。
+- 触发条件（核对过代码，不是"重试太快"这么简单）：**队列空的时候结算循环也会跑一轮租约/握手**，
+  节奏由 `poll_ms`（生产 500 ms）决定，`retry_backoff_ms` 管的是投批次那条路；
+  要照顾的账户 = `[center] lease_accounts` ∪ **流量里学来的计费账户**
+  （`state.rs:1257 lease_accounts()`），所以把 `lease_accounts` 注释掉**挡不住**——
+  只要有一发付费请求进来，账户就进了集合，循环又开始每 500 ms 握手一次。
+  中心在闸门关着时（`lease_gate_closed`）一律拒 → 每次 ts +1 → 约 150 秒就越窗 →
+  连结算握手也被 `auth_failed` 挡掉，自己维持自己的故障（只有重启进程才复位）。
+  本轮实测：11:09 重启，11:19 又停闸，`center_fail_streak` 364；早上那一轮冲到过十几万。
+- **已修（代码，不是配置）**：`satnet-rs/crates/satnetd/src/center.rs` 里
+  `hello_ts()` 拆成 `next_hello_ts(now, cur)` 并加顶 `HELLO_TS_MAX_AHEAD_SECS = 60`：
+  撞顶后重复的是同一个 ts（撞回**可自愈**的 `hello_ts_replay`），而不是永远越界的 ts
+  （撞回**不可自愈**的 `auth_failed`）。为什么这样取舍：中心两种回执后果不对等 —
+  `hello_ts_replay` 等一秒就好，`auth_failed` 是把注册侧记成凭据不对、本机再也进不去。
+  新增三条测试（`ts_tests`）：一秒内连发要错得开、被中心连着拒时绝不越窗、墙钟追上来后 ts 贴回真实时钟。
+- 部署与验证：`cargo build --release -p satnetd` 的新二进制已换到 `x.ei.ac.cn:/usr/local/bin/satnetd`
+  （旧文件备份在 `/root/satnet-backup/satnetd.before-hello-ts-clamp.<时间戳>`）。
+  换完后把 `retry_backoff_ms` 退回 **1000**（就是要压这个自愈路径），连打 6 发付费请求
+  （让卫星学到计费账户、租约循环开始空转）：12 分钟窗口内 `auth_failed`/停闸 **0 条**，
+  `attached=true gate_closed=false center_fail_streak=0`，批次照投（seq 追到 14）。
+- 还剩一条没修：**空队列 + 有账户时每 500 ms 一次租约握手**本身太吵（中心一路"拒绝给额度"，
+  日志和连接都是白烧）。该改成指数退避，或让中心在 `lease_gate_closed` 时明确回一个
+  「别再问了，直到闸门开」的回执。
 
 ---
 
@@ -221,3 +234,44 @@ pkill -f stubd; sleep 2
 - 自消费拦截：这台机器**既是供给又是消费**，自路由/自消费的拦截行为值得单独测一轮；
 - 模型命名：`[[engines]]` 必须给出稳定名字（Ollama 的 `qwen3:4b` 可以；llama-server 用文件名、
   vLLM 用 `--served-model-name`）。桩日志里"上报空模型清单"就是名字取不出来，中心会把这台机器的清单清空不再路由。
+
+---
+
+## 9. 开发机这边：`ar`/`nm` 段错误，release 构建靠 `scripts/pyar.py` 绕
+
+改完 satnetd 要能编出来才算修好。这台开发机（WSL2，内核 6.18.58.1-microsoft-standard）现在是这样：
+
+| 命令 | 结果 |
+|---|---|
+| `nm <任意 .o>`、`ar cq`、`ar cqD`、`ar s`、`ar rc` | **SIGSEGV** |
+| `ar rcS`（不建索引那条路） | 正常 |
+| `readelf -sW`、`objdump -t/-h`、`ld -r`、`strip`、`gcc` | 正常 |
+| 重装 binutils（2.42-4ubuntu2.11 → .12）、`llvm-ar-18`、`x86_64-w64-mingw32-ar`、`aarch64-linux-gnu-ar` | 一样崩 |
+
+结论：**不是某个包的文件坏了**（`dpkg -V binutils libbinutils` 都校验通过），是这台机器上
+「读符号 / 建归档索引」这条路径整体在段错误。表现就是 `cargo build --release` 卡在 ring 的 C 汇编归档：
+
+```
+error occurred in cc-rs: command did not execute successfully (signal 11 (core dumped)):
+  "ar" "cq" ".../build/ring/.../libring_core_0_17_14_.a" <29 个 .o>
+```
+
+`cargo test` / debug 构建看起来没事，是因为 12 月 19 日那次成功构建的 debug 缓存还在
+（缓存里的 `.a` 是当年真 `ar` 写的）；一旦要重编 ring，release 就死。
+
+绕法：`scripts/pyar.py`（本仓库内，纯 python、不额外装东西）。要点是 cc-rs 归档只有两步
+（cc-1.14.0/src/lib.rs:4363 附近）：先试 `ar cqD <dst> <objs…>`，再 `ar sD <dst>` 建索引 ——
+所以 pyar 只要把 GNU 归档格式和 `/` 符号索引写对就行。本机验证过：pyar 建的归档
+能被 `ld` 接受并链接运行（`ar cq` 不带索引时 `ld` 会直接报错
+"archive has no index; run ranlib to add one"，所以索引必须自己写）。用法：
+
+```bash
+cd satnet-rs
+export PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=/tmp/satnetrs-target   # ext4，别在 drvfs 上编
+export AR=/cc/exchange/scripts/pyar.py AR_x86_64_unknown_linux_gnu=/cc/exchange/scripts/pyar.py
+cargo build --release -p satnetd      # 49 秒过
+```
+
+pyar 的边界写在文件头部注释里：只认 ELF 成员、不写 BSD `__.SYMDEF`、索引是 32 位偏移格式、
+同名符号只记第一次。**它是本机联调工具，不是 binutils 的替代品，也不进任何发布产物**。
+下次这台机器的 binutils 修好了，把 `AR=` 撤掉即可（撤之前先跑一遍不带 `AR` 的构建确认）。

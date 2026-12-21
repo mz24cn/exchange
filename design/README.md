@@ -52,7 +52,9 @@
 - `satnet-onebox-0-1-11-test-runbook.md` —— **单机一套怎么跑起来测**（0.1.11）：版本一致性核对表、
   端口/文件表、三条可测路径（消费中继 / 卫星直连 / 供给桩本机入口）与判定命令、看账的三个地方、
   当前闸门状态（记证据不落付费账）、本轮三个坑（同 epoch 目录被当回放 → 中继无候选；satnetd 重启后
-  约 1 分钟 503；lease 每秒重试把单调 `hello_ts` 推离真实时钟 → 结算握手 auth_failed 停闸）与绕法
+  约 1 分钟 503；租约循环每 500 ms 握手把单调 `hello_ts` 推离真实时钟 → 结算握手 auth_failed 停闸，
+  **这条已在 satnet-rs 代码里修**：`hello_ts` 封顶 `now+60`）与绕法；另附开发机 `ar`/`nm`
+  段错误时怎么用 `scripts/pyar.py` 把 release 构建跑通
 - `satnet-v1-trust-and-certificates.md` —— 信任边界、身份/密钥分层、证书方案（自建 CA + 长周期
   叶子 + SPKI pin；**不用** 90 天公共 CA）、降级语义、密钥运维、与现网 `link_secret`/公共 CA 的衔接
 
