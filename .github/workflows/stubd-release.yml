@@ -408,9 +408,6 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "stubd ${TAG}" --notes-file /tmp/notes.md 2>>/tmp/gh.err \
             || { echo "gh release edit 失败" >&2; cat /tmp/gh.err >&2; exit 1; }
           echo "发布完成：$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].name" | tr '\n' ' ')"
-        env:
-          # TAG / GH_TOKEN 见 job 级。
-
       - name: 诊断（失败细节推到 ci-diagnostics 分支：本地 git fetch 就能看到）
         if: always()
         continue-on-error: true
