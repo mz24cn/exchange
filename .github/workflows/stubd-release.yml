@@ -61,7 +61,7 @@ jobs:
           echo "Cargo.toml=${VERSION} event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF_NAME}(${GITHUB_REF_TYPE:-?})"
 
           # tag push：照旧，就是要发这个 tag。
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             exit 0
@@ -87,9 +87,12 @@ jobs:
 
           # 只取第一行并兜底：gh 在 release 不存在时会报错退出，别把
           # 报错文本或多行输出喂进整数比较（那样 [ -ge ] 直接炸）。
+          # GitHub 的 run 默认带 -e（我写的 set -uo pipefail 并不会取消它）：
+          # release 不存在时 gh 退出码 1，而 pipefail 把它传到赋值上 —— 整个 step 直接死。
+          # 所以这里必须显式吃掉非零退出，不能靠 if 包一层。
           n=$(gh release view "$CAND" --repo "$GITHUB_REPOSITORY" --json assets \
-                -q '.assets | length' 2>/dev/null | head -n1)
-          case "$n" in (''|*[!0-9]*) n=0;; esac
+                -q '.assets | length' 2>/dev/null | head -n1 || true)
+          case "$n" in ''|*[!0-9]*) n=0;; esac
           echo "release ${CAND} 现有资产 $n"
           if [ "${n:-0}" -ge 6 ]; then
             echo "资产已齐（5 平台包 + SHA256SUMS）：不重跑"
