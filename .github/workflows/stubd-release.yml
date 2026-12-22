@@ -18,7 +18,7 @@ on:
     # 被系统 cancel（同一时间在 main 上的 macos job 3 分钟就跑完了）——那是 runner
     # 队列问题，不是配置问题。半小时内再试一次，直到 Release 补齐；
     # 没有待发版时 plan 会把所有 job 关掉，所以空转很便宜。
-    - cron: '*/30 * * * *'
+    - cron: '*/15 * * * *'
   push:
     branches: ["main"]
     tags: ["v*"]
@@ -284,11 +284,35 @@ jobs:
           path: stub-rs/dist/*/
           if-no-files-found: error
 
+  # macOS 的排队问题只能靠「多试一个池子」对冲：macos-latest 排不上的时候，
+  # macos-14 往往是另一条队。两个 job 出的是同一批包名，release 按文件名去重
+  # （主 job 优先），谁先落地用谁的。alt 失败不牵连任何人。
+  macos_alt:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: macos-14
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: 出包（备援 runner：macos-14）
+        working-directory: stub-rs
+        run: |
+          ./packaging/build.sh 2>&1 | tee build.log
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubd-macos-alt
+          path: stub-rs/dist/*/
+          if-no-files-found: warn
+
   release:
     # needs 里保留 macos（要读它的 result），但 if 不再要求它成功：实测 run 67/69 的
     # macos 是被队列 cancel 的，老写法 needs:[linux,macos] 会把已经出好的
     # Linux/Windows 包一起 skip 掉——半个包都发不出去。
-    needs: [plan, linux, macos]
+    needs: [plan, linux, macos, macos_alt]
     if: always() && needs.plan.outputs.tag != '' && needs.linux.result == 'success'
     runs-on: ubuntu-latest
     # tag 名要被多个 step 用（复核产物、汇总上传），所以放 job 级。
@@ -332,7 +356,16 @@ jobs:
           set +e
           # -type f：artifact 的目录名本身也叫 stubd-linux / stubd-macos，
           # 少了这个过滤会把目录当成待上传文件塞给 gh release create。
-          find out -type f -name 'stubd-*' | sort | tee /tmp/files.txt
+          # 两个 macos job 出的是同名包，必须去重取一份：同名资产互相覆盖，而
+          # SHA256SUMS 里会留下两条不同哈希，用户 sha256sum -c 必炸。
+          # 优先级按目录显式给，不靠 sort 的字典序（`-alt` 会排在 `/` 前面，猜反过）。
+          {
+            for d in out/stubd-linux out/stubd-macos out/stubd-macos-alt; do
+              [ -d "$d" ] && find "$d" -maxdepth 1 -type f -name 'stubd-*' | sort
+            done
+            # 兜底：以后再加 job 也不能漏包，同名已被上面占掉的会被去重掉。
+            find out -type f -name 'stubd-*' | sort
+          } | awk -F/ '!seen[$NF]++' | tee /tmp/files.txt
           mapfile -t args < /tmp/files.txt
           if [ "${#args[@]}" = 0 ]; then
             echo "没有可发布的产物；out 的实际结构："
