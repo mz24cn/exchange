@@ -58,6 +58,13 @@
   **凭据快照窗口不滚动 → 每过一个 TTL 全站 403，未修**）与绕法；
   自路由/自消费已实测：判据是**中心账号**（`Exclude::SelfTrade` = 隧道 owner == 消费账号），不是哪台机器。
   另附开发机 `ar`/`nm` 段错误时怎么用 `scripts/pyar.py` 把 release 构建跑通
+- `satnet-inventory-glossary-crypto-2026-12-21.md` —— **设计与实现盘点**：名词表（`link_secret`/`kid`/
+  `epoch`/SPKI pin/预租/`evidence_only`… 每条带示例与「为什么引入」）、四条协议（`stun/0`、`satset/1·2`、
+  `satdir/1`、`satcred/1`）的帧表、密码学机制的**收益与代价对照**（含带外物料清单：谁生成、写在哪、
+  缺了会怎样）、简化路径分「改配置就够」与「必须改代码」两类、0.1.4 老桩升级后**不会**自动连卫星的
+  结构性原因、加新卫星与老桩发生联系的渐进路线（准入至今没有下发通道）、以及 D1–D7 缺陷清单。
+- `satnet-flows-sequence-2026-12-21.svg` —— 上文的配图：五张多方时序图（装机→首次上线 / 桩接卫星 /
+  一次推理与结算 / 卫星上下线与隧道漂移 / 老桩升级），每一步标注走 WSS 帧还是 HTTPS、帧名按实现取。
 - `satnet-v1-trust-and-certificates.md` —— 信任边界、身份/密钥分层、证书方案（自建 CA + 长周期
   叶子 + SPKI pin；**不用** 90 天公共 CA）、降级语义、密钥运维、与现网 `link_secret`/公共 CA 的衔接
 

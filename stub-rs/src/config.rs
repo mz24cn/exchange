@@ -560,8 +560,9 @@ pub struct Config {
     pub dir_center_base: String,
     pub dir_stale_grace_secs: i64,
     pub dir_refresh_secs: u64,
-    /// 是否消费目录：`dir_trust_keys` 与 `dir_cache` 都配了才为 true。
-    /// 关掉时桩维持 0.1.10 的行为：只连 center_url，不读任何「名单」。
+    /// 是否消费目录：`dir_cache` 非空即为 true（默认就非空 = 默认消费），
+    /// **不再要求先人工配 `dir_trust_keys`** —— 中心公钥由中心在已认证的隧道上自报、桩 TOFU 钉住。
+    /// 只有 `dir_cache = ""` 是明确关闭：桩不读任何「名单」，只连 center_url。
     pub dir_enabled: bool,
 
     // ---- 本机直连入口（需求 1；端口口径见需求 9）----
@@ -1421,28 +1422,58 @@ impl Config {
         let legacy = engines.first().cloned().unwrap_or_default();
         let merged_alias = merge_aliases(&node_alias, &engines);
         // ---- 中心签名的卫星目录（satdir/1，需求 2）----
-        // 默认关闭：不配信任公钥就完全不看任何「名单」，行为与 0.1.10 一字不差。
-        // 配了公钥 = 承诺「只按验得过的名单连节点」，所以这一路上解不开/不绝对/越界都在
-        // 启动时点名报错，而不是运行时静默退化成「连一个不认识的地方」。
+        // **默认开着**。0.1.11 及以前要人工写 `dir_trust_keys` 才启用，而这串 `kid=公钥`
+        // 没有任何安装脚本会写、运维也没地方抄（中心的管理接口里才有），结果就是目录这套
+        // 东西实现了却没人用得上：桩永远只连 center_url —— 也就是这次要关掉的 A 那条直通路。
+        //
+        // 现在这一环不再需要带外动作：
+        //   * `dir_cache` 有默认路径（状态目录下 `satdir.json`）→ 目录默认启用；
+        //   * 中心公钥由中心在**已经用 link_secret + TLS 建好的那条隧道**的 hello_ack 里自报，
+        //     桩按 TOFU 钉住（`satdir::adopt_center_key`），下一刷目录就验得过；
+        //   * 想彻底关掉（气隙/离线）：`dir_cache = ""`。
+        // 带外配置仍然支持，而且更快（首刷就能验过）；密钥轮换时更是**必须**在配置里
+        // 显式并放新旧两把 —— 钉住的那把不会被来路上的新公钥覆盖。
         let dir_trust_keys = pick(
             cli.dir_trust_keys.as_deref(),
             "SATNET_DIR_TRUST_KEYS",
             file.dir_trust_keys,
         )
         .unwrap_or_default();
-        let dir_cache =
-            pick(cli.dir_cache.as_deref(), "SATNET_DIR_CACHE", file.dir_cache).unwrap_or_default();
-        let dir_enabled = !dir_trust_keys.trim().is_empty();
+        // 这里**不走 `pick`**：`pick` 把空串归一成「没写」，而 `dir_cache = ""` 是明确的
+        // 关闭表态（气隙 / 离线部署）。被默认值顶回去 = 升级后气隙桩悄悄开始消费陌生名单。
+        let dir_cache = {
+            let raw = cli
+                .dir_cache
+                .as_deref()
+                .map(|s| s.to_string())
+                .or_else(|| env("SATNET_DIR_CACHE"))
+                .or_else(|| file.dir_cache.clone());
+            match raw {
+                Some(v) => v, // 写了就用写的，空串也照收（= 明确关闭）
+                None => state_dir()
+                    .join("satdir.json")
+                    .to_string_lossy()
+                    .to_string(),
+            }
+        };
+        let dir_enabled = !dir_cache.trim().is_empty();
         if dir_enabled {
             // 解不开就退出：带着一份「谁都验不过」的白名单启动，症状是「卫星名单永远拿不到」，
             // 现场得猜半天；不如在这里把写错的那一把点名。
-            let keys = crate::satdir::TrustKeys::parse(&dir_trust_keys)
-                .map_err(|e| anyhow!("dir_trust_keys 不可用：{e}"))?;
-            if dir_cache.trim().is_empty() {
-                return Err(anyhow!(
-                    "配了 dir_trust_keys（启用目录）但没配 dir_cache：\n  \
-                     目录要落到一个固定路径，中心不可达时才谈得上「缓存后持续连接」。"
-                ));
+            if !dir_trust_keys.trim().is_empty() {
+                let keys = crate::satdir::TrustKeys::parse(&dir_trust_keys)
+                    .map_err(|e| anyhow!("dir_trust_keys 不可用：{e}"))?;
+                eprintln!(
+                    "[stubd] 目录：信任 {} 把签名公钥（{}）",
+                    keys.len(),
+                    keys.kids().join(", ")
+                );
+            } else {
+                eprintln!(
+                    "[stubd] 目录：没写 dir_trust_keys —— 连上中心后按 hello_ack 里中心自报的公钥 TOFU 钉住，\n  \
+                     无需人工配置（首次连接那一刷验不过，属预期）。想跳过这一等就把中心的 kid=base64url 公钥\n  \
+                     写进 dir_trust_keys；要彻底关掉目录就写 dir_cache = \"\"。"
+                );
             }
             if !std::path::Path::new(dir_cache.trim()).is_absolute() {
                 return Err(anyhow!(
@@ -1450,15 +1481,10 @@ impl Config {
                      缓存放相对路径 = 换个目录跑就读到另一份名单。"
                 ));
             }
+        } else {
             eprintln!(
-                "[stubd] 目录：信任 {} 把签名公钥（{}）",
-                keys.len(),
-                keys.kids().join(", ")
-            );
-        } else if !dir_cache.trim().is_empty() {
-            eprintln!(
-                "[stubd] 提示：配了 dir_cache 但没配 dir_trust_keys —— 目录不启用（没有信任公钥等于一份都不认），\n  \
-                 桩继续只连 center_url。要按目录选卫星，请配 dir_trust_keys = \"kid=base64url公钥\"。"
+                "[stubd] 目录：已显式关闭（dir_cache=\"\"）：桩不看任何名单，只连 center_url。\n  \
+                 注意 center 关掉直通（satnet.direct_tunnel_enabled=false）后，这种桩不会有任何推理通路。"
             );
         }
         let dir_center_base = match pick(
@@ -1615,10 +1641,7 @@ impl Config {
         let relay_token = if relay_token_env.is_empty() {
             String::new()
         } else {
-            env(&relay_token_env)
-                .unwrap_or_default()
-                .trim()
-                .to_string()
+            env(&relay_token_env).unwrap_or_default().trim().to_string()
         };
         let relay_fallback_engine = match pick(
             cli.relay_fallback.as_deref(),
@@ -1644,10 +1667,7 @@ impl Config {
         };
         let relay_timeout_ms = cli
             .relay_timeout_ms
-            .or_else(|| {
-                env("STUB_RELAY_TIMEOUT_MS")
-                    .and_then(|v| v.trim().parse().ok())
-            })
+            .or_else(|| env("STUB_RELAY_TIMEOUT_MS").and_then(|v| v.trim().parse().ok()))
             .or(file.relay_timeout_ms)
             .unwrap_or(DEFAULT_RELAY_TIMEOUT_MS)
             .clamp(1_000, 3_600_000);
@@ -2835,7 +2855,10 @@ mod tests {
             &[],
         )
         .expect("中继默认值不该让解析失败");
-        assert_eq!(cfg.relay, "off", "升级不该平白多出一条拿 key 外发的出站路径");
+        assert_eq!(
+            cfg.relay, "off",
+            "升级不该平白多出一条拿 key 外发的出站路径"
+        );
         assert_eq!(cfg.relay_token_env, super::DEFAULT_RELAY_TOKEN_ENV);
         assert_eq!(
             cfg.relay_token_env, "SATNET_API_KEY",
@@ -2843,7 +2866,10 @@ mod tests {
         );
         // 文件里写 relay_token 不认（会被点名为未识别的键），明文 key 不进配置。
         assert!(cfg.relay_token.is_empty(), "明文凭据只能从环境变量读");
-        assert!(cfg.relay_fallback_engine, "默认：卫星排不出算力时退回本机引擎");
+        assert!(
+            cfg.relay_fallback_engine,
+            "默认：卫星排不出算力时退回本机引擎"
+        );
         assert_eq!(cfg.relay_timeout_ms, 300_000);
     }
 
@@ -2859,7 +2885,8 @@ mod tests {
         assert_eq!(cfg.relay, "auto");
         assert_eq!(cfg.relay_token, "sk-center-9f3a1c4e");
 
-        let cfg2 = resolve_toml("relay-mode-cli", &body, &["--relay", "sat-cn-main"]).expect("解析");
+        let cfg2 =
+            resolve_toml("relay-mode-cli", &body, &["--relay", "sat-cn-main"]).expect("解析");
         assert_eq!(cfg2.relay, "sat-cn-main", "命令行 > 文件");
 
         // 变量没设上 = 没有凭据：relay::from_config 会把它报成启动错误，而不是静默只走本机。
@@ -2874,24 +2901,48 @@ mod tests {
             &[],
         )
         .expect("解析");
-        assert_eq!(cfg4.relay, "auto", "STUB_RELAY 也要能用（排障时不改配置就能试）");
+        assert_eq!(
+            cfg4.relay, "auto",
+            "STUB_RELAY 也要能用（排障时不改配置就能试）"
+        );
         std::env::remove_var("STUB_RELAY");
     }
 
     #[test]
     fn relay_fallback_switch_is_explicit_or_an_error() {
-        let base = format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\nrelay = \"auto\"\n");
-        let off = resolve_toml("relay-fb-off", &format!("{base}relay_fallback = \"off\""), &[]).expect("解析");
-        assert!(!off.relay_fallback_engine, "off = 卫星不行就直接报错，别用本机引擎糊过去");
+        let base =
+            format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\nrelay = \"auto\"\n");
+        let off = resolve_toml(
+            "relay-fb-off",
+            &format!("{base}relay_fallback = \"off\""),
+            &[],
+        )
+        .expect("解析");
+        assert!(
+            !off.relay_fallback_engine,
+            "off = 卫星不行就直接报错，别用本机引擎糊过去"
+        );
 
-        let auto = resolve_toml("relay-fb-auto", &format!("{base}relay_fallback = \"auto\""), &[]).expect("解析");
+        let auto = resolve_toml(
+            "relay-fb-auto",
+            &format!("{base}relay_fallback = \"auto\""),
+            &[],
+        )
+        .expect("解析");
         assert!(auto.relay_fallback_engine);
 
         // 认错的词要当场失败：这个开关决定「授权失败会不会被本机跑通掩盖」。
-        let e = resolve_toml("relay-fb-bad", &format!("{base}relay_fallback = \"never\""), &[])
-            .expect_err("不认识的值必须报错");
+        let e = resolve_toml(
+            "relay-fb-bad",
+            &format!("{base}relay_fallback = \"never\""),
+            &[],
+        )
+        .expect_err("不认识的值必须报错");
         let msg = e.to_string();
-        assert!(msg.contains("relay_fallback") && msg.contains("auto"), "{msg}");
+        assert!(
+            msg.contains("relay_fallback") && msg.contains("auto"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -2906,7 +2957,10 @@ mod tests {
             &[],
         )
         .expect("解析");
-        assert_eq!(low.relay_timeout_ms, 1_000, "低于 1s 的一单只会把卫星侧的正常冷启动掐死");
+        assert_eq!(
+            low.relay_timeout_ms, 1_000,
+            "低于 1s 的一单只会把卫星侧的正常冷启动掐死"
+        );
 
         let high = resolve_toml(
             "relay-to-high",
@@ -2914,6 +2968,73 @@ mod tests {
             &[],
         )
         .expect("解析");
-        assert_eq!(high.relay_timeout_ms, 3_600_000, "没有上限 = 挂起的上游能把桩吊着不放");
+        assert_eq!(
+            high.relay_timeout_ms, 3_600_000,
+            "没有上限 = 挂起的上游能把桩吊着不放"
+        );
+    }
+
+    // ================= 中心签名目录的默认状态 =================
+    // 钉的是需求「桩安装好就要就位，无需人工加配置」：目录不再要求先抄一串公钥。
+    //
+    // 这一版 config 在解析阶段就要求至少一路可用引擎，只写 SECRET 的用例会先被「没有引擎」
+    // 挡下 —— 目录用例统一在这份最小 body 上再叠键，测的是目录默认状态，不是引擎校验。
+    fn dir_body(extra: &str) -> String {
+        format!("{SECRET}\nengine_base = \"http://127.0.0.1:11434\"\n{extra}")
+    }
+
+    #[test]
+    fn the_directory_is_consumed_without_being_configured() {
+        let cfg = resolve_toml("dir-default", &dir_body(""), &[]).expect("解析");
+        assert!(
+            cfg.dir_enabled,
+            "默认必须启用目录：只连 center_url 的桩在中心关掉直通后就没有任何通路"
+        );
+        assert!(
+            cfg.dir_cache.ends_with("satdir.json"),
+            "缓存要有默认落点，拿到的是 {}",
+            cfg.dir_cache
+        );
+        assert!(
+            std::path::Path::new(&cfg.dir_cache).is_absolute(),
+            "默认落点必须是绝对路径：相对路径 = 换个目录跑就读到另一份名单"
+        );
+        assert!(
+            cfg.dir_trust_keys.is_empty(),
+            "默认不要求任何带外公钥（公钥由中心在已认证隧道上自报）"
+        );
+    }
+
+    #[test]
+    fn an_explicit_empty_dir_cache_is_the_only_off_switch() {
+        let cfg = resolve_toml("dir-off", &dir_body("dir_cache = \"\"\n"), &[]).expect("解析");
+        assert!(!cfg.dir_enabled, "写了 dir_cache = \"\" 才是明确关闭");
+        // 空串不能被默认值顶回去：那会让「气隙部署」在升级后悄悄变成「连陌生名单」。
+        assert!(cfg.dir_cache.trim().is_empty(), "关闭意图必须保留原值");
+    }
+
+    #[test]
+    fn a_missing_key_list_is_legal_but_a_broken_one_is_not() {
+        // 没配公钥 = 合法起跑状态（等中心在已认证隧道上自报）；配了但写坏 = 当场退出。
+        let ok = resolve_toml("dir-nokeys", &dir_body(""), &[]).expect("没配公钥也要能起");
+        assert!(ok.dir_enabled);
+        let e = resolve_toml(
+            "dir-badkeys",
+            &dir_body("dir_trust_keys = \"kid=!!!!\"\n"),
+            &[],
+        )
+        .expect_err("写坏的公钥必须报错");
+        let msg = e.to_string();
+        assert!(msg.contains("dir_trust_keys"), "要点名是哪个键：{msg}");
+        let e2 = resolve_toml(
+            "dir-relcache",
+            &dir_body("dir_cache = \"satdir.json\"\n"),
+            &[],
+        )
+        .expect_err("相对路径必须报错");
+        assert!(
+            e2.to_string().contains("绝对路径"),
+            "要给出可执行的修法：{e2}"
+        );
     }
 }

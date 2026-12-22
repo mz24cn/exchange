@@ -135,6 +135,19 @@ pub struct Frame {
     pub sat_id: Option<String>,
     #[serde(default)]
     pub dir_epoch: Option<i64>,
+    // hello_ack（中心直接隧道专用，字段名与 satnet/frames.go 的 Outbound 一致）：
+    // 中心自报「谁给它的内容签名」+ 「这条隧道只做建档、推理不会走这里」。
+    // 桩把前者 TOFU 钉住（satdir::adopt_center_key），看到后者就把话讲明白，
+    // 两者都是为了让桩装好就位、无需人工带外配置。
+    #[serde(default)]
+    pub dir_kid: Option<String>,
+    #[serde(default)]
+    pub dir_pubkey_b64url: Option<String>,
+    #[serde(default)]
+    pub dir_fingerprint_sha256: Option<String>,
+    /// 缺省 = 旧中心 = 直通仍开；`Some(true)` = 中心明确关闭了直通。
+    #[serde(default)]
+    pub direct_tunnel_off: Option<bool>,
 
     // drain：对端要退役这条隧道。grace_ms = 允许把在途请求跑完的窗口。
     #[serde(default)]

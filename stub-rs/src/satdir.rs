@@ -222,6 +222,59 @@ impl TrustKeys {
         self.keys.keys().cloned().collect()
     }
 
+    pub fn contains_kid(&self, kid: &str) -> bool {
+        self.keys.contains_key(kid)
+    }
+
+    /// 宽松版解析：空串 = 空环，不是错误。
+    ///
+    /// 以前「没写 dir_trust_keys」就等于整个目录功能关掉（那份带外操作没人做，于是
+    /// 目录一直没用起来）。现在空环是合法的起跑状态：桩会在已认证的隧道上收到中心
+    /// 自报的公钥并按 TOFU 钉住（见 [`adopt_center_key`]），之后每一刷都用得着名单。
+    /// 写坏了照样报错 —— 静默忽略一份「谁都验不过」的白名单是最难查的故障。
+    pub fn parse_lenient(spec: &str) -> Result<Self> {
+        if spec.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Self::parse(spec)
+    }
+
+    /// 运行期并入一把公钥（TOFU 采信时调用）。**只加不删**：撤销一把 kid 靠改配置，
+    /// 不靠来路上的某个帧说「这把不算了」。
+    pub fn add(&mut self, kid: &str, raw: &[u8]) -> Result<()> {
+        if kid.trim().is_empty() {
+            return Err(anyhow!("公钥的 kid 为空"));
+        }
+        if raw.len() != 32 {
+            return Err(anyhow!(
+                "kid {kid} 的公钥是 {} 字节，Ed25519 要 32 字节",
+                raw.len()
+            ));
+        }
+        self.keys.insert(kid.to_string(), raw.to_vec());
+        Ok(())
+    }
+
+    /// 配置白名单 + 钉住的那把 = 实际用于验签的环。
+    ///
+    /// 冲突时**配置赢**：运维显式写了这把可信，是比「某条信道上见过」更强的意图表达；
+    /// 而且轮换期配置里并放两把、磁盘 pin 还是旧的，这种情况下不该把新 key 挤掉。
+    pub fn with_pinned(&self, pinned: Option<&CenterKeyPin>) -> TrustKeys {
+        let Some(p) = pinned else {
+            return self.clone();
+        };
+        let mut out = self.clone();
+        if out.contains_kid(&p.kid) {
+            return out;
+        }
+        if let Ok(raw) = decode_b64_flex(&p.public_key_b64url) {
+            if raw.len() == 32 {
+                out.keys.insert(p.kid.clone(), raw);
+            }
+        }
+        out
+    }
+
     fn verify(&self, kid: &str, input: &[u8], sig: &[u8]) -> bool {
         let Some(raw) = self.keys.get(kid) else {
             return false;
@@ -252,11 +305,234 @@ fn decode_b64_flex(s: &str) -> Result<Vec<u8>> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// 中心签名公钥的钉住（TOFU）：把「dir_trust_keys 要人工抄」这一环消掉
+// ---------------------------------------------------------------------------
+
+/// 钉在本地的中心目录签名公钥。写在 `<dir_cache>.key.json`，与目录缓存同一目录。
+///
+/// 为什么要有这份文件、而不是只在内存里记着：TOFU 的价值全在**第二次**——
+/// 第一次见到谁就信谁，第二次换了 key 必须能报警。内存里的信任重启就没了，
+/// 等于每次启动都重新「第一次」。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CenterKeyPin {
+    pub kid: String,
+    pub public_key_b64url: String,
+    /// 公钥本身的 SHA-256（hex 小写）。中心在隧道上同时给这个指纹，两边对得上
+    /// 才叫「同一把 key」；对不上就是有人在中间改字段。
+    #[serde(default)]
+    pub sha256: String,
+    pub adopted_at: i64,
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+pub fn pin_path(cache: &str) -> String {
+    format!("{cache}.key.json")
+}
+
+pub fn read_pin(cache: &str) -> Option<CenterKeyPin> {
+    if cache.trim().is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(pin_path(cache)).ok()?;
+    let pin: CenterKeyPin = serde_json::from_str(&raw).ok()?;
+    if pin.kid.trim().is_empty() || pin.public_key_b64url.trim().is_empty() {
+        return None;
+    }
+    Some(pin)
+}
+
+pub fn write_pin(cache: &str, pin: &CenterKeyPin) -> Result<()> {
+    let body = serde_json::to_string_pretty(pin).map_err(|e| anyhow!("序列化中心公钥失败：{e}"))?;
+    save_cache(&pin_path(cache), &body)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinOutcome {
+    /// 本机此前无任何可信公钥：已采信并落盘。
+    Adopted,
+    /// 这把 kid 已在配置白名单里：什么都不用做（配置优先）。
+    Configured,
+    /// 钉过的就是这一把：已最新。
+    Already,
+    /// 钉过的是另一把：**拒绝覆盖**。
+    Conflict { pinned: String, got: String },
+    /// 没处落盘 / 公告本身不可用：不采信。
+    Nothing,
+}
+
+/// 中心在**已经认证的隧道**上自报公钥时怎么处理。
+///
+/// 三条硬规矩：
+/// 1. 公告必须自洽（base64url 解出来正好 32 字节；给了指纹就必须对得上）——
+///    否则「公告」本身就是一个可被中间人改写的字段；
+/// 2. 配置白名单里已有同一 kid → 配置优先，不动盘；
+/// 3. 钉过别的 key → **拒绝覆盖**，把冲突大声报出来。
+///    换 key 的代价应当是「运维看见一条停不掉的告警」，不是「静默接受新 key，
+///    此后所有伪造的名单都验得过」。真轮换：在 `dir_trust_keys` 里并放新旧两把，
+///    或删掉这个 pin 文件后重新钉。
+pub fn adopt_center_key(
+    cache: &str,
+    cfg_keys: &TrustKeys,
+    kid: &str,
+    pubkey_b64url: &str,
+    sha256_hex: &str,
+    now: i64,
+) -> (PinOutcome, String) {
+    let kid = kid.trim();
+    let pubb64 = pubkey_b64url.trim();
+    if kid.is_empty() || pubb64.is_empty() {
+        return (PinOutcome::Nothing, String::new());
+    }
+    if cfg_keys.contains_kid(kid) {
+        return (PinOutcome::Configured, kid.to_string());
+    }
+    let raw = match decode_b64_flex(pubb64) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                PinOutcome::Nothing,
+                format!("中心公告的公钥不是可用的 Ed25519 公钥：{e}"),
+            )
+        }
+    };
+    if raw.len() != 32 {
+        return (
+            PinOutcome::Nothing,
+            format!(
+                "中心公告的公钥是 {} 字节，Ed25519 要 32 字节：不用",
+                raw.len()
+            ),
+        );
+    }
+    let fp = sha256_hex.trim().to_ascii_lowercase();
+    if !fp.is_empty() {
+        use sha2::{Digest, Sha256};
+        let got = hex_lower(&Sha256::digest(&raw));
+        if got != fp {
+            return (
+                PinOutcome::Nothing,
+                format!("中心公告的公钥与它自己给的指纹不符（算出 {got}，公告 {fp}）：不用"),
+            );
+        }
+    }
+    if let Some(pin) = read_pin(cache) {
+        if pin.kid == kid && pin.public_key_b64url == pubb64 {
+            return (PinOutcome::Already, kid.to_string());
+        }
+        return (
+            PinOutcome::Conflict {
+                pinned: pin.kid.clone(),
+                got: kid.to_string(),
+            },
+            format!(
+                "钉过的中心公钥是 kid={}（sha256={}），这次来的是 kid={}：**不覆盖**。\n  \
+                 确实在换密钥就把新旧两把都写进 dir_trust_keys，或删掉 {} 后重启重新钉。",
+                pin.kid,
+                if pin.sha256.is_empty() {
+                    "未知".to_string()
+                } else {
+                    pin.sha256.clone()
+                },
+                kid,
+                pin_path(cache)
+            ),
+        );
+    }
+    if cache.trim().is_empty() {
+        return (
+            PinOutcome::Nothing,
+            "没有 dir_cache 路径 = 中心公钥无处固定落盘（不采信：内存里的信任重启就没）"
+                .to_string(),
+        );
+    }
+    let pin = CenterKeyPin {
+        kid: kid.to_string(),
+        public_key_b64url: pubb64.to_string(),
+        sha256: fp.clone(),
+        adopted_at: now,
+    };
+    if let Err(e) = write_pin(cache, &pin) {
+        return (PinOutcome::Nothing, format!("中心公钥落盘失败：{e}"));
+    }
+    (
+        PinOutcome::Adopted,
+        format!(
+            "已 TOFU 固定中心目录公钥 kid={} sha256={} → {}；立刻刷一次目录",
+            kid,
+            if fp.is_empty() {
+                "未给".to_string()
+            } else {
+                fp
+            },
+            pin_path(cache)
+        ),
+    )
+}
+
+/// 解一把 Ed25519 公钥：**放宽编码，不放宽长度**。
+///
+/// 编码放宽的理由同 `decode_b64_flex`（人抄来的东西可能是标准表带 `=`，也可能是
+/// url-safe 无填充）。长度必须正好 32：ring 对 Ed25519 公钥是硬要求，收下一把
+/// 31/33 字节的「公钥」只会让后面每次验签都失败，症状和「中心没签名」一模一样。
+pub fn decode_pubkey(s: &str) -> Result<Vec<u8>> {
+    let raw = decode_b64_flex(s.trim())?;
+    if raw.len() != 32 {
+        return Err(anyhow!("公钥是 {} 字节，Ed25519 要 32 字节", raw.len()));
+    }
+    Ok(raw)
+}
+
 /// 见过的最大 epoch。放内存 + 落盘（`<cache>.epoch`），重启后不退回旧目录。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DirState {
     pub accepted_epoch: i64,
     pub accepted_at: i64,
+    /// 已接受那份目录的**路由指纹**（见 `routing_fp`）。
+    ///
+    /// 只有 epoch 相等时用它：那份名单内容一样、只是中心重新签了一次（续期）→ 放行；
+    /// 内容不一样 → 照旧按回放拒。`None` = 不知道（旧的水位文件里没这一行），
+    /// 此时同 epoch 一律拒——宁可拒，不猜。
+    pub fp: Option<String>,
+}
+
+/// 指纹里参与计算的字段：一份目录里**影响怎么拨号**的那部分。
+#[derive(Serialize)]
+struct FpInput<'a> {
+    iss: &'a str,
+    aud: &'a str,
+    epoch: i64,
+    policy_epoch: i64,
+    satellites: &'a [SatelliteEntry],
+}
+
+/// 「路由指纹」：sha256(规范化 JSON(iss,aud,epoch,policy_epoch,satellites))。
+///
+/// 为什么要把 issued_at/expires_at 排除在外：中心的目录 epoch **只在卫星登记变化时**
+/// bump（见中心 `model/satnet_directory.go` 的 Upsert/Delete），而目录本身每 ttl 秒重签一次，
+/// 每 ttl 里只有 issued_at/expires_at 在动。不认这份「内容相同」，桩就会把**同一份名单的
+/// 续期**当成旧目录回放拒掉，等 expires_at+宽限过完手里就没有可用名单了
+/// （现场实测过：epoch 9 第二次下发被拒）。
+pub fn routing_fp(p: &DirPayload) -> String {
+    use sha2::{Digest as _, Sha256};
+    let canon = serde_json::to_string(&FpInput {
+        iss: &p.iss,
+        aud: &p.aud,
+        epoch: p.epoch,
+        policy_epoch: p.policy_epoch,
+        satellites: &p.satellites,
+    })
+    .unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(canon.as_bytes());
+    URL_SAFE_NO_PAD.encode(h.finalize())
 }
 
 fn signing_input(header: &JwsHeader, payload_bytes: &[u8]) -> Result<Vec<u8>> {
@@ -317,14 +593,30 @@ pub fn verify_dir(
             want: AUD_STUB.to_string(),
         });
     }
-    if state.accepted_epoch > 0 && payload.epoch <= state.accepted_epoch {
-        // 水位只看 accepted_epoch：>0 才是「见过」。epoch 0 是回放哨兵，永远不会被接受，
-        // 所以 0 就是「一份都没收过」，此时任何正 epoch 都是新的。
-        // （不能用 accepted_at 判断：落盘的水位文件里只有 epoch，重启后 accepted_at 必为 0。）
+    // 水位只看 accepted_epoch：>0 才是「见过」。epoch 0 是回放哨兵，永远不会被接受，
+    // 所以 0 就是「一份都没收过」，此时任何正 epoch 都是新的。
+    // （不能用 accepted_at 判断：落盘的水位文件里只有 epoch，重启后 accepted_at 必为 0。）
+    if state.accepted_epoch > 0 && payload.epoch < state.accepted_epoch {
         return Err(DirError::EpochRollback {
             got: payload.epoch,
             have: state.accepted_epoch,
         });
+    }
+    if state.accepted_epoch > 0 && payload.epoch == state.accepted_epoch {
+        // 同 epoch 只有一种情况放行：**同一份名单重新签了一次**（续期）。
+        // 判据是路由指纹相等；指纹不知道（旧水位文件、或刚换过 cache 目录）就照旧拒。
+        // 这样既不会让「内容变了但 epoch 没动」这种中心 bug 蒙混过关，也不会
+        // 因为「epoch 只在卫星增减时 bump」而把名单饿死到过期。
+        let fp = routing_fp(&payload);
+        match state.fp.as_deref() {
+            Some(have) if have == fp => {}
+            _ => {
+                return Err(DirError::EpochRollback {
+                    got: payload.epoch,
+                    have: state.accepted_epoch,
+                })
+            }
+        }
     }
     if payload.expires_at <= payload.issued_at {
         return Err(DirError::BadPayload(format!(
@@ -342,6 +634,7 @@ pub fn verify_dir(
     let next = DirState {
         accepted_epoch: payload.epoch,
         accepted_at: now,
+        fp: Some(routing_fp(&payload)),
     };
     Ok((payload, next))
 }
@@ -407,18 +700,41 @@ pub fn save_epoch(path: &str, st: DirState) -> Result<()> {
     if st.accepted_epoch <= 0 {
         return Ok(());
     }
-    std::fs::write(format!("{path}.epoch"), format!("{}\n", st.accepted_epoch))
-        .map_err(|e| anyhow!("写 epoch 水位失败：{e}"))?;
+    // 两行：epoch + 那份名单的路由指纹。老格式（只有一行 epoch）照样能读，
+    // 只是 second 行为空 → fp=None → 同 epoch 不放行（退回修 D2 之前的行为）。
+    let body = format!(
+        "{}\n{}
+",
+        st.accepted_epoch,
+        st.fp.clone().unwrap_or_default()
+    );
+    std::fs::write(format!("{path}.epoch"), body).map_err(|e| anyhow!("写 epoch 水位失败：{e}"))?;
     Ok(())
+}
+
+/// 从**已验证过的本地缓存**里补出路由指纹。
+///
+/// 0.1.12 及更早的水位文件里只有一行 epoch、没有指纹。那些桩升到 0.1.13 后，
+/// 「同 epoch 续期」会因为没有指纹而一直放不进来，等 TTL+宽限过完就没有名单可用了。
+/// 缓存里存的是上次验签通过的原样 JSON，从它算一份指纹就能接上。
+pub fn cached_routing_fp(path: &str) -> Option<String> {
+    let v = load_cache(path).ok()??;
+    let payload: DirPayload = serde_json::from_str(&v.payload).ok()?;
+    Some(routing_fp(&payload))
 }
 
 pub fn load_epoch(path: &str) -> DirState {
     match std::fs::read_to_string(format!("{path}.epoch")) {
-        Ok(s) => DirState {
-            // 水位读不出来当 0（也就是「没见过」）：epoch 检查只会因此变松，不会误拒。
-            accepted_epoch: s.trim().parse::<i64>().unwrap_or(0).max(0),
-            accepted_at: 0,
-        },
+        Ok(s) => {
+            let mut it = s.lines();
+            let head = it.next().unwrap_or("").trim();
+            DirState {
+                // 水位读不出来当 0（也就是「没见过」）：epoch 检查只会因此变松，不会误拒。
+                accepted_epoch: head.parse::<i64>().unwrap_or(0).max(0),
+                accepted_at: 0,
+                fp: it.next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()),
+            }
+        }
         Err(_) => DirState::default(),
     }
 }
@@ -717,6 +1033,7 @@ mod tests {
             DirState {
                 accepted_epoch: 7,
                 accepted_at: 1,
+                fp: None,
             },
         )
         .unwrap();
@@ -834,8 +1151,9 @@ mod center_corpus {
         let have = DirState {
             accepted_epoch: 3,
             accepted_at: ISSUED + 30,
+            fp: None,
         };
-        match verify_dir(&older, &keys(), ISSUED + 60, 300, have) {
+        match verify_dir(&older, &keys(), ISSUED + 60, 300, have.clone()) {
             Err(DirError::EpochRollback { got, have }) => assert_eq!((got, have), (2, 3)),
             other => panic!("旧目录回放必须被拒，得到 {other:?}"),
         }
@@ -843,6 +1161,107 @@ mod center_corpus {
         let same = artifact("ok_stub_epoch3");
         assert!(matches!(
             verify_dir(&same, &keys(), ISSUED + 90, 300, have),
+            Err(DirError::EpochRollback { .. })
+        ));
+    }
+
+    #[test]
+    fn a_renewed_signature_of_the_same_roster_is_accepted_at_the_same_epoch() {
+        // D2 的正面半：中心的目录 epoch **只在卫星登记变化时** bump，而目录本身每 ttl 秒
+        // 重签一次。桩必须认「同一份名单的续期」，否则到 expires_at+宽限后手里就没有名单了
+        // （现场实测：epoch 9 第二次下发被拒，名单过期后路由清空）。
+        let base = artifact("ok_stub_epoch3");
+        let (p, st) = verify_dir(&base, &keys(), ISSUED + 30, 300, DirState::default()).unwrap();
+        assert_eq!(st.accepted_epoch, 3);
+        let fp = st.fp.clone().expect("接受之后必须带出路由指纹");
+
+        // 同一份名单、epoch 不变：接受，且水位指纹不变
+        let (p2, st2) = verify_dir(&base, &keys(), ISSUED + 330, 300, st.clone()).unwrap();
+        assert_eq!(p2.epoch, 3, "同 epoch 的续期应当被接受");
+        assert_eq!(st2.fp.as_deref(), Some(fp.as_str()), "指纹不该因为重新签而改变");
+        assert_eq!(routing_fp(&p), routing_fp(&p2));
+    }
+
+    #[test]
+    fn the_same_epoch_with_different_routing_is_still_refused() {
+        // 修 D2 不能顺手把回放保护放宽：同 epoch 只认「指纹一致」那份。
+        let base = artifact("ok_stub_epoch3");
+        let (p, st) = verify_dir(&base, &keys(), ISSUED + 30, 300, DirState::default()).unwrap();
+        assert_eq!(st.accepted_epoch, 3);
+
+        // 水位里的指纹和这份名单不一致（内容被换过、或中心 bug 让 epoch 没动而内容动了）→ 拒。
+        let shifted = DirState {
+            accepted_epoch: st.accepted_epoch,
+            accepted_at: st.accepted_at,
+            fp: Some("not-the-same-roster".into()),
+        };
+        match verify_dir(&base, &keys(), ISSUED + 90, 300, shifted) {
+            Err(DirError::EpochRollback { got, have }) => assert_eq!((got, have), (3, 3)),
+            other => panic!("同 epoch 但指纹不符必须被拒，得到 {other:?}"),
+        }
+
+        // 指纹只该看「怎么拨号」的那部分：换卫星会变，换 issued_at/expires_at 不变。
+        let mut moved = p.clone();
+        moved.issued_at += 300;
+        moved.expires_at += 300;
+        assert_eq!(routing_fp(&p), routing_fp(&moved), "时间字段不该进指纹");
+
+        let mut changed = p.clone();
+        if let Some(e) = changed.satellites.first_mut() {
+            e.endpoint = "wss://evil.example:19191".into();
+        } else {
+            changed.satellites.push(SatelliteEntry {
+                sat_id: "evil".into(),
+                endpoint: "wss://evil.example:19191".into(),
+                region: None,
+                trust_tier: "official".into(),
+                spki_sha256: None,
+                bearer_cert: None,
+                weight: 1,
+                routing_epoch: 0,
+            });
+        }
+        assert_ne!(routing_fp(&p), routing_fp(&changed), "卫星/端点变了必须改变指纹");
+    }
+
+    #[test]
+    fn an_upgraded_stub_recovers_the_fingerprint_from_its_cache() {
+        // 0.1.12 及更早的水位文件只有一行 epoch，没有指纹那一行。升级后如果接不出指纹，
+        // 「同 epoch 的续期」就永远进不来，TTL+宽限过完手里没有名单可路由——所以从
+        // **上次验签通过的缓存**里补一份指纹。
+        let path = tmp_tag("upgraded-epoch")
+            .join("d.json")
+            .to_string_lossy()
+            .to_string();
+        let art = artifact("ok_stub_epoch3");
+        save_cache(&path, &serde_json::to_string(&art).unwrap()).unwrap();
+        std::fs::write(format!("{path}.epoch"), "3\n").unwrap(); // 老格式：只有一行
+
+        let mut st = load_epoch(&path);
+        assert_eq!(st.accepted_epoch, 3);
+        assert!(st.fp.is_none(), "老格式本就没有指纹");
+        st.fp = Some(cached_routing_fp(&path).expect("缓存里应当能补出指纹"));
+
+        verify_dir(&art, &keys(), ISSUED + 90, 300, st)
+            .expect("升级后的桩必须能接进同 epoch 的续期");
+        // 缓存里没有可信内容时不能凭空放行
+        let empty = tmp_tag("no-cache")
+            .join("d.json")
+            .to_string_lossy()
+            .to_string();
+        assert!(cached_routing_fp(&empty).is_none());
+    }
+
+    #[test]
+    fn an_unknown_fingerprint_never_loosens_the_same_epoch_rule() {
+        // 从老的水位文件（只有一行 epoch、没有指纹）恢复时，同 epoch 仍然被拒。
+        let have = DirState {
+            accepted_epoch: 3,
+            accepted_at: 0,
+            fp: None,
+        };
+        assert!(matches!(
+            verify_dir(&artifact("ok_stub_epoch3"), &keys(), ISSUED + 90, 300, have),
             Err(DirError::EpochRollback { .. })
         ));
     }
@@ -859,7 +1278,8 @@ mod center_corpus {
                 300,
                 DirState {
                     accepted_epoch: 3,
-                    accepted_at: ISSUED
+                    accepted_at: ISSUED,
+                    fp: None,
                 }
             )
             .is_ok(),
@@ -873,6 +1293,7 @@ mod center_corpus {
             DirState {
                 accepted_epoch: 3,
                 accepted_at: ISSUED,
+                fp: None,
             },
         ) {
             Err(DirError::Expired {
@@ -1041,5 +1462,182 @@ mod center_corpus {
         assert_eq!(acc.payload.epoch, 12);
         assert_eq!(load_epoch(&path).accepted_epoch, 12);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ================= 中心签名公钥的 TOFU 钉住 =================
+    // 这一组钉的是「桩装好就位」这条链上最容易退回人工的一步：以前必须先有人把
+    // `dir_trust_keys = kid=公钥` 抄进配置，桩才可能验得过目录；而那串东西没有任何
+    // 安装脚本会写、运维也没地方抄，于是目录长期形同虚设。现在公钥由中心在已认证的
+    // 隧道上自报，桩钉住即用。钉住的意义全在第二次：换了 key 必须停，不能悄悄换。
+
+    fn tmp_tag(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "stubd-pin-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("建临时目录");
+        d
+    }
+
+    fn corpus_key() -> (String, String, String) {
+        let c = corpus();
+        let kid = c["kid"].as_str().expect("语料里没有 kid").to_string();
+        let pub64 = c["pub"].as_str().expect("语料里没有公钥").to_string();
+        let raw = decode_b64_flex(&pub64).expect("语料公钥解不开");
+        use sha2::{Digest, Sha256};
+        let sha = hex_lower(&Sha256::digest(&raw));
+        (kid, pub64, sha)
+    }
+
+    #[test]
+    fn a_stub_that_configured_nothing_still_verifies_after_tofu() {
+        let dir = tmp_tag("tofu");
+        let cache = dir.join("satdir.json").to_string_lossy().to_string();
+        let signed = artifact("ok_stub_epoch3");
+
+        // 起跑时什么都没有：目录确实验不过，而且失败原因点名是「kid 不认识」。
+        let empty = TrustKeys::default();
+        let e = verify_dir(&signed, &empty, ISSUED + 60, 300, DirState::default())
+            .expect_err("一把公钥都没有时不能验过");
+        assert!(
+            matches!(e, DirError::UnknownKid { .. }),
+            "必须点名是 kid 不认识，拿到的是 {e:?}"
+        );
+
+        // 中心在已认证隧道上自报公钥 → 钉住 → 立刻就能用这份名单。
+        let (kid, pub64, sha) = corpus_key();
+        let (outcome, msg) = adopt_center_key(&cache, &empty, &kid, &pub64, &sha, ISSUED);
+        assert_eq!(outcome, PinOutcome::Adopted, "第一次公告必须采信：{msg}");
+        assert!(!msg.is_empty(), "采信要说清楚钉到哪了");
+        assert!(
+            std::path::Path::new(&pin_path(&cache)).exists(),
+            "pin 必须落盘，否则重启等于每次都是「第一次」"
+        );
+
+        let ring = empty.with_pinned(read_pin(&cache).as_ref());
+        let (payload, _) = verify_dir(&signed, &ring, ISSUED + 60, 300, DirState::default())
+            .expect("钉住之后同一份目录必须验得过");
+        assert_eq!(payload.epoch, 3);
+
+        // 重启（内存里那份信任没了）之后，光靠 pin 也还能验。
+        let ring2 = TrustKeys::default().with_pinned(read_pin(&cache).as_ref());
+        assert!(
+            verify_dir(&signed, &ring2, ISSUED + 60, 300, DirState::default()).is_ok(),
+            "重启后只读 pin 也要能继续验，否则「自动就位」只活一次运行期"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_swapped_center_key_is_refused_and_the_pin_stays() {
+        let dir = tmp_tag("rotate");
+        let cache = dir.join("satdir.json").to_string_lossy().to_string();
+        let (kid, pub64, sha) = corpus_key();
+        let empty = TrustKeys::default();
+        assert_eq!(
+            adopt_center_key(&cache, &empty, &kid, &pub64, &sha, ISSUED).0,
+            PinOutcome::Adopted
+        );
+        let before = std::fs::read_to_string(pin_path(&cache)).expect("pin 应存在");
+
+        // 有人（或一次没沟通好的轮换）报了另一把 key：拒绝覆盖，盘上那份原封不动。
+        let fake = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let (outcome, msg) =
+            adopt_center_key(&cache, &empty, "satdir-sign-2", &fake, "", ISSUED + 10);
+        assert_eq!(
+            outcome,
+            PinOutcome::Conflict {
+                pinned: kid.clone(),
+                got: "satdir-sign-2".to_string()
+            },
+            "换了 key 必须是冲突，拿到的是 {outcome:?}"
+        );
+        assert!(msg.contains("不覆盖"), "要说清处置办法，拿到的是：{msg}");
+        assert_eq!(
+            std::fs::read_to_string(pin_path(&cache)).expect("pin 应还在"),
+            before,
+            "冲突时不能动盘"
+        );
+        // 内存环里也没混进那把伪造 key：只有钉住的那把能用。
+        let ring = empty.with_pinned(read_pin(&cache).as_ref());
+        assert_eq!(ring.kids(), vec![kid.clone()], "信任环只能有钉住的那把");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_already_in_the_config_wins_and_no_pin_file_appears() {
+        let dir = tmp_tag("cfgwins");
+        let cache = dir.join("satdir.json").to_string_lossy().to_string();
+        let (kid, pub64, sha) = corpus_key();
+        let cfgk = TrustKeys::parse(&format!("{kid}={pub64}")).expect("配置公钥");
+        let (outcome, _) = adopt_center_key(&cache, &cfgk, &kid, &pub64, &sha, ISSUED);
+        assert_eq!(outcome, PinOutcome::Configured, "配置里已有就不必钉");
+        assert!(read_pin(&cache).is_none(), "配置优先时不该留下第二份真相");
+        assert!(
+            !std::path::Path::new(&pin_path(&cache)).exists(),
+            "pin 文件不应被创建"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_announcement_that_is_not_self_consistent_is_never_adopted() {
+        let dir = tmp_tag("selfcheck");
+        let cache = dir.join("satdir.json").to_string_lossy().to_string();
+        let (kid, pub64, sha) = corpus_key();
+        let empty = TrustKeys::default();
+
+        // 指纹对不上：公告这个字段本身可被中间人改写，自洽是采信的最低门槛。
+        let mut bad_sha = sha.clone();
+        bad_sha.pop();
+        bad_sha.push(if sha.ends_with('0') { '1' } else { '0' });
+        let (o, msg) = adopt_center_key(&cache, &empty, &kid, &pub64, &bad_sha, ISSUED);
+        assert_eq!(o, PinOutcome::Nothing, "指纹不符不能采信");
+        assert!(msg.contains("不符"), "要说明为什么，拿到的是：{msg}");
+
+        // 长度不对的「公钥」：收下了只会让后面每次验签都失败。
+        let short = URL_SAFE_NO_PAD.encode([9u8; 31]);
+        let (o2, msg2) = adopt_center_key(&cache, &empty, &kid, &short, "", ISSUED);
+        assert_eq!(o2, PinOutcome::Nothing, "31 字节不是 Ed25519 公钥");
+        assert!(msg2.contains("32"), "要报出期望长度，拿到的是：{msg2}");
+
+        assert!(read_pin(&cache).is_none(), "两次都没采信，就不该有 pin");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pin_and_config_coexist_and_config_is_never_shrunk() {
+        // 轮换窗口里配置并放两把、盘上还钉着旧的那把：三把都可用，谁都不被挤掉。
+        let old = CenterKeyPin {
+            kid: "old-kid".into(),
+            public_key_b64url: URL_SAFE_NO_PAD.encode([1u8; 32]),
+            sha256: String::new(),
+            adopted_at: ISSUED,
+        };
+        let cfgk = TrustKeys::parse(&format!("new-kid={}", URL_SAFE_NO_PAD.encode([2u8; 32])))
+            .expect("配置公钥");
+        let ring = cfgk.with_pinned(Some(&old));
+        let mut kids = ring.kids();
+        kids.sort();
+        assert_eq!(kids, vec!["new-kid".to_string(), "old-kid".to_string()]);
+        // 同一 kid 时配置赢（配置是显式意图）
+        let same = CenterKeyPin {
+            kid: "new-kid".into(),
+            public_key_b64url: URL_SAFE_NO_PAD.encode([3u8; 32]),
+            sha256: String::new(),
+            adopted_at: ISSUED,
+        };
+        let ring2 = cfgk.clone().with_pinned(Some(&same));
+        assert_eq!(
+            ring2.kids(),
+            vec!["new-kid".to_string()],
+            "同一 kid 不新增条目"
+        );
     }
 }

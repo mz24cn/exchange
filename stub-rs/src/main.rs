@@ -998,6 +998,36 @@ mod tests {
             prev = step;
         }
     }
+
+    /// 中心拒绝接入时把「为什么 + 改哪行」写在响应体里。桩必须把那句话带到日志，
+    /// 否则运维只看到 `503 Service Unavailable`，然后开始猜是不是证书或路径错了。
+    #[test]
+    fn a_rejected_handshake_carries_the_servers_explanation() {
+        use tokio_tungstenite::tungstenite::http::Response;
+        use tokio_tungstenite::tungstenite::Error as WsError;
+        let resp = Response::builder()
+            .status(503)
+            .body(Some(
+                b"direct tunnel is closed on this center (satnet.direct_tunnel_enabled=false); \
+                  pair via a satellite in the center-signed directory".to_vec(),
+            ))
+            .unwrap();
+        let msg = dial_error(WsError::Http(resp), "wss://x.ei.ac.cn/satnet/tunnel").to_string();
+        assert!(msg.contains("503"), "{msg}");
+        assert!(msg.contains("direct tunnel is closed"), "{msg}");
+        assert!(msg.contains("satnet/tunnel"), "{msg}");
+    }
+
+    /// 对端不给 body 时不许编造：仍然报清状态码，但不假装知道原因。
+    #[test]
+    fn a_rejected_handshake_with_no_body_only_names_the_status() {
+        use tokio_tungstenite::tungstenite::http::Response;
+        use tokio_tungstenite::tungstenite::Error as WsError;
+        let resp = Response::builder().status(403).body(None).unwrap();
+        let msg = dial_error(WsError::Http(resp), "wss://x.ei.ac.cn/satnet/tunnel").to_string();
+        assert!(msg.contains("403"), "{msg}");
+        assert!(!msg.contains("服务端说"), "{msg}");
+    }
 }
 
 /// provider 侧的目录策略（`--model-allow` / `--model-deny` / `--model-alias`）。
@@ -1029,6 +1059,12 @@ fn naming(cfg: &Config, e: &config::EngineSpec) -> modelname::Policy {
 struct DirSlot {
     cur: std::sync::RwLock<Option<satdir::Accepted>>,
     last_error: std::sync::Mutex<String>,
+    /// 验签用的公钥环：**配置白名单 + TOFU 钉住的那把**。
+    ///
+    /// 放在槽里而不是当参数传来传去，是因为它会在运行期变（第一次连上中心时并入一把），
+    /// 而读它的有三处：后台刷新、拨号前的自检、hello_ack 里并入新 key。
+    /// 运行期只会**并入**，撤销一把永远靠改配置。
+    trust: std::sync::RwLock<satdir::TrustKeys>,
 }
 
 fn unix_now() -> i64 {
@@ -1039,6 +1075,82 @@ fn unix_now() -> i64 {
 }
 
 impl DirSlot {
+    /// 起跑时的信任环 = 配置里写的 + 上次钉下来的（`<dir_cache>.key.json`）。
+    ///
+    /// 这两份并起来而不是「配置覆盖了钉住的」：配置是人的显式意图（撤销/轮换都靠它），
+    /// pin 是「本机已经认过谁」的事实。配置里出现同一 kid 时以配置为准（见 `with_pinned`）。
+    fn new(cfg: &Config) -> Self {
+        let base = match satdir::TrustKeys::parse_lenient(&cfg.dir_trust_keys) {
+            Ok(k) => k,
+            Err(e) => {
+                // resolve 已经解过一次；走到这里只会是运行期把配置改坏了。
+                // 报出来并按「只认钉住的那把」跑，比带着解不开的白名单「谁都连不上」好查。
+                eprintln!("[stubd] 目录信任公钥不可用，本次只认已钉住的那把：{e}");
+                satdir::TrustKeys::default()
+            }
+        };
+        let pinned = satdir::read_pin(&cfg.dir_cache);
+        let merged = base.with_pinned(pinned.as_ref());
+        if merged.is_empty() {
+            eprintln!(
+                "[stubd] 目录：本机还没有任何可信的中心公钥（配置为空、也没有 pin）——\n  \
+                 连上中心后按 hello_ack 里中心自报的公钥 TOFU 钉住，第一刷会验不过，属预期。"
+            );
+        } else {
+            eprintln!("[stubd] 目录验签公钥：{}", merged.kids().join(", "));
+        }
+        Self {
+            cur: std::sync::RwLock::new(None),
+            last_error: std::sync::Mutex::new(String::new()),
+            trust: std::sync::RwLock::new(merged),
+        }
+    }
+
+    fn keys(&self) -> satdir::TrustKeys {
+        self.trust.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 对端（中心）在**已认证的隧道**上自报签名公钥时并入。返回「信任环是否因此变大」——
+    /// 为真时必须立刻刷一次目录，否则这一轮还是一份名单都没有。
+    fn adopt_center_key(&self, cache: &str, kid: &str, pubkey: &str, sha: &str) -> bool {
+        let (outcome, msg) =
+            satdir::adopt_center_key(cache, &self.keys(), kid, pubkey, sha, unix_now());
+        match outcome {
+            satdir::PinOutcome::Adopted => {
+                eprintln!("[stubd] {msg}");
+                match satdir::decode_pubkey(pubkey) {
+                    Ok(raw) => {
+                        let mut w = self.trust.write().unwrap_or_else(|e| e.into_inner());
+                        // add 失败只可能是 kid 空/长度不对，而 adopt 已经校过：不静默，但也不崩
+                        if let Err(e) = w.add(kid, &raw) {
+                            eprintln!("[stubd] 目录公钥并入失败：{e}");
+                            return false;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[stubd] {e}");
+                        return false;
+                    }
+                }
+                true
+            }
+            // 配置里已有 / 钉过的就是这把：什么都不做
+            satdir::PinOutcome::Configured | satdir::PinOutcome::Already => false,
+            // 这条不能压掉：它意味着「要么此后所有名单都验不过，要么有人在中间换 key」。
+            // 运维会同时看见「拿不到名单」+ 这条冲突说明，处置办法写在消息里。
+            satdir::PinOutcome::Conflict { .. } => {
+                eprintln!("[stubd] 目录公钥冲突：\n  {msg}");
+                false
+            }
+            satdir::PinOutcome::Nothing => {
+                if !msg.is_empty() {
+                    eprintln!("[stubd] 目录公钥公告未采信：{msg}");
+                }
+                false
+            }
+        }
+    }
+
     fn snapshot(&self) -> Option<satdir::Accepted> {
         // 中毒（某个 panic 持有过写锁）不该让桩失去选路依据：把内容取回来继续判断。
         self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1075,6 +1187,11 @@ impl DirSlot {
         self.snapshot().map(|a| a.payload.epoch).unwrap_or(0)
     }
 
+    /// 内存里那份名单的路由指纹：下一轮判断「同 epoch 是不是续期」要用它。
+    fn fp(&self) -> Option<String> {
+        self.snapshot().map(|a| satdir::routing_fp(&a.payload))
+    }
+
     fn note_error(&self, e: &str) {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = e.to_string();
     }
@@ -1089,19 +1206,27 @@ impl DirSlot {
 
 /// 一轮刷新：先问中心，中心不可达再退到本地缓存（缓存同样必须验签 + 过 epoch/exp）。
 /// 失败时只可能**丢掉过期视图**，绝不会写入未验签的内容。
-async fn dir_refresh_once(
-    cfg: &Config,
-    keys: &satdir::TrustKeys,
-    slot: &DirSlot,
-) -> Result<satdir::Accepted, String> {
+async fn dir_refresh_once(cfg: &Config, slot: &DirSlot) -> Result<satdir::Accepted, String> {
     let now = unix_now();
+    // 信任环每轮现取：TOFU 钉住中心公钥之后（第一次连上中心的那一瞬间），
+    // 下一轮就用得上它，无需等重启。
+    let keys = slot.keys();
+    let keys = &keys;
     // epoch 水位取「磁盘」与「内存」的较大者：文件被回滚（或者换了台机器 copy 缓存）
     // 都不该让桩重新接受一份旧目录。
     let disk = satdir::load_epoch(&cfg.dir_cache);
-    let floor = satdir::DirState {
+    // 内存里那份比磁盘上的新时，水位和指纹都以内存为准（缓存文件可能被回滚过）。
+    let mem_newer = slot.epoch() > disk.accepted_epoch;
+    let mut floor = satdir::DirState {
         accepted_epoch: disk.accepted_epoch.max(slot.epoch()),
         accepted_at: 1,
+        fp: if mem_newer { slot.fp() } else { disk.fp.clone() },
     };
+    // 老版本升级上来的桩：水位文件里没有指纹那一行。从本地缓存补一份，
+    // 否则它永远接不进「同 epoch 的续期」，TTL 过完就没有名单可路由了。
+    if floor.accepted_epoch > 0 && floor.fp.is_none() {
+        floor.fp = satdir::cached_routing_fp(&cfg.dir_cache);
+    }
     match satdir::fetch(&cfg.dir_center_base, &cfg.link_secret).await {
         Ok(raw) => match satdir::accept(
             &raw,
@@ -1161,9 +1286,9 @@ async fn dir_refresh_once(
 }
 
 /// 后台刷新。`force` 用于「刚收到 drain，立刻要一份新名单」——不等下一个周期。
+/// 信任环从 `slot` 里现取：TOFU 钉住中心公钥后，第一刷就可能用得上。
 async fn dir_refresh_loop(
     cfg: Arc<Config>,
-    keys: Arc<satdir::TrustKeys>,
     slot: Arc<DirSlot>,
     mut force: mpsc::UnboundedReceiver<()>,
     consumer: Option<Arc<relay::Relay>>,
@@ -1173,13 +1298,22 @@ async fn dir_refresh_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let before = slot.epoch();
-        match dir_refresh_once(&cfg, &keys, &slot).await {
+        match dir_refresh_once(&cfg, &slot).await {
             Ok(a) => {
                 // 只在**换了名单**时大声说一次（每 10s 刷一屏没人看）。
                 // 这行必须存在：否则运维只能从「已接入 xx」猜桩到底是照中心签的
                 // 名单拨号，还是退回 center_url 死连一台。
                 if before != a.payload.epoch {
                     log_dir_view(&a);
+                } else if a.source == "center" {
+                    // 同 epoch = 中心把**同一份名单**重新签了一次（续期）。这行必须打：
+                    // 之前这里静默，于是「epoch 只在卫星增减时 bump」这类问题在现场的
+                    // 表现是「过一会儿没有可拨目标」，而日志里一个字都没有。
+                    println!(
+                        "[stubd] 目录续期：epoch {}（同一份名单重新签）可拨 {} 条，水位不变",
+                        a.payload.epoch,
+                        satdir::ranked(&a.payload).len()
+                    );
                 }
                 // 消费中继换候选：目录是**全集**语义，这一版没出现的卫星就是已被撤销，
                 // 中继那边也必须同时撤掉（留着旧候选 = 撤销链上最大的洞）。
@@ -1363,7 +1497,28 @@ async fn ws_dial(
     };
     tokio_tungstenite::client_async_with_config(req, stream, None)
         .await
-        .map_err(|e| anyhow::anyhow!("与隧道 {url} 完成 WS 握手失败: {e}"))
+        .map_err(|e| dial_error(e, url))
+}
+
+/// 握手被拒时，把对端**写在响应体里的解释**一起报出来。
+///
+/// 中心和卫星拒绝接入时，「为什么 + 下一步做什么」放在 body 里（401/403/503 都是），
+/// 状态码本身不说明任何事。只打状态码的日志会把人送去翻文档，看到 body 就知道改哪行配置。
+/// 0.1.15 起因：中心把 direct 隧道关成 503，桩只报 `503 Service Unavailable`，
+/// 运维对着日志猜了半天。
+fn dial_error(e: tokio_tungstenite::tungstenite::Error, url: &str) -> anyhow::Error {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    if let WsError::Http(resp) = &e {
+        let body = String::from_utf8_lossy(resp.body().as_deref().unwrap_or(&[]));
+        let body: String = body.trim().chars().take(500).collect();
+        if !body.is_empty() {
+            return anyhow::anyhow!(
+                "与隧道 {url} 完成 WS 握手失败: {} — 服务端说：{body}",
+                resp.status()
+            );
+        }
+    }
+    anyhow::anyhow!("与隧道 {url} 完成 WS 握手失败: {e}")
 }
 
 /// 打一份已验签目录的选路视图。卫星地址不是秘密（它就是给别人连的），
@@ -1535,7 +1690,11 @@ async fn main() -> Result<()> {
             } else {
                 "已读到（值不外泄）"
             },
-            if cfg.relay_fallback_engine { "auto" } else { "off" },
+            if cfg.relay_fallback_engine {
+                "auto"
+            } else {
+                "off"
+            },
             cfg.relay_timeout_ms
         );
         return Ok(());
@@ -1583,11 +1742,28 @@ async fn main() -> Result<()> {
             cfg.dir_enabled, cfg.dir_cache, cfg.dir_stale_grace_secs, cfg.dir_refresh_secs
         );
         if !cfg.dir_enabled {
-            println!("（没配 dir_trust_keys：桩不看任何名单，只连 center_url）");
+            println!("（dir_cache=\"\"：桩不看任何名单，只连 center_url）");
             return Ok(());
         }
-        let keys = satdir::TrustKeys::parse(&cfg.dir_trust_keys)?;
+        // 自检用的是**运行期同一份信任环**：配置 + 已钉住的中心公钥。
+        // 只报配置里那几把的话，「配置为空但已经钉过 key、目录正常在用」这种健康状态
+        // 会被读成「没配 key = 目录没启用」，白查一轮。
+        let cfg_keys = satdir::TrustKeys::parse_lenient(&cfg.dir_trust_keys)?;
+        let pin = satdir::read_pin(&cfg.dir_cache);
+        let keys = cfg_keys.with_pinned(pin.as_ref());
         println!("dir_trust_kids={:?}", keys.kids());
+        match &pin {
+            Some(p) => println!(
+                "dir_center_key=pin kid={} sha256={} adopted_at={} ({})",
+                p.kid,
+                p.sha256,
+                p.adopted_at,
+                satdir::pin_path(&cfg.dir_cache)
+            ),
+            None => {
+                println!("dir_center_key=未钉住（连上中心后按 hello_ack 自报的公钥 TOFU 钉住）")
+            }
+        }
         let floor = satdir::load_epoch(&cfg.dir_cache);
         println!(
             "dir_epoch_floor={} (水位文件 {})",
@@ -1771,32 +1947,25 @@ async fn main() -> Result<()> {
     };
 
     // ---- 中心签名目录：后台刷新 ----
-    // 起不来不影响启动：那时选路列表只有 center_url，行为与 0.1.10 一字不差。
-    let dir_slot = Arc::new(DirSlot::default());
+    // 信任环 = 配置 + pin（DirSlot::new 里合并）。起不来不影响启动：那时选路列表
+    // 只有 center_url，桩照旧连中心建档，只是不会自己换卫星。
+    let dir_slot = Arc::new(DirSlot::new(&cfg));
     let (dir_force_tx, dir_force_rx) = mpsc::unbounded_channel::<()>();
-    let dir_keys: Option<Arc<satdir::TrustKeys>> = if cfg.dir_enabled {
-        match satdir::TrustKeys::parse(&cfg.dir_trust_keys) {
-            Ok(k) => Some(Arc::new(k)),
-            Err(e) => {
-                // resolve 已经解析过一次；走到这里只会是运行期把配置改坏了。
-                // 报出来并按「不消费目录」跑，比带着解不开的白名单「谁都连不上」好查。
-                eprintln!("[stubd] 目录信任公钥不可用，本次不消费目录：{e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(keys) = dir_keys {
+    if cfg.dir_enabled {
         let cfg2 = Arc::new(cfg.clone());
         let slot2 = dir_slot.clone();
         let consumer_for_dir = consumer.clone();
         tokio::spawn(async move {
-            dir_refresh_loop(cfg2, keys, slot2, dir_force_rx, consumer_for_dir).await;
+            dir_refresh_loop(cfg2, slot2, dir_force_rx, consumer_for_dir).await;
         });
         eprintln!(
             "[stubd] 目录：中心={} 缓存={} 刷新={}s 过期宽限={}s（只按验签通过的名单连节点）",
             cfg.dir_center_base, cfg.dir_cache, cfg.dir_refresh_secs, cfg.dir_stale_grace_secs
+        );
+    } else {
+        eprintln!(
+            "[stubd] 目录：未启用（dir_cache=\"\"）：选路只有 center_url，\n  \
+             中心关掉直通后这台桩不会有推理通路，除非有人把它直连的卫星地址写死在配置里。"
         );
     }
 
@@ -2154,6 +2323,35 @@ async fn run_tunnel(
                                         f.sat_id.clone().unwrap_or_else(|| "-".to_string()),
                                         peer_epoch
                                     );
+                                    // 中心把「谁给它的内容签名」也一并说了（tunnel.go 的 SigningKeyAnnounce）。
+                                    // 桩以前必须有 `dir_trust_keys` 才能消费目录，而那串 kid=公钥没有任何
+                                    // 安装脚本会写、运维也没处抄，于是目录形同虚设、桩只能走已废弃的直通链路 A。
+                                    // 这条连接已经用 link_secret 认过身份，公钥又是公开材料 —— 在这里第一次
+                                    // 看见并钉住（TOFU），此后每次比对；换了 key 就大声报错停下。
+                                    if cfg.dir_enabled {
+                                        if let (Some(kid), Some(pubkey)) =
+                                            (f.dir_kid.as_deref(), f.dir_pubkey_b64url.as_deref())
+                                        {
+                                            if dir.adopt_center_key(
+                                                &cfg.dir_cache,
+                                                kid,
+                                                pubkey,
+                                                f.dir_fingerprint_sha256.as_deref().unwrap_or_default(),
+                                            ) {
+                                                // 刚钉上一把新 key = 第一份名单终于可能验得过，别等下一个周期。
+                                                let _ = force.send(());
+                                            }
+                                        }
+                                    }
+                                    // 直通已关：这条隧道只做建档与可见性。不关掉连接，但要说清楚，
+                                    // 否则运维只看到「连上了却没活」，只能猜。
+                                    if f.direct_tunnel_off == Some(true) {
+                                        eprintln!(
+                                            "[stubd] {label} 明确告知：该中心已关闭中心直通（satnet.direct_tunnel_enabled=false），\n  \
+                                             这条隧道只做建档/可见性，推理不会走这里。要让这台桩有活，\n  \
+                                             把它要连的卫星放进中心签名目录（桩会按目录拨卫星）。"
+                                        );
+                                    }
                                     // 对端那份目录比我新：我这侧可能漏掉了刚被撤销的卫星，立刻刷一次。
                                     if peer_epoch > dir.epoch() {
                                         let _ = force.send(());
