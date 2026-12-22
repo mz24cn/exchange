@@ -284,13 +284,15 @@ jobs:
           path: stub-rs/dist/*/
           if-no-files-found: error
 
-  # macOS 的排队问题只能靠「多试一个池子」对冲：macos-latest 排不上的时候，
-  # macos-14 往往是另一条队。两个 job 出的是同一批包名，release 按文件名去重
-  # （主 job 优先），谁先落地用谁的。alt 失败不牵连任何人。
+  # macOS 那条队会被「排 15 分钟然后 cancel」（run 67/69/73 实测：job 连 Set up job
+  # 都没有，runner=None）。这里再要一张 macos-latest 的排队票：同一 attempt 里两次
+  # 机会，谁先落地用谁的，两张都落地就按文件名去重取主 job 那份。
+  # （试过 macos-14 做另一条队：这个标签已经servable不了 —— runner=None、1 秒 cancel、
+  #   零 steps。别再用退役的镜像名。）
   macos_alt:
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    runs-on: macos-14
+    runs-on: macos-latest
     continue-on-error: true
     permissions:
       contents: write
