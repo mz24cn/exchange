@@ -999,6 +999,29 @@ mod tests {
         }
     }
 
+    /// 中心明确关闭直连时不许按「网络抖动」退避：那样的中心不会 30 秒后就好，
+    /// 而每台桩都会把日志刷成一堵 503 墙，盖掉真正那一行（已接入哪个卫星）。
+    #[test]
+    fn a_closed_center_is_not_retried_like_a_flaky_link() {
+        let why = "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 503 Service Unavailable \
+                   — 服务端说：{\"error\":{\"code\":\"direct_tunnel_disabled\"}}";
+        let (back, closed) = longer_backoff_if_center_closed(why, 8);
+        assert!(closed, "{why}");
+        assert_eq!(back, 900, "策略性关闭按 15 分钟再探一次");
+    }
+
+    /// 只认那个标记。普通的 502/503（反代挂了、中心正在重启）真会 30 秒后恢复，
+    /// 把它也压到 15 分钟会让一台本可以复连的桩长时间不连。
+    #[test]
+    fn an_ordinary_gateway_error_still_backs_off_like_a_flaky_link() {
+        let (back, closed) = longer_backoff_if_center_closed(
+            "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 502 Bad Gateway",
+            8,
+        );
+        assert!(!closed, "没有标记就不许自作主张");
+        assert_eq!(back, 8);
+    }
+
     /// 中心拒绝接入时把「为什么 + 改哪行」写在响应体里。桩必须把那句话带到日志，
     /// 否则运维只看到 `503 Service Unavailable`，然后开始猜是不是证书或路径错了。
     #[test]
@@ -1094,7 +1117,10 @@ impl DirSlot {
         if merged.is_empty() {
             eprintln!(
                 "[stubd] 目录：本机还没有任何可信的中心公钥（配置为空、也没有 pin）——\n  \
-                 连上中心后按 hello_ack 里中心自报的公钥 TOFU 钉住，第一刷会验不过，属预期。"
+                 会先向中心 {}/satnet/directory/keys 取一次并 TOFU 钉住；拨通卫星后卫星也会\n  \
+                 在 hello_ack 里公告同一把（两条通道给同一串字节才算数）。想跳过这一等就把\n  \
+                 中心的 kid=base64url 公钥写进 dir_trust_keys；要彻底关掉目录就写 dir_cache = \"\"。",
+                cfg.dir_center_base.trim_end_matches('/')
             );
         } else {
             eprintln!("[stubd] 目录验签公钥：{}", merged.kids().join(", "));
@@ -1210,7 +1236,35 @@ async fn dir_refresh_once(cfg: &Config, slot: &DirSlot) -> Result<satdir::Accept
     let now = unix_now();
     // 信任环每轮现取：TOFU 钉住中心公钥之后（第一次连上中心的那一瞬间），
     // 下一轮就用得上它，无需等重启。
-    let keys = slot.keys();
+    let mut keys = slot.keys();
+    // 一台「配置没写 + 本机没钉过」的新桩：中心 direct 已关，原本唯一的学 key 路径
+    // （中心握手里的 hello_ack）不存在了；而拨卫星要先有一份验签通过的目录，验目录
+    // 又需要这把 key —— 环闭死，新桩永远起不来。这里开一个口：向中心要公钥，
+    // 走的是与取目录同一条 TLS，返回的只有公开材料。
+    //
+    // **只在本机一把可信 key 都没有时才走这条路**：已经有 pin 的情况下再接受
+    // 「另一条通道送来的 key」，等于把「换 key」变成日常可发生的事。
+    if keys.is_empty() {
+        match satdir::fetch_keys(&cfg.dir_center_base, &cfg.link_secret).await {
+            Ok(list) => {
+                for k in list {
+                    if slot.adopt_center_key(
+                        &cfg.dir_cache,
+                        &k.kid,
+                        &k.pubkey_b64url,
+                        &k.fingerprint_sha256,
+                    ) {
+                        break; // 钉住一把就够：下一轮验签立刻用得上
+                    }
+                }
+            }
+            Err(e) => {
+                // 取不到不许静默：这是新桩起不来的第一现场，日志必须说清是哪一步。
+                slot.note_error(&format!("引导取中心公钥失败：{e}"));
+            }
+        }
+        keys = slot.keys();
+    }
     let keys = &keys;
     // epoch 水位取「磁盘」与「内存」的较大者：文件被回滚（或者换了台机器 copy 缓存）
     // 都不该让桩重新接受一份旧目录。
@@ -2069,11 +2123,23 @@ async fn main() -> Result<()> {
                 } else {
                     eprintln!("[stubd] 隧道 {} 失败：{}", end.label, end.why);
                     let back = backoff_for(&mut retry_at, &end.label);
-                    eprintln!(
-                        "[stubd] {}{back}s 后重试 {}",
-                        label_wait_note(&end.label),
-                        end.label
-                    );
+                    let (back, closed) = longer_backoff_if_center_closed(&end.why, back);
+                    if closed {
+                        // 「明确关闭」不是抖动：中心不会 30 秒后就好。按抖动退避会把日志
+                        // 刷成一堵 503 墙，反而盖掉真正的那一行（推理走目录里的卫星）。
+                        retry_at.insert(
+                            end.label.clone(),
+                            Instant::now() + std::time::Duration::from_secs(back),
+                        );
+                        eprintln!(
+                            "[stubd] {}{back}s 后再探一次 {}：该中心已明确关闭中心直连，这不是网络故障；\n  \
+                             推理走目录里的卫星，这条只是兜底探测。",
+                            label_wait_note(&end.label),
+                            end.label
+                        );
+                    } else {
+                        eprintln!("[stubd] {}{back}s 后重试 {}", label_wait_note(&end.label), end.label);
+                    }
                 }
             }
             Some(label) = drain_rx.recv() => {
@@ -2174,6 +2240,20 @@ fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
         now + std::time::Duration::from_secs(step),
     );
     step
+}
+
+/// 「中心明确关闭」不是抖动：那样的中心不会 30 秒后就好。返回 (退避秒数, 是否明确关闭)。
+///
+/// 中心在握手阶段用 `direct_tunnel_disabled` 说清是策略决定。这时按 15 分钟再探一次就够：
+/// 否则每台关闭了直连的桩都会把日志刷成一堵 503 墙，把真正有用的那一行（已接入哪个卫星）
+/// 盖掉。注意只认这个标记 —— 普通的 503（nginx 挂了、反代重启）仍按抖动退避，
+/// 那类是真会 30 秒后恢复的。
+fn longer_backoff_if_center_closed(why: &str, normal: u64) -> (u64, bool) {
+    if why.contains("direct_tunnel_disabled") {
+        (900, true)
+    } else {
+        (normal, false)
+    }
 }
 
 /// 一条隧道结束的事实：`ok=true` 表示对端礼貌关闭（含排空跑完），否则是故障。

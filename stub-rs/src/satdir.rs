@@ -774,6 +774,79 @@ pub async fn fetch(center_base: &str, link_secret: &str) -> Result<String> {
     Ok(text)
 }
 
+/// 中心公告的一把目录签名公钥（字段名与中心 `DirKeyInfo`、卫星 `HelloAckOut` 一致）。
+#[derive(Debug, Clone)]
+pub struct AnnouncedKey {
+    pub kid: String,
+    pub pubkey_b64url: String,
+    pub fingerprint_sha256: String,
+}
+
+/// 中心 REST 取「目录签名公钥」（satdirkeys/1）。
+///
+/// **用途只有一个：引导** —— 本机一张可信 key 都没有（配置为空、也没有 pin）时。
+/// 为什么需要这一步：中心把 direct 隧道接入关掉之后，桩原本唯一的学 key 路径是
+/// 「连上中心、在 hello_ack 里第一次看见公钥」。可拨卫星得先有一份验签通过的目录，
+/// 验目录又需要这把 key —— 于是环闭死了。现场表现：新桩一边刷「kid 不在信任白名单里」，
+/// 一边对中心吃 503，永远起不来（本机实测过）。
+///
+/// 信任边界不变：仍然 TOFU 钉住第一次见到的那把，之后换 key 必须显式配置，
+/// 否则任何一条中间路径都会变成「换 key 也可发生」。
+pub async fn fetch_keys(center_base: &str, link_secret: &str) -> Result<Vec<AnnouncedKey>> {
+    let mut resp = crate::httpclient::get(center_base, "/satnet/directory/keys", link_secret).await?;
+    let text = resp.body.read_all_text().await?;
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(anyhow!(
+            "取目录签名公钥失败：HTTP {}{}",
+            resp.status,
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!(" body={}", truncate(&text))
+            }
+        ));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| anyhow!("目录公钥响应不是 JSON：{e}"))?;
+    parse_keys(&v)
+}
+
+/// 单独拆出来是为了可测：这条响应是**引导入口**，解析错了会让一台新桩永远起不来，
+/// 而那台机器的日志里只有一串「不在白名单」。
+pub fn parse_keys(v: &serde_json::Value) -> Result<Vec<AnnouncedKey>> {
+    let arr = v
+        .get("keys")
+        .and_then(|k| k.as_array())
+        .ok_or_else(|| anyhow!("响应里没有 keys 数组（中心版本太老？期望 satdirkeys/1）"))?;
+    let mut out: Vec<AnnouncedKey> = Vec::new();
+    for k in arr {
+        let kid = k.get("kid").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let pubk = k
+            .get("pubkey_b64url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        let fp = k
+            .get("fingerprint_sha256")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if kid.is_empty() || pubk.is_empty() {
+            // 半条记录不许凑数：kid 空 = 钉不住，pubkey 空 = 验不了。
+            continue;
+        }
+        out.push(AnnouncedKey {
+            kid: kid.to_string(),
+            pubkey_b64url: pubk.to_string(),
+            fingerprint_sha256: fp.to_string(),
+        });
+    }
+    if out.is_empty() {
+        return Err(anyhow!("响应里没有一把可用的 key（kid/公钥都得有）"));
+    }
+    Ok(out)
+}
+
 fn truncate(s: &str) -> String {
     const MAX: usize = 200;
     if s.len() <= MAX {
@@ -920,6 +993,39 @@ pub fn accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 引导入口（satdirkeys/1）的解析：半条记录不许凑数。
+    /// kid 空 = 钉不住，公钥空 = 验不了；凑进去的结果是一台新桩永远起不来，
+    /// 而日志里只有一句「不在白名单」。
+    #[test]
+    fn bootstrap_key_envelope_skips_half_records_and_keeps_the_good_one() {
+        let v = serde_json::json!({
+            "protocol": "satdirkeys/1",
+            "keys": [
+                {"kid": "", "pubkey_b64url": "AAA", "fingerprint_sha256": ""},
+                {"kid": "satdir-cn-2026a",
+                 "pubkey_b64url": "bUB9zKLm5kbCsMeaR3_tHOsJqAjFlrqnbBtqV-oOOwU",
+                 "fingerprint_sha256": "81d8db190fba2a24"},
+                {"kid": "no-pubkey", "pubkey_b64url": "   "}
+            ]
+        });
+        let got = parse_keys(&v).expect("应当留下一把完整的");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kid, "satdir-cn-2026a");
+        assert_eq!(got[0].fingerprint_sha256, "81d8db190fba2a24");
+    }
+
+    /// 中心太老、或返回一把都没有：必须是错误，不许「什么都不做然后继续被白名单拒」。
+    /// 那种静默是新桩起不来时最难归因的一种现场。
+    #[test]
+    fn bootstrap_key_envelope_without_usable_keys_is_an_error() {
+        let missing = serde_json::json!({"protocol": "satdirkeys/1"});
+        assert!(parse_keys(&missing).is_err());
+        let empty = serde_json::json!({"keys": []});
+        assert!(parse_keys(&empty).is_err());
+        let half = serde_json::json!({"keys": [{"kid": "k", "pubkey_b64url": ""}]});
+        assert!(parse_keys(&half).is_err());
+    }
 
     fn entry(id: &str, ep: &str, w: i64) -> SatelliteEntry {
         SatelliteEntry {
