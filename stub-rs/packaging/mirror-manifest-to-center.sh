@@ -40,7 +40,10 @@ if [ "${STUB_SKIP_VERIFY:-0}" != "1" ]; then
   mver=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['version'])" "$MANIFEST")
   vdist="$ROOT/dist/$mver"
   if [ ! -f "$vdist/SHA256SUMS.txt" ]; then
-    localv=$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1)
+    # 读的是「本地是否有一次构建遗留」——不存在是常态（从 GitHub release 发布时根本没有
+    # 本地 dist/）。但脚本开头是 set -euo pipefail：ls 失败会让整条管道非零，赋值随之非零，
+    # 于是脚本在毫无输出的情况下退出（本机实测：只剩一句 localv= 的 trace）。必须显式兜住。
+    localv=$(cat "$ROOT/dist/VERSION" 2>/dev/null || ls "$ROOT/dist" 2>/dev/null | sort -V | tail -1 || true)
     if [ -n "${localv:-}" ] && [ "$localv" != "$mver" ]; then
       echo "  ..   本地 dist/$localv 与清单版本 $mver 不一致：那是一次本地构建的遗留，不参与体检"
     fi
