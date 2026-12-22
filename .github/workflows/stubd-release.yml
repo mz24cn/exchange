@@ -3,8 +3,22 @@ name: stubd 出包
 # 为什么分两个 job：Mach-O 只能在 macOS 上链接。Linux 上不仅 GNU ld 出不了 Mach-O，
 # 连免费且支持 Mach-O 的 ld.lld 也只缺 Apple SDK 的 libSystem 链接 stub —— 那半截是
 # Apple 专有、不可自由再分发，所以 mac 的包必须由 macos runner 出，不是交叉工具链问题。
+# 发布策略（2026-12-23 改，起因是首页停在 0.1.14）：
+#   tag push            —— 照旧：建/补这个 tag 的 Release。
+#   branch/schedule/    —— 只有同时满足三条才构建并发版：①Cargo.toml 的版本已有 tag；
+#     dispatch              ②那个 tag 的 Release 资产不足 6 个；③stub-rs/ 自该 tag 起没再改过。
+#                         三条同时成立才动，是为了堵住「把新代码挂到旧 tag 名下」。
+#   为什么要补发：实测 run 67/69，tag 触发的 macos job 在队列里 15 分钟没被调度、
+#   被 GitHub cancel（同一时段 main 上的 macos job 3 分钟跑完）；老写法
+#   needs: [linux, macos] 于是把已经编好的 Linux/Windows 一起 skip —— 一个包都没发出去。
 on:
   workflow_dispatch:
+  schedule:
+    # 自愈重试。实测 run 67/69：tag 触发的 macos job 在队列里 15 分钟没被调度、
+    # 被系统 cancel（同一时间在 main 上的 macos job 3 分钟就跑完了）——那是 runner
+    # 队列问题，不是配置问题。半小时内再试一次，直到 Release 补齐；
+    # 没有待发版时 plan 会把所有 job 关掉，所以空转很便宜。
+    - cron: '*/30 * * * *'
   push:
     branches: ["main"]
     tags: ["v*"]
@@ -16,11 +30,79 @@ permissions:
   contents: read
 
 concurrency:
-  group: stubd-release-${{ github.ref }}
-  cancel-in-progress: true
+  # 共用一个 group（不按 ref 分）：`git push --follow-tags` 会同时产生 main 和 tag
+  # 两个 run（实测 66/67、68/69 就是成对出现的），它们抢同一台 macOS runner——
+  # 抢输的那个在队列里等 15 分钟被 GitHub cancel。串行之后，后到的 run 由 plan
+  # 判「资产已齐」直接跳过，既不再抢 runner 也不白烧。
+  group: stubd-release
+  cancel-in-progress: false
 
 jobs:
+  # plan 决定「这次要不要构建、要不要发版」。它存在的全部理由：macOS runner 会被
+  # 队列 cancel，所以要让 CI 自己定时补发；但没有待发版时不能白烧 runner。
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.p.outputs.build }}
+      tag: ${{ steps.p.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 要读 tag 和 tag 处的源码；默认浅克隆里没有 tag。
+          fetch-depth: 0
+
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' stub-rs/Cargo.toml | head -n1)"
+          CAND="v${VERSION}"
+          echo "Cargo.toml=${VERSION} event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF_NAME}(${GITHUB_REF_TYPE:-?})"
+
+          # tag push：照旧，就是要发这个 tag。
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 其它事件（branch push / schedule / dispatch）：只有「tag 已存在、而它的
+          # Release 资产不齐」才值得跑一次去补发。
+          if ! git rev-parse -q --verify "refs/tags/${CAND}" >/dev/null; then
+            echo "没有 tag ${CAND}：branch push 只做构建预检，不发版"
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then echo "build=true" >> "$GITHUB_OUTPUT"
+            else echo "build=false" >> "$GITHUB_OUTPUT"; fi
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 用 HEAD 的产物去发这个 tag，前提是 stub-rs/ 自该 tag 起没再改过；
+          # 否则发出去的是「新代码挂在旧 tag 名下」。
+          if ! git diff --quiet "$CAND" HEAD -- stub-rs/; then
+            echo "stub-rs/ 自 ${CAND} 起又有改动：不补发（请把版本 bump 到新 tag）"
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 只取第一行并兜底：gh 在 release 不存在时会报错退出，别把
+          # 报错文本或多行输出喂进整数比较（那样 [ -ge ] 直接炸）。
+          n=$(gh release view "$CAND" --repo "$GITHUB_REPOSITORY" --json assets \
+                -q '.assets | length' 2>/dev/null | head -n1)
+          case "$n" in (''|*[!0-9]*) n=0;; esac
+          echo "release ${CAND} 现有资产 $n"
+          if [ "${n:-0}" -ge 6 ]; then
+            echo "资产已齐（5 平台包 + SHA256SUMS）：不重跑"
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "待发版 ${CAND}（资产 $n/6）"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${CAND}" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     # issues: write 是给「失败时把日志开成 issue」那步用的；step 级 permissions 不合法。
     # contents: write 是给 ci-diag.sh 用的：日志推到 ci-diagnostics-<job> 分支（见下面的步骤注释）。
@@ -132,6 +214,8 @@ jobs:
           if-no-files-found: error
 
   macos:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     # macos-latest 现在是 arm64 runner：本机出 arm64，同一份 SDK 顺手交叉出 x86_64。
     runs-on: macos-latest
     # 同 linux：contents: write 只为了把失败日志推到 ci-diagnostics-macos 分支。
@@ -198,8 +282,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [linux, macos]
-    if: startsWith(github.ref, 'refs/tags/')
+    # needs 里保留 macos（要读它的 result），但 if 不再要求它成功：实测 run 67/69 的
+    # macos 是被队列 cancel 的，老写法 needs:[linux,macos] 会把已经出好的
+    # Linux/Windows 包一起 skip 掉——半个包都发不出去。
+    needs: [plan, linux, macos]
+    if: always() && needs.plan.outputs.tag != '' && needs.linux.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -209,6 +296,23 @@ jobs:
       # 报 "failed to run git: fatal: not a git repository"（诊断分支里抓到的原话）。
       # 顺手加 --repo，让这一步不依赖工作目录里有没有 .git。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 复核这批产物确实属于这个 tag
+        # 「补发」的产物来自 main 而不是 tag commit。stub-rs/ 若在 tag 之后又前进过，
+        # 字节就不属于这个 tag —— 宁可不发，也绝不能把新代码挂到旧 tag 名下。
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "tag ${TAG} 不在仓库里"; exit 1
+          fi
+          if ! git diff --quiet "$TAG" HEAD -- stub-rs/; then
+            echo "stub-rs/ 自 ${TAG} 起已改动：这批产物不属于 ${TAG}，拒绝补发"
+            git log --oneline "$TAG"..HEAD -- stub-rs/ | head -10
+            exit 1
+          fi
+          echo "stub-rs/ 自 ${TAG} 起未变，产物与 tag 对得上"
 
       - uses: actions/download-artifact@v4
         with:
@@ -287,7 +391,9 @@ jobs:
             || { echo "gh release edit 失败" >&2; cat /tmp/gh.err >&2; exit 1; }
           echo "发布完成：$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].name" | tr '\n' ' ')"
         env:
-          TAG: ${{ github.ref_name }}
+          # tag 由 plan 给：branch/schedule 补发时 github.ref_name 是 main，用它会把
+          # 发布挂到不存在的 tag 上。
+          TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
 
       - name: 诊断（失败细节推到 ci-diagnostics 分支：本地 git fetch 就能看到）
