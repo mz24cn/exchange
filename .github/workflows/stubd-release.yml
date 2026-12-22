@@ -291,6 +291,12 @@ jobs:
     needs: [plan, linux, macos]
     if: always() && needs.plan.outputs.tag != '' && needs.linux.result == 'success'
     runs-on: ubuntu-latest
+    # tag 名要被多个 step 用（复核产物、汇总上传），所以放 job 级。
+    # 之前只写在「汇总上传」的 env: 里，复核那一步读到空的 $TAG，
+    # git rev-parse refs/tags/ 直接失败 —— run 71 就是这么挂的。
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     permissions:
       contents: write
       issues: write
@@ -362,30 +368,39 @@ jobs:
 
           # 发布说明写在这一步里：notes 必须来自当前实际待上传的文件，不能留一份手工维护的清单
           # （上一轮就因为这个，release 页里的文件名与真实资产对不上）。
-          {
-            echo "## 包名里的架构是 \`x86_64\` / \`arm64\`"
-            echo
-            echo "（以前写 \`amd64\`，和 \`arm64\` 只差两个字母，下载时容易挑错。）"
-            echo
-            echo "| 平台 | 包 | 说明 |"
-            echo "|---|---|---|"
-            echo "| Linux x86_64 | \`stubd-${VER}-linux-x86_64.tar.gz\` | musl 全静态，无需匹配发行版 glibc |"
-            echo "| Linux arm64 | \`stubd-${VER}-linux-arm64.tar.gz\` | 同上（CentOS/Ubuntu/Debian/Alpine 都用它） |"
-            echo "| Windows x86_64 | \`stubd-${VER}-windows-x86_64.zip\` | 计划任务常驻，\`install-service.ps1\` |"
-            echo "| macOS arm64 | \`stubd-${VER}-macos-arm64.tar.gz\` | launchd；**ad-hoc 签名** |"
-            echo "| macOS x86_64 | \`stubd-${VER}-macos-x86_64.tar.gz\` | 同上 |"
-            echo
-            echo "Linux 安装：解包后 \\`sudo ./install.sh --system --secret <节点令牌> --account <中心用户名>\\`，"
-            echo "一条命令装好二进制 + 服务用户 + 配置(0640) + systemd 单元并 enable/start；卸载加 \`--uninstall\`（保留配置与本地账本）。"
-            echo
-            echo "--center 可省：包里烘的出厂默认中心是 \\`wss://x.ei.ac.cn/satnet/tunnel\\`，自建中心才需要传。"
-            echo "节点令牌不是调模型用的那个 key，自己生成即可（中心首次见到自动建档）：\\`openssl rand -hex 16\\`。"
-            echo
-            echo "macOS 两个包是 **ad-hoc 签名**：本机执行没问题，但从浏览器下载会带 quarantine，"
-            echo "正式对外分发还需要 Developer ID 签名 + notarize。"
-            echo
-            echo "校验：\`sha256sum -c stubd-${VER}-SHA256SUMS.txt\`（本页已附）"
-          } > /tmp/notes.md
+          # notes 用带引号的 heredoc。原来是一串 echo "..."，里面写反引号包代码：
+          # shell 先把 \` 变成 `，剩下的反引号进入命令替换 —— 真去执行了
+          # openssl rand -hex 16（本地复现时报 "节点令牌: No such file or directory"
+          # 和 "rand: Use -help"，那一步从来没被 CI 跑到过）。带引号的 heredoc 不做任何
+          # 替换，版本占位 @VER@ 之后 sed 填。
+          cat > /tmp/notes.md <<'NOTES'
+          ## 包名里的架构是 `x86_64` / `arm64`
+
+          （以前写 `amd64`，和 `arm64` 只差两个字母，下载时容易挑错。）
+
+          | 平台 | 包 | 说明 |
+          |---|---|---|
+          | Linux x86_64 | `stubd-@VER@-linux-x86_64.tar.gz` | musl 全静态，无需匹配发行版 glibc |
+          | Linux arm64 | `stubd-@VER@-linux-arm64.tar.gz` | 同上（CentOS/Ubuntu/Debian/Alpine 都用它） |
+          | Windows x86_64 | `stubd-@VER@-windows-x86_64.zip` | 计划任务常驻，`install-service.ps1` |
+          | macOS arm64 | `stubd-@VER@-macos-arm64.tar.gz` | launchd；**ad-hoc 签名** |
+          | macOS x86_64 | `stubd-@VER@-macos-x86_64.tar.gz` | 同上 |
+
+          Linux 安装：解包后 `sudo ./install.sh --system --secret <节点令牌> --account <中心用户名>`，
+          一条命令装好二进制 + 服务用户 + 配置(0640) + systemd 单元并 enable/start；
+          卸载加 `--uninstall`（保留配置与本地账本）。
+
+          --center 可省：包里烘的出厂默认中心是 `wss://x.ei.ac.cn/satnet/tunnel`，自建中心才需要传。
+          节点令牌不是调模型用的那个 key，自己生成即可（中心首次见到自动建档）：`openssl rand -hex 16`。
+
+          桩不再直连中心：按**中心签名的卫星目录**去连卫星，卫星用**中心签名的名册**准入。
+
+          macOS 两个包是 **ad-hoc 签名**：本机执行没问题，但从浏览器下载会带 quarantine，
+          正式对外分发还需要 Developer ID 签名 + notarize。
+
+          校验：`sha256sum -c stubd-@VER@-SHA256SUMS.txt`（本页已附）
+          NOTES
+          sed -i "s/@VER@/${VER}/g" /tmp/notes.md
 
           gh release upload "$TAG" "${args[@]}" "$SUMS" --repo "$GITHUB_REPOSITORY" --clobber 2>>/tmp/gh.err \
             || { echo "gh release upload 失败" >&2; cat /tmp/gh.err >&2; rm -f "$SUMS"; exit 1; }
@@ -394,10 +409,7 @@ jobs:
             || { echo "gh release edit 失败" >&2; cat /tmp/gh.err >&2; exit 1; }
           echo "发布完成：$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q ".assets[].name" | tr '\n' ' ')"
         env:
-          # tag 由 plan 给：branch/schedule 补发时 github.ref_name 是 main，用它会把
-          # 发布挂到不存在的 tag 上。
-          TAG: ${{ needs.plan.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
+          # TAG / GH_TOKEN 见 job 级。
 
       - name: 诊断（失败细节推到 ci-diagnostics 分支：本地 git fetch 就能看到）
         if: always()
