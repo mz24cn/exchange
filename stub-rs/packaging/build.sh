@@ -37,6 +37,13 @@ done
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 OUT="$ROOT/dist/$VERSION"
+# dist/VERSION 是「上一次本地造了哪一版」的记号，verify.sh / 发布脚本都拿它当默认值。
+# 只写 dist/<ver>/VERSION 而留下旧的 dist/VERSION，就会出这种事故：Cargo.toml 已经是
+# 0.1.18，dist/VERSION 还停在 0.1.16，publish-manifest-from-github.sh 于是去 GitHub 找
+# v0.1.16 的校验和（404），或者更糟——把上一版验过体检当这一版发出去。这里每次覆盖，
+# 记号就永远跟着真正构建的那一版走。
+printf '%s\n' "$VERSION" > "$ROOT/dist/VERSION"
+
 # 暂存树放真实文件系统：仓库所在挂载点常忽略 chmod（目录一律 777），
 # 直接打包会产出「文档也带执行位」的包；dpkg-deb 还会因 DEBIAN 权限 777 直接报错。
 STAGE="$(mktemp -d /tmp/stubd-stage.XXXX)"

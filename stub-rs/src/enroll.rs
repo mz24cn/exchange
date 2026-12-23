@@ -36,6 +36,16 @@ pub struct EnrollReply {
 /// 失败时把中心的判定字段逐条摊开打出来：登记只发生一次，运维不会去翻日志格式，
 /// 「中心到底为什么不肯认这台机器」必须当场可读。
 pub async fn enroll(cfg: &Config) -> anyhow::Result<()> {
+    // 先看标记再看凭据：装机成功后 setup_key 已被抹掉，此时 `--enroll` 若直接抱怨
+    // 「登记需要 setup-key」，运维会以为登记坏了、去 web 上再造一枚 key 重烧一遍。
+    if already_enrolled(&cfg.link_secret) {
+        eprintln!(
+            "[stubd] 本机已登记过（标记 {}），--enroll 不再打中心。\n  \
+             换一台机器 = 换 link_secret；确认要重登记就删掉那个标记文件。",
+            marker_path().display()
+        );
+        return Ok(());
+    }
     let r = enroll_reply(cfg).await?;
     // 手工 `--enroll` 也要落标记：否则这台机器每次开机都会再登一遍（中心只会回「已存在」，
     // 但「已经登过」这件事在桩这边应该看得见、查得到）。
@@ -64,7 +74,7 @@ async fn enroll_reply(cfg: &Config) -> anyhow::Result<EnrollReply> {
         "[stubd] 登记到中心：POST {base}{ENROLL_PATH}（setup-key 来源 {}）",
         cfg.setup_key_source
     );
-    let reply = send_enroll(&base, &cfg.link_secret, setup_key).await?;
+    let reply = send_enroll(&base, &enroll_body(cfg, setup_key)).await?;
     match reply.status.as_str() {
         "created" | "reused" | "exists" => {}
         other => {
@@ -192,14 +202,47 @@ fn already_enrolled_in(dir: &std::path::Path, link_secret: &str) -> bool {
 
 /// 发一次登记请求并解析中心回复。抽成独立函数只为了能被测：中心那条路由的字段名
 /// （setup_key / link_secret / status / owner / reason）写错了，编译器和 Go 那边都不会发现。
+///
+/// 登记请求带的不只是两枚凭据：中心那条路由本来就收 name/engine/device/vram…
+/// （与隧道 hello 同一批字段）。以前只发凭据，档案建出来是空壳——管理端要等这台机器
+/// 第一次拨通隧道才看得到它跑什么引擎、什么设备；登记当场就知道的东西没理由等。
+pub fn enroll_body(cfg: &Config, setup_key: &str) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "setup_key": setup_key,
+        "link_secret": cfg.link_secret.trim(),
+    });
+    // 只报**声明过**的字段：没写的留空，中心不会因此少建档案，但也不会替机器编事实。
+    if !cfg.name.trim().is_empty() {
+        body["name"] = serde_json::json!(cfg.name.trim());
+    }
+    if let Some(e) = cfg.engines.first() {
+        if !e.kind.trim().is_empty() && e.kind != "auto" {
+            body["engine"] = serde_json::json!(e.kind.trim());
+        }
+        if !e.base.trim().is_empty() {
+            body["engine_base_url"] = serde_json::json!(e.base.trim());
+        }
+        if !e.device.trim().is_empty() {
+            body["device"] = serde_json::json!(e.device.trim());
+        }
+        if e.vram_mb > 0 {
+            body["vram_mb"] = serde_json::json!(e.vram_mb);
+        }
+        if e.max_concurrency > 0 {
+            body["max_concurrency"] = serde_json::json!(e.max_concurrency);
+        }
+    }
+    body["stub_version"] = serde_json::json!(crate::version::release_tag());
+    body
+}
+
 pub async fn send_enroll(
     center_base: &str,
-    link_secret: &str,
-    setup_key: &str,
+    body: &serde_json::Value,
 ) -> anyhow::Result<EnrollReply> {
     // 凭据放在请求体里，不走 Authorization 头：中心那条路由读的就是 body.setup_key，
     // 顺手把用户 key 拼进 Authorization 头反而会把「中心到底看了哪一份」搞成两处。
-    let body = serde_json::json!({"setup_key": setup_key, "link_secret": link_secret});
+    let body = body.clone();
     let mut resp =
         match crate::httpclient::post_json(center_base, ENROLL_PATH, &body.to_string(), "").await {
             Ok(r) => r,
@@ -329,6 +372,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 登记请求带机器事实：中心那条路由本来就收 name/engine/device/vram…（与隧道 hello
+    /// 同一批字段）。只发凭据的话档案是空壳，管理端得等这台机器第一次拨通隧道才看得见
+    /// 它跑什么。反过来，引擎的 api_key **绝不能**出现在登记请求里。
+    #[test]
+    fn enroll_body_carries_machine_facts_but_no_engine_key() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            r#"link_secret = "24326f6ef501f297057a5026442720e7"
+name = "thinkbook-16p"
+
+[[engines]]
+kind = "openai"
+base = "http://127.0.0.1:8080/v1"
+api_key = "sk-SECRET-NEVER-LEAVES-HOME"
+device = "rtx4060"
+vram_mb = 8192
+max_concurrency = 2
+"#,
+        )
+        .expect("写临时配置");
+
+        let cli =
+            super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        let body = enroll_body(&cfg, "sk-web-KEY");
+
+        assert_eq!(body["setup_key"], "sk-web-KEY");
+        assert_eq!(body["link_secret"], "24326f6ef501f297057a5026442720e7");
+        assert_eq!(body["name"], "thinkbook-16p");
+        assert_eq!(body["engine"], "openai");
+        assert_eq!(body["engine_base_url"], "http://127.0.0.1:8080/v1");
+        assert_eq!(body["device"], "rtx4060");
+        assert_eq!(body["vram_mb"], 8192);
+        assert_eq!(body["max_concurrency"], 2);
+        assert!(
+            body["stub_version"].is_string(),
+            "登记就该带上桩版本：{body}"
+        );
+        let raw = body.to_string();
+        assert!(
+            !raw.contains("sk-SECRET-NEVER-LEAVES-HOME"),
+            "引擎 key 不该出现在登记请求里：{raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没声明的字段留空而不是编一个：中心只会少看到几列，不会看到假事实。
+    #[test]
+    fn enroll_body_omits_undeclared_facts() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+
+        let cli =
+            super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        let body = enroll_body(&cfg, "sk-web-KEY");
+        assert!(body.get("name").is_none(), "没配 name 就别报：{body}");
+        assert_eq!(body["engine_base_url"], "http://127.0.0.1:11434");
+        assert!(body.get("device").is_none(), "没配 device 就别报：{body}");
+        assert!(
+            body.get("vram_mb").is_none(),
+            "没声明显存就不该编一个数：{body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parses_created_reply() {
         let r = parse_reply(
@@ -411,9 +533,11 @@ mod tests {
             req
         });
         let base = format!("http://{addr}");
-        let reply = send_enroll(&base, "24326f6ef501f297057a5026442720e7", "sk-web-KEY")
-            .await
-            .expect("enroll 应当成功");
+        let body = serde_json::json!({
+            "setup_key": "sk-web-KEY",
+            "link_secret": "24326f6ef501f297057a5026442720e7",
+        });
+        let reply = send_enroll(&base, &body).await.expect("enroll 应当成功");
         assert_eq!(reply.status, "created");
         assert_eq!(reply.node_id, "node-test");
         let req = server.await.expect("fake center task");
@@ -457,9 +581,11 @@ mod tests {
             let _ = sock.write_all(resp.as_bytes()).await;
         });
         let base = format!("http://{addr}");
-        let err = send_enroll(&base, "24326f6ef501f297057a5026442720e7", "sk-nope")
-            .await
-            .expect_err("401 必须报错");
+        let body = serde_json::json!({
+            "setup_key": "sk-nope",
+            "link_secret": "24326f6ef501f297057a5026442720e7",
+        });
+        let err = send_enroll(&base, &body).await.expect_err("401 必须报错");
         let msg = err.to_string();
         assert!(msg.contains("401"), "没带上状态码：{msg}");
         assert!(msg.contains("setup-key 无效"), "没带中心的 reason：{msg}");

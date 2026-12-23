@@ -19,7 +19,27 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-VERSION="${STUB_VERSION:-$(cat "$ROOT/dist/VERSION" 2>/dev/null || sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
+# 版本号按权威程度排：显式 STUB_VERSION > Cargo.toml（包的真实版本，CI 也用它比对 tag）
+# > dist/VERSION（只是「上一次本地造了哪一版」的记号，很可能是上一版的残留）。
+# 旧写法把 dist/VERSION 排在 Cargo.toml 前面，于是那个残留记号能劫持整次发布：
+# 实测 0.1.18 这次它停在 0.1.16，脚本跑去 GitHub 找 v0.1.16 的 SHA256SUMS，拿到 404；
+# 更糟的情形不是报错而是把上一版验过体检的包当这一版发出去。
+# 2>/dev/null + || true：Cargo.toml 不存在时 sed 非零，pipefail+errexit 会在到达
+# 「定不出版本号」那句之前就把脚本打死（version-source.sh 抓到过）。
+PKG_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" 2>/dev/null | head -1 || true)"
+LASTBUILT="$(cat "$ROOT/dist/VERSION" 2>/dev/null || true)"
+VERSION="${STUB_VERSION:-${PKG_VERSION:-$LASTBUILT}}"
+if [ -z "$VERSION" ]; then
+  echo "定不出版本号：Cargo.toml 里没有 version，dist/VERSION 也不存在。显式传 STUB_VERSION=x.y.z。" >&2
+  exit 1
+fi
+if [ -n "$LASTBUILT" ] && [ "$LASTBUILT" != "$VERSION" ]; then
+  # ${} 不是风格问题：裸 $LASTBUILT 紧跟中文逗号会被 bash 3.2 吞进变量名（bash32-lint 拦的
+  # 就是这个），CI 的 macos job 用的正是 /usr/bin/bash = 3.2。
+  echo "提示：dist/VERSION 记的是上一次构建的 ${LASTBUILT}，本次按 ${VERSION} 发布。" >&2
+  echo "      verify.sh 默认验 dist/VERSION 那份目录——要让体检对得上，先跑 packaging/build.sh" >&2
+  echo "      （它会覆盖这个记号），或给 verify.sh 传 STUB_VERSION/OUT。" >&2
+fi
 TAG="${STUB_GH_TAG:-v${VERSION}}"
 REPO="${STUB_GH_REPO:-mz24cn/exchange}"
 WEB_PUBLIC="${STUB_WEB_DIST:-$ROOT/../new-api/web/public}"

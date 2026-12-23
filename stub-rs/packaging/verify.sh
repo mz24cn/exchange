@@ -28,7 +28,9 @@ if [ -n "$SHFILES" ]; then
     ok "仓库 $(printf '%s\n' $SHFILES | wc -l) 个 .sh 兼容 bash 3.2"
   else
     bad "有 .sh 在 bash 3.2 下会炸（看 bash32-lint.sh 的输出）"
-    bash "$HERE/bash32-lint.sh" $SHFILES 2>&1 | grep '^\[err\]' | head -5 | sed 's/^/       /'
+    # 别 grep '^\[err\]'：lint 输出的不是这个前缀，一过滤就什么都不剩，体检只留下
+    # 「有 .sh 会炸」这一行——正是「报错不带上下文」要治的病。直接给原文前几行。
+    bash "$HERE/bash32-lint.sh" $SHFILES 2>&1 | head -8 | sed 's/^/       /'
   fi
 fi
 PS1FILES=$(find "$HERE" -name '*.ps1' 2>/dev/null | sort)

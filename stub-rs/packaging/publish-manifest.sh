@@ -17,7 +17,24 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-VERSION="${STUB_VERSION:-$(cat "$ROOT/dist/VERSION" 2>/dev/null || sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
+# 同 publish-manifest-from-github.sh：Cargo.toml 比 dist/VERSION 那个「上次造了哪版」的
+# 记号权威。记号是上一次构建留下的残留，排在前头会把这次发布拉回旧版本
+# （0.1.18 实际踩过：记号停在 0.1.16）。
+# 2>/dev/null + || true：Cargo.toml 不存在/读不动时，sed 非零 + pipefail 会把整个脚本
+# 在 errexit 下打死（version-source.sh 里就是这么抓到的），而不是走到「定不出版本号」那句。
+PKG_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" 2>/dev/null | head -1 || true)"
+LASTBUILT="$(cat "$ROOT/dist/VERSION" 2>/dev/null || true)"
+VERSION="${STUB_VERSION:-${PKG_VERSION:-$LASTBUILT}}"
+if [ -z "$VERSION" ]; then
+  echo "定不出版本号：Cargo.toml 里没有 version，dist/VERSION 也不存在。显式传 STUB_VERSION=x.y.z。" >&2
+  exit 1
+fi
+# 用 if 而不是 `a && b && echo`：脚本开头是 set -euo pipefail，条件不成立时这条顶层
+# 语句返回非零，整个脚本会被 errexit 打死（这仓库为同款写法专门留了回归测试）。
+if [ -n "$LASTBUILT" ] && [ "$LASTBUILT" != "$VERSION" ]; then
+  # ${} 不是风格问题：裸 $LASTBUILT 紧跟中文逗号会被 bash 3.2 吞进变量名（bash32-lint 拦的就是它）。
+  echo "提示：dist/VERSION 记的是 ${LASTBUILT}，本次按 ${VERSION} 发布；先跑 packaging/build.sh 覆盖记号可消除本提示。" >&2
+fi
 SRC="$ROOT/dist/$VERSION/MANIFEST.json"
 WEB_PUBLIC="${STUB_WEB_DIST:-$ROOT/../new-api/web/public}"
 DEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
