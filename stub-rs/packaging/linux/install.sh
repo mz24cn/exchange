@@ -14,6 +14,10 @@
 #       --system --run  服务优先、服务起不来退成进程（容器里 0.1.19 的老写法，照样有效）
 #       --no-start 以上三种都不碰：照样按上面的规则决定装到哪（有 systemd 仍是 /etc + 单元
 #              文件），只是不 enable、不启动，也不起后台进程（自己拼镜像、想让桩当 PID 1 时用）
+#   身份跟着形态走：以前按用户级装过（link_secret 在 ~/.config/stubd/config.toml 里）、
+#       这次改成常驻服务，脚本把那条 link_secret 接进 /etc/stubd/config.toml，不在新位置
+#       现生成第二条 —— 中心认的是 link_secret 本身，现生成等于多出一台节点、旧档案接不上。
+#       读不出来的（重复 key、引号没闭合）一律停手，不猜、不搬。
 #   常驻服务形态（--system，或默认选中它）：
 #       可执行文件  /usr/local/bin/stubd
 #       配置        /etc/stubd/config.toml（systemd 单元里 ExecStart 写死的就是这个路径）
@@ -160,6 +164,10 @@ service_possible() {
     *)      return 1 ;;
   esac
 }
+
+# 用户级配置的位置（root 也可能有一份：以前不带 --system 装过、或直接前台跑过 stubd）。
+# 下面挑形态、以及「系统级装但要沿用已有 link_secret」都用它，两边必须是同一个算法。
+USER_CFG="${XDG_CONFIG_HOME:-${HOME:-}/.config}/stubd/config.toml"
 
 MODE_EXPLICIT=1
 MODE_NOTE=""
@@ -412,6 +420,30 @@ if [ -n "$ACCOUNT" ]; then
 fi
 if [ -n "$ACCOUNT" ]; then
   is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+fi
+
+# 这次是系统级装，但 /etc/stubd 那边没有可读的 link_secret、用户级那份里却有：
+# 把那条接过来，绝不在新位置现生成第二条。中心认的是 link_secret 本身，不是文件在
+# 哪儿 —— 现生成等于这台机器在中心那边多出一台节点，旧档案的渠道、历史结算、健康
+# 记录全接不上（以前「先在容器里用户级跑、后来想装成服务」就是这么堆出重复节点的）。
+if [ -z "$SECRET" ] && [ -z "$CFG_SECRET" ] && [ "$SYSTEM" = "1" ] && [ "$CFG" != "$USER_CFG" ] && [ -f "$USER_CFG" ]; then
+  _uc_st=0
+  toml_get link_secret "$USER_CFG" || _uc_st=$TOML_ST
+  case "$_uc_st" in
+    0)
+      if ! is_placeholder_secret "$TOML_VAL"; then
+        SECRET="$TOML_VAL"
+        SECRET_SRC="沿用用户级配置（${USER_CFG}）"
+        printf '[i ] %s 里没有 link_secret，%s 里有：把它接到 %s，不在新位置现生成第二条身份。\n' "$CFG" "$USER_CFG" "$CFG"
+        printf '[i ]   中心认的是 link_secret 本身，不是文件位置 —— 同一条秘密还是同一个节点；\n'
+        printf '[i ]   %s 里那行照旧留着（两边同一条，不会拆成两台）。这台还没登记过的话，\n' "$USER_CFG"
+        printf '[i ]   重跑时带上 --setup-key（登记用的凭据不跟着搬，它只该待在一处）。\n'
+      fi ;;
+    2) die_value "用户级配置（${USER_CFG}）里有不止一条 link_secret：判定不了哪条生效，也不会挑一条搬进 ${CFG}。先把那个文件里重复的行删掉（本次没装、没改任何文件）。" ;;
+    3) die_value "用户级配置（${USER_CFG}）里有 link_secret 这行但读不出取值（没引号 / 引号没闭合 / 引号后还有别的东西）。不猜、也不搬 —— 猜错等于这台机器换了身份。修好那个文件再装（本次没装、没改任何文件）。" ;;
+    *) : ;;   # 1 = 用户级那份也确实没有身份：走下面的现生成
+  esac
+  unset _uc_st
 fi
 
 SECRET_SRC="命令行"

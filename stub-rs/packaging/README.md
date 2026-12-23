@@ -152,6 +152,7 @@ sudo ./install.sh --uninstall        # 停服/停后台进程 + 删二进制，�
   | 怎么跑 | 结果 |
   |---|---|
   | 不带形态参数 | root + 跑着的 systemd / macOS 上有 launchd 清单 → 常驻服务；否则退成后台进程；普通用户 → 只落文件并打印启动命令 |
+  | 身份跟着形态走 | 以前按用户级装过（`link_secret` 在 `~/.config/stubd/config.toml`），这次装成系统级服务：那条 secret 被**接进** `/etc/stubd/config.toml`，不在新位置现生成第二条（中心认的是 link_secret 本身，不是文件位置）。读不出来的（重复 key / 引号没闭合）停手退出，不猜不搬 |
   | `--system` | 必须常驻服务：装不成非 0 退出（CI、镜像构建要的是这个——别出现「装成功了但没进程」）；与 `--run` 同时给 = 服务优先、服务起不来退成进程（0.1.19 在容器里的老写法） |
   | `--run` | 必须后台进程：不碰 systemd/launchd，日志与 pid 写在状态目录（用户级 `~/.local/share/stubd/`，root 是 `/var/lib/stubd/`），`--uninstall` 会顺手停掉它。它**不是**开机自启 |
   | `--no-start` | 只落文件：不 enable、不起服务、也不起进程（自己拼镜像、或让容器把桩当 PID 1） |

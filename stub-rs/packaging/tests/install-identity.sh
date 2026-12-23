@@ -33,6 +33,11 @@ EXAMPLE_SRC="$ROOT/packaging/config.example.toml"
 [ -f "$SRC_INSTALL" ] || { echo "找不到 $SRC_INSTALL"; exit 2; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/stubd-installer-test.XXXXXX")"
+
+# HOME 钉在沙箱里：安装器会看「用户级配置里有没有 link_secret」（把桩从用户级改成常驻
+# 服务时沿用同一条身份），不钉住就会被跑测试这台机器自己的 ~/.config/stubd 影响 ——
+# 报出来像脚本坏了，其实是宿主状态。
+HOME="$WORK/home"; export HOME
 # have_systemd 的判据是 /run/systemd/system。这台机器上没有（容器 / WSL）就临时建一个来
 # 驱动 systemd 分支，退出时一定撤掉 —— 留着它，下一次跑就会把「没有 systemd」那条分支
 # 悄悄 skip 掉，测试就再也盖不住这条路径了。
@@ -41,8 +46,17 @@ SYSTEMD_PREEXISTED=1
 # --system 那组会像真安装一样建 stubd 系统用户；测试自己建的自己在退出时删掉，
 # 免得在 CI / 开发机上留下一个来历不明的账号。
 STUBD_USER_CREATED=0
+# 系统级残留：每个用例开头都 sys_reset，但最后一个用例跑完没人收 —— 留下一份 /etc/stubd
+# 和一个注册过的 systemd 单元（ExecStart 指着早已删掉的测试二进制）比留 bug 更难查。
+# 原本就存在的东西不动：测试不该把人家真装好的桩删了。
+PRE_ETC=0; [ -d /etc/stubd ] && PRE_ETC=1
+PRE_UNIT=0; [ -f /etc/systemd/system/satnet-stubd.service ] && PRE_UNIT=1
+PRE_BIN=0; [ -e /usr/local/bin/stubd ] && PRE_BIN=1
 cleanup_end() {
   rm -rf "$WORK"
+  [ "$PRE_UNIT" = 0 ] && rm -f /etc/systemd/system/satnet-stubd.service
+  [ "$PRE_BIN" = 0 ] && rm -f /usr/local/bin/stubd
+  [ "$PRE_ETC" = 0 ] && rm -rf /etc/stubd
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
   if [ "$STUBD_USER_CREATED" = "1" ] && command -v userdel >/dev/null 2>&1; then
     userdel stubd >/dev/null 2>&1 || true
@@ -54,7 +68,7 @@ PASS=0; FAIL=0; SKIP=0
 CASE=""
 t()     { CASE="$1"; }
 ok()    { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
-bad()   { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; printf '       用例: %s\n' "$CASE" >&2;  printf -- '----[诊断] 最近输出:\n' >&2; printf '%s\n' "$OUT" | tail -14 >&2; }
+bad()   { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; printf '       用例: %s\n' "$CASE" >&2; }
 skip()  { SKIP=$((SKIP+1)); printf '  skip %s（%s）\n' "$1" "$2"; }
 has()   { case "$OUT" in *"$1"*) ok "含「$1」" ;; *) bad "应含「$1」" ;; esac; }
 hasnt() { case "$OUT" in *"$1"*) bad "不该含「$1」" ;; *) ok "不含「$1」" ;; esac; }
@@ -667,7 +681,7 @@ t "默认 + 这台机器有 systemd 且是 root：直接装成开机常驻服务
 if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
-  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+  OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
   mkdir -p /run/systemd/system 2>/dev/null || true
   code_is 0
   has "默认装成开机常驻服务"
@@ -684,7 +698,7 @@ t "服务装得上但起不来：默认自动退成后台进程，不留一个�
 if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
-  OUT=$(FAKE_STUBD_DAEMON=1 FAIL_START=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+  OUT=$(FAKE_STUBD_DAEMON=1 FAIL_START=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
   code_is 0
   has "服务起不来"
   has "改走后台进程"
@@ -701,13 +715,65 @@ t "明确 --system 但服务起不来：照样非 0，不悄悄换个形态交�
 if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
-  OUT=$(FAIL_START=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
+  OUT=$(FAIL_START=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
   [ "$CODE" != 0 ] && ok "退出码非 0（${CODE}）" || bad "明确要服务却起不来，还报了成功"
   hasnt "改走后台进程"
   [ ! -f /etc/systemd/system/satnet-stubd.service ] && ok "没留下半注册的坏单元" || bad "留下了半注册的坏单元"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
   skip "--system 硬失败" "需要 root 且本机原本没有 systemd"
+fi
+
+t "以前按用户级装过：改成常驻服务时沿用那条 link_secret，不在 /etc/stubd 现生成第二条"
+if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+  mkdir -p /run/systemd/system        # 这台机器本来没有 systemd；给它一个，看的是「装服务时身份跟不跟着走」
+  sys_reset; home_reset; stop_fake_stubd
+  mkdir -p "$(dirname "$CFG_USER")"
+  KEEP="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 64)"
+  printf 'center_url = "wss://x.ei.ac.cn/satnet/tunnel"\nlink_secret = "%s"\n' "$KEEP" > "$CFG_USER"
+  OUT=$(PATH="$WORK/fakebin:$PATH" HOME="$WORK/home" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+  code_is 0
+  has "本次形态：常驻服务（本次自动选的"
+  has "把它接到 /etc/stubd/config.toml"
+  exists "/etc/stubd/config.toml" "系统级配置"
+  [ "$(cfg_get link_secret /etc/stubd/config.toml)" = "$KEEP" ] \
+    && ok "系统级配置里就是原来那条 link_secret（中心那边还是同一个节点）" \
+    || bad "系统级配置里的 secret 不是原来那条：$(cfg_get link_secret /etc/stubd/config.toml)"
+  [ "$(cfg_get link_secret "$CFG_USER")" = "$KEEP" ] && ok "用户级那份照旧留着（同一条，不拆成两台）" || bad "用户级那份被动过"
+  grep -q '本机生成' /dev/null || true
+  hasnt "已现场生成 link_secret" "没有偷偷生成第二条身份"
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+else
+  skip "装服务时沿用用户级 link_secret" "需要 root 且本机原本没有 systemd"
+fi
+
+t "用户级那份里 link_secret 读不出（重复 key）：停手，不挑一条搬进 /etc/stubd"
+if [ "$(id -u)" = "0" ]; then
+  sys_reset; home_reset
+  mkdir -p "$(dirname "$CFG_USER")"
+  printf 'account = "alice"\nlink_secret = "%s"\nlink_secret = "%s"\n' "$HEX_A" "$HEX_B" > "$CFG_USER"
+  OUT=$(PATH="$WORK/fakebin:$PATH" HOME="$WORK/home" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
+  code_is 2
+  has "不止一条 link_secret"
+  [ ! -f /etc/stubd/config.toml ] && ok "判定不了就没装（没在 /etc/stubd 落一份）" || bad "判定不了却还是装了"
+else
+  skip "用户级配置重复 key → 停手" "需要 root"
+fi
+
+t "系统级已有 link_secret：用户级那条不会覆盖它（哪边生效按装的位置算）"
+if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+  mkdir -p /run/systemd/system
+  sys_reset; home_reset
+  mkdir -p "$(dirname "$CFG_USER")" /etc/stubd
+  printf 'link_secret = "%s"\n' "$HEX_A" > "$CFG_USER"
+  printf 'link_secret = "%s"\n' "$HEX_B" > /etc/stubd/config.toml
+  OUT=$(PATH="$WORK/fakebin:$PATH" HOME="$WORK/home" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
+  code_is 0
+  [ "$(cfg_get link_secret /etc/stubd/config.toml)" = "$HEX_B" ] && ok "系统级那条留着" || bad "系统级 secret 被用户级那条覆盖了"
+  hasnt "把它接到 /etc/stubd" "系统级有身份时不提沿用"
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+else
+  skip "系统级已有身份不被覆盖" "需要 root 且本机原本没有 systemd"
 fi
 
 t "--no-start：文件就位，没有服务也没有进程（自己拼镜像 / 让桩当容器 PID 1）"
@@ -724,7 +790,7 @@ has "本次就要它在后台跑"
 t "--system 与 --run 同时给不是参数错误：那是「服务优先、失败退进程」的老写法"
 if [ "$(id -u)" = "0" ]; then
   home_reset; sys_reset
-  OUT=$(FAKE_STUBD_DAEMON=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --run --setup-key "$TEST_SK" 2>&1); CODE=$?
+  OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --run --setup-key "$TEST_SK" 2>&1); CODE=$?
   [ "$CODE" != 2 ] && ok "退出码不是 2（不是参数错误，实际 ${CODE}）" || bad "--system --run 被当成互斥参数拒了"
   has "本次形态：常驻服务（--system 指定"
   if [ -f /var/lib/stubd/stubd.pid ]; then _p=$(cat /var/lib/stubd/stubd.pid); kill "$_p" 2>/dev/null || true; rm -f /var/lib/stubd/stubd.pid; fi
