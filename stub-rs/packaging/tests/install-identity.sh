@@ -76,9 +76,9 @@ cp "$EXAMPLE_SRC" "$PKG/etc/stubd/config.example.toml"
 # 要求了就会把「不带 account 的正常安装」误判成坏包。真二进制行为由 verify.sh 与 harness 覆盖。
 cat > "$PKG/bin/stubd" <<'FAKE'
 #!/bin/sh
-cfg=""
+cfg=""; pp=0
 while [ $# -gt 0 ]; do
-  case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) shift ;; *) shift ;; esac
+  case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) pp=1; shift ;; *) shift ;; esac
 done
 [ -n "$cfg" ] || { echo "fake-stubd: 缺 --config" >&2; exit 2; }
 [ -f "$cfg" ] || { echo "fake-stubd: 配置文件不存在 $cfg" >&2; exit 1; }
@@ -88,6 +88,11 @@ acc=$(LC_ALL=C awk 'match($0,/^[[:space:]]*account[[:space:]]*=[[:space:]]*"/){t
 [ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 至少 16 字符（当前 ${#sec}）" >&2; exit 1; }
 LC_ALL=C printf '%s' "$sec" | LC_ALL=C grep -q '[[:cntrl:]]' && { echo "fake-stubd: link_secret 含控制字符" >&2; exit 1; }
 printf 'stubd test\n  配置: %s\n  account: %s\n  node_id: %s\n' "$cfg" "$acc" "nd_$(printf '%s' "$sec" | LC_ALL=C cksum | awk '{print $1}')"
+# --run 用例要的是「进程活着 / 起来就退」两种形态。--print-paths 是安装前的配置校验，
+# 不能一起常驻，否则脚本自己等自己 sleep。
+if [ "$pp" = "1" ]; then exit 0; fi
+if [ "${FAKE_STUBD_DIE:-0}" = "1" ]; then echo "fake-stubd: 模拟引擎地址错了，起来就退" >&2; exit 3; fi
+if [ "${FAKE_STUBD_DAEMON:-0}" = "1" ]; then printf 'fake-stubd: 常驻中\n'; sleep 120; fi
 FAKE
 chmod 755 "$PKG/bin/stubd"
 
@@ -545,6 +550,82 @@ else
   skip "--system 全组（enable/restart、权限 640、重装保留、校验失败不注册）" "需要 root"
 fi
 
+echo "== 4b. 没有 systemd/launchd 的机器（容器是最常见的一种）与 --run"
+# 为什么单独测：不带 --system 时装完「跑完了却没有实例」是脚本本意（不偷偷常驻），但用户
+# 在容器里按首页那条 --system 命令跑就是失败。这条路径必须做到三件事：失败时把容器能走的
+# 路讲清楚；加 --run 就真把进程拉起来并确认真的活着；起来又退时不能报成功。
+STATE_USER="$WORK/home/.local/share/stubd"
+if [ "$(id -u)" = "0" ]; then
+  t "--system 但这台机器没有跑着的 systemd：非 0 退出，并把容器路径说清楚"
+  sys_reset
+  rm -rf /run/systemd/system           # 本组就是要没有 systemd；退出时 cleanup 会照原样处理
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
+  [ "$CODE" != 0 ] && ok "退出码非 0（$CODE）：没常驻成功就不报成功" || bad "没有 systemd 却报了成功"
+  has "没有跑着的 systemd"
+  has "加 --run"
+  has "容器 CMD"
+  hasnt "--account"
+  if [ "$SYSTEMD_PREEXISTED" = "1" ]; then mkdir -p /run/systemd/system; fi
+
+  t "--system + --run（容器的形态）：单元起不了，就用后台进程拉起来"
+  sys_reset
+  rm -rf /run/systemd/system
+  OUT=$(FAKE_STUBD_DAEMON=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" --run 2>&1); CODE=$?
+  mkdir -p /run/systemd/system 2>/dev/null || true
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+  [ "$CODE" = "0" ] && ok "退出码 0（--run 把桩拉起来了）" || bad "退出码 $CODE"
+  has "已后台启动"
+  has "没有注册任何服务"
+  hasnt "[err]"
+  if [ -f /var/lib/stubd/stubd.pid ] && kill -0 "$(cat /var/lib/stubd/stubd.pid 2>/dev/null)" 2>/dev/null; then
+    ok "进程真的在跑（pid $(cat /var/lib/stubd/stubd.pid)）"
+    kill "$(cat /var/lib/stubd/stubd.pid)" 2>/dev/null || true
+  else
+    bad "报成功但进程不在"
+  fi
+  [ -s "/var/lib/stubd/stubd.log" ] && ok "日志落在 /var/lib/stubd/stubd.log" || bad "日志没写"
+  [ -f "/var/lib/stubd/stubd.pid" ] && ok "pid 文件留着（卸载时据此停进程）" || bad "没有 pid 文件"
+
+  t "--uninstall 要把 --run 起的后台进程一起停掉"
+  OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run 2>&1); CODE=$?
+  PIDS_BEFORE="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
+  if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then
+    ok "用户级 --run 也在跑（pid $PIDS_BEFORE）"
+  else
+    bad "用户级 --run 没把进程拉起来"
+  fi
+  OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --uninstall 2>&1); CODE=$?
+  has "停掉 --run 起的后台进程"
+  if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then bad "卸载后进程还在跑"; else ok "卸载把后台进程停了"; fi
+else
+  skip "--system + --run / 无 systemd / 卸载停进程 三条" "需要 root"
+fi
+
+t "用户级 --run：进程真的在跑，日志与 pid 都在状态目录"
+home_reset
+OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
+[ "$CODE" = "0" ] && ok "退出码 0" || bad "退出码 $CODE"
+case "$OUT" in *"已后台启动"*) ok "含「已后台启动」" ;; *) bad "没有「已后台启动」：$OUT" ;; esac
+case "$OUT" in *"[err]"*) bad "成功路径里打出了 [err]" ;; *) ok "成功路径没有 [err]" ;; esac
+case "$OUT" in *"--account"*) bad "提示里还出现废弃参数 --account" ;; *) ok "提示里没有 --account" ;; esac
+UPID="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
+if [ -n "$UPID" ] && kill -0 "$UPID" 2>/dev/null; then ok "pid $UPID 活着"; else bad "pid 文件里的进程不在"; fi
+[ -s "$STATE_USER/stubd.log" ] && ok "日志写进状态目录" || bad "日志没写"
+t "同一台再跑一次 --run：不拉第二个进程"
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
+case "$OUT" in *"已经在跑"*) ok "含「已经在跑」" ;; *) bad "没有识别出已在运行：$OUT" ;; esac
+UPID2="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
+[ "$UPID2" = "$UPID" ] && ok "pid 没变（没拉第二个）" || bad "拉了第二个进程：$UPID → $UPID2"
+[ -n "$UPID" ] && kill "$UPID" 2>/dev/null || true
+sleep 1
+t "进程起来又退：--run 必须失败、贴日志尾巴、不留 pid 文件"
+home_reset
+OUT=$(FAKE_STUBD_DIE=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
+[ "$CODE" != 0 ] && ok "退出码非 0（$CODE）" || bad "进程秒退却报了成功"
+case "$OUT" in *"进程起来又退了"*) ok "说清了「起来又退了」" ;; *) bad "没说明进程退出：$OUT" ;; esac
+case "$OUT" in *"模拟引擎地址错了"*) ok "把日志尾巴贴出来了" ;; *) bad "没有贴日志尾巴" ;; esac
+[ ! -f "$STATE_USER/stubd.pid" ] && ok "没留下 pid 文件" || bad "留下了死 pid 文件"
+
 echo "== 5. 用户级不塞后台进程；--help 覆盖整段头部"
 t "用户级安装：不注册服务，只给可执行的启动命令"
 home_reset
@@ -552,9 +633,22 @@ run_user --account alice
 code_is 0
 has "没有注册任何服务"
 has "$BIN_USER --config $CFG_USER"
-has "也没有偷偷起后台进程"
+hasnt "[err]"            # 成功路径的输出里不该出现 [err]
+has "也没有起后台进程"
+has "重跑加 --run"
+has "已废弃并被忽略"   # 传了 --account 就该明确说它被忽略
+hasnt "--account <"    # 但绝不能再把废弃参数当可用写法教给用户
 hasnt "already running" "输出里没有「已在运行」这类误导"
+[ ! -f "$WORK/home/.local/share/stubd/stubd.pid" ] \
+  && ok "不带 --run：没有 pid 文件，也没有后台进程" || bad "不带 --run 却留下了 pid 文件"
 [ ! -s "$SYSCCTL_LOG" ] && ok "用户级没调用 systemctl" || bad "用户级不该调 systemctl"
+t "install.sh 里不得出现『教人用 --account』的示例（废弃参数只保留被忽略的提示）"
+for _pat in "--account <" "install.sh --system --account"; do
+  case "$(cat "$PKG/install.sh")" in
+    *"$_pat"*) bad "install.sh 里还有示例：$_pat" ;;
+    *) ok "没有示例：$_pat" ;;
+  esac
+done
 t "--help：整段头部注释都在，且不把代码行漏出来"
 OUT=$(sh "$PKG/install.sh" --help 2>&1); CODE=$?
 code_is 0

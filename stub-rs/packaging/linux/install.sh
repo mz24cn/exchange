@@ -1,6 +1,6 @@
 #!/bin/sh
 # 安装 stubd（Linux / macOS 通用）。最常用的用法：
-#     sudo ./install.sh --system --account <your center username>
+#     sudo ./install.sh --system --setup-key <中心「API 密钥」页里那条 sk-…>
 #
 # 装到哪里、配置读哪里（--help 就是打印本文件开头这段注释：遇到第一行非注释自动收尾，
 # 所以改这段注释不会让 --help 截多或截少 —— 之前写死 `sed -n 2,16p` 就是这个坑）：
@@ -11,15 +11,24 @@
 #       身份        专用用户 stubd，状态目录 /var/lib/stubd
 #   --system（macOS）：同样开机常驻 —— /usr/local/bin/stubd、/etc/stubd/config.toml、
 #       /Library/LaunchDaemons/com.satnet.stubd.plist（launchctl bootstrap + kickstart）
-#   不带 --system（不推荐，退出终端就没了）：可执行文件 ~/.local/bin/stubd，
-#       配置 ~/.config/stubd/config.toml（XDG_CONFIG_HOME 优先）；脚本不会偷偷起
-#       后台进程，只打印一条能直接粘贴的前台启动命令。
+#   不带 --system：可执行文件 ~/.local/bin/stubd，配置 ~/.config/stubd/config.toml
+#       （XDG_CONFIG_HOME 优先）。默认照样不起任何进程 —— 只打印一条能直接粘贴的启动
+#       命令，免得在用户机器上偷偷多出一个常驻进程；要本次就把桩拉起来，加 --run。
+#   --run：把桩以后台进程拉起来。没有 systemd/launchd 的机器就用它（容器、LXC、没开
+#       systemd 的 WSL —— 这些机器上 --system 起不了常驻服务）。日志写
+#       用户级装到 ~/.local/share/stubd/{stubd.log,stubd.pid}，--system 是 /var/lib/stubd/ 下；
+#       拉起后确认真的还活着，
+#       两秒内就退了就打印日志尾巴并以非 0 退出，不会假装 [ok]。
+#       它不是开机自启：机器或容器重启后得再拉一次。容器里更稳的做法是把
+#       「stubd --config <配置文件>」直接写成容器 CMD，让桩当 PID 1，重启交给容器运行时。
 #   已经跑着的机器上再跑一次本脚本是安全的：只换二进制、把参数写回原配置文件，
 #   已有的 link_secret 与本地状态原样保留（secret 决定这台机器在中心的身份）。
 #
 # 退出码（脚本被自动化调用时按这个分流，别只看有没有红字）：
 #   0  装好并按当前安装模式起好了（或按要求没起）
-#   1  身份没凑齐：缺 account，或缺随机源导致生成不出 link_secret。什么都没装、没注册、
+#   1  身份没凑齐：缺 --setup-key（新机器）又没现成的 link_secret，或缺随机源生成不出
+#      link_secret。--system 但这台机器没有可跑的 systemd/launchd 且没加 --run 也算这一类。
+#      什么都没装、没注册、
 #      没 enable、没启动。
 #   2  参数本身不可用：未知参数、--secret/--account/--center 后面漏值，或传进来的值不合法
 #      （太短、带双引号/反斜杠/控制字符）。这类绝不「顺手换一个」，同样什么都没动。
@@ -91,10 +100,13 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
+SYSTEM=0; RUN=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
+    # 把桩以后台进程拉起来（容器 / LXC / 没开 systemd 的 WSL 用这个）。
+    # 不加它，本脚本永远不碰进程 —— 这个取舍是有意的，别改成默认起。
+    --run) RUN=1 ;;
     --secret) [ $# -ge 2 ] || { echo "[err] --secret 后面要跟值" >&2; exit 2; }; SECRET="$2"; shift ;;
     --account) [ $# -ge 2 ] || { echo "[err] --account 后面要跟值" >&2; exit 2; }; ACCOUNT="$2"; shift ;;
     # 装机登记凭据：你在中心 web 上那枚 API 密钥（sk-xxx）。桩第一次启动时拿它向中心
@@ -260,6 +272,21 @@ unset _pair _value
 # （反过来才要紧：装东西之前必须先把身份读明白，见下面第 1 步。）配置和状态目录是故意留着的，
 # 这台机器在中心的身份就在配置文件里那行 link_secret，删了它等于抹掉这台机器的历史。
 if [ "$UNINSTALL" = "1" ]; then
+  # 先停 --run 起的后台进程：卸载脚本删的是二进制与单元，进程还活着就会一直握着旧配置跑。
+  for _pf in "/var/lib/stubd/stubd.pid" "${HOME%/}/.local/share/stubd/stubd.pid" \
+             "${HOME%/}/.local/state/stubd/stubd.pid"; do
+    if [ -f "$_pf" ]; then
+      _pid="$(cat "$_pf" 2>/dev/null || true)"
+      if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+        echo "[i ] 停掉 --run 起的后台进程：pid $_pid"
+        kill "$_pid" 2>/dev/null || true
+        sleep 1
+        kill -0 "$_pid" 2>/dev/null && kill -9 "$_pid" 2>/dev/null || true
+      fi
+      rm -f "$_pf" 2>/dev/null || true
+    fi
+  done
+  unset _pf _pid
   if have_systemd; then
     systemctl disable --now satnet-stubd 2>/dev/null || true
     rm -f /etc/systemd/system/satnet-stubd.service
@@ -310,8 +337,9 @@ if [ -n "$CFG_ACCOUNT" ] && [ -n "$ACCOUNT" ] && [ "$ACCOUNT" != "$CFG_ACCOUNT" 
     {
       printf '[err] %s 里已有 account=%s，这次传的却是 --account %s。\n' "$CFG" "$CFG_ACCOUNT" "$ACCOUNT" >&2
       printf '      换账号但保留旧 link_secret 不算「重新归属」：中心按 token 的归属认收益，会直接拒掉。\n' >&2
-      printf '      要换账号就先在中心给新账号重新签发 node token，再用新令牌重跑：\n' >&2
-      printf '          sudo ./install.sh --system --account <新账号> --secret <中心为新账号签发的新 token>\n' >&2
+      printf '      --account 早已废弃，它改不了归属：归属只由 --setup-key（中心 API 密钥）决定。\n' >&2
+      printf '      要把这台机器挪到别的账号：先在中心把这个节点删掉，再用新账号的密钥重跑：\n' >&2
+      printf '          sudo ./install.sh --system --setup-key <新账号的 sk-…>\n' >&2
       printf '      想保留原账号就别带 --account（配置文件里那条会自动复用）。本次没装、没改任何文件。\n' >&2
     }
     exit 2
@@ -603,7 +631,7 @@ fi
 if [ -x "$BIN" ]; then
   if ! "$BIN" --config "$CFG" --print-paths >/dev/null; then
     echo "[err] 配置写完了，但 $BIN 读不通它（见上面它自己的报错）。没有注册、没有 enable、没有启动任何服务。" >&2
-    echo "[err] 检查 ${CFG}；必要时从 $EXAMPLE 重新复制一份，或用 --account/--secret 重跑。" >&2
+    echo "[err] 检查 ${CFG}；必要时从 $EXAMPLE 重新复制一份，或用 --secret <中心给这个节点的新令牌> 重跑。" >&2
     exit 1
   fi
 fi
@@ -653,11 +681,51 @@ elif [ "$SYSTEM" = "1" ] && [ -f "$UNIT" ]; then
     echo "[warn] 这台机器上没有跑着的 systemd（容器 / 早期 WSL / init 不是 systemd）：" >&2
     echo "[warn] 单元文件已就位，但不 enable、不启动 —— 否则就在这里报错退出，像是装坏了。" >&2
     echo "[warn] 前台跑：$DEST_BIN --config $CFG" >&2
+    echo "[warn] 本次就后台拉起来：重跑本脚本，加 --run（日志与 pid 写在状态目录）" >&2
+    echo "[warn] 容器里更稳的是让桩当 PID 1：容器 CMD 写 $DEST_BIN --config $CFG" >&2
     echo "[warn] 要开机自启（如 WSL）先启用 systemd，再重跑本脚本" >&2
   fi
 fi
 
 # ---------------- 6) 按安装模式把常驻起来（身份已校验，这里只管起）----------------
+STARTED=0
+start_background() {
+  # 没有 systemd/launchd 的机器（最常见就是容器）只能自己拉进程。这里刻意做三件事：
+  # 幂等（已经在跑就不再拉第二个）、脱离安装脚本的控制端（nohup/setsid，curl|bash 也不会
+  # 被 SIGHUP 带走）、以及「起来又立刻死」的确认 —— 否则脚本报 [ok] 而机器上根本没有桩。
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  LOGF="$STATE_DIR/stubd.log"
+  PIDF="$STATE_DIR/stubd.pid"
+  if [ -f "$PIDF" ]; then
+    OLD="$(cat "$PIDF" 2>/dev/null || true)"
+    if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then
+      echo "[ok] 已经在跑（pid ${OLD}），没有拉第二个；日志：$LOGF"
+      return 0
+    fi
+    rm -f "$PIDF" 2>/dev/null || true   # 上次留下的死 pid 文件
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$DEST_BIN" --config "$CFG" >>"$LOGF" 2>&1 &
+  else
+    nohup "$DEST_BIN" --config "$CFG" >>"$LOGF" 2>&1 &
+  fi
+  echo $! > "$PIDF"
+  i=0
+  while [ "$i" -lt 2 ]; do
+    sleep 1
+    i=$((i + 1))
+    kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null || break
+  done
+  if kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+    echo "[ok] 已后台启动（pid $(cat "$PIDF")）；日志：$LOGF"
+    return 0
+  fi
+  echo "[err] 进程起来又退了（pid 文件已清）——这台机器上桩没在跑。$LOGF 最后几行：" >&2
+  if [ -s "$LOGF" ]; then tail -n 8 "$LOGF" >&2; else echo "[err] （日志是空的）" >&2; fi
+  rm -f "$PIDF" 2>/dev/null || true
+  return 1
+}
+
 INSTALLED=1
 if [ "$SYSTEM" = "1" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -700,7 +768,19 @@ if [ "$SYSTEM" = "1" ]; then
     fi
     echo "[ok] 已 enable + start（开机自启，崩溃 5 秒后自动重试）"
   else
-    INSTALLED=0
+    # 没有可跑的 systemd：--system 这条路起不了常驻服务。加了 --run 就退一步用后台进程，
+    # 没加就照旧判失败 —— 不能既不 enable 也不启动还报成功。
+    if [ "$RUN" = "1" ]; then
+      start_background || exit 1
+      STARTED=1
+    else
+      INSTALLED=0
+    fi
+  fi
+else
+  if [ "$RUN" = "1" ]; then
+    start_background || exit 1
+    STARTED=1
   fi
 fi
 
@@ -724,7 +804,17 @@ if [ "$GENERATED" = "1" ]; then
   }
 fi
 if [ "$INSTALLED" = "1" ]; then
-  if [ "$SYSTEM" = "1" ]; then
+  if [ "$STARTED" = "1" ]; then
+    # 进程在跑，但没有任何服务注册过：这两句必须说清楚，否则机器一重启就会发现
+    # 「昨天还在的桩今天没了」，而用户以为装的是开机自启。
+    echo "[!] 桩已在后台运行（pid $(cat "$STATE_DIR/stubd.pid" 2>/dev/null)），但**没有注册任何服务**：机器或容器重启后不会自动拉起。"
+    echo "[next] 看日志：tail -f $STATE_DIR/stubd.log"
+    echo "[next] 停掉：kill $(cat "$STATE_DIR/stubd.pid" 2>/dev/null)（--uninstall 也会顺手停它）"
+    echo "[next] 容器里更稳的做法：把「$DEST_BIN --config ${CFG}」写成容器 CMD，让它当 PID 1"
+    if [ "$SYSTEM" = "1" ]; then
+      echo "[next] 这台机器哪天有了 systemd（比如 WSL 开启 systemd），重跑 sudo $HERE/install.sh --system 就是开机自启 + 崩溃自拉起"
+    fi
+  elif [ "$SYSTEM" = "1" ]; then
     echo "[ok] stubd 已开机常驻：配置 ${CFG}（权限 $(stat -c '%a %U:%G' "$CFG" 2>/dev/null || stat -f '%Sp %Su:%Sg' "$CFG")，含 link_secret，备份它）"
     if [ "$(uname -s)" = "Darwin" ]; then
       # macOS 上没有 systemctl / journalctl：把用户指挥到不存在的命令上，只会让人以为没装好。
@@ -740,10 +830,11 @@ if [ "$INSTALLED" = "1" ]; then
       fi
     fi
   else
-    echo "[!] 用户级安装：没有注册任何服务，也没有偷偷起后台进程。"
-    echo "[!] 要常驻就重跑：sudo $HERE/install.sh --system --account <your center username>"
+    echo "[!] 用户级安装：没有注册任何服务，也没有起后台进程（本脚本不偷偷常驻）。"
     echo "[!] 前台试跑（看日志最直接，Ctrl-C 就停）：$DEST_BIN --config $CFG"
-    echo "[!] 确实要自己放后台（不推荐，重启不拉起）：nohup $DEST_BIN --config $CFG >/var/tmp/stubd.log 2>&1 &"
+    echo "[!] 本次就放后台（重启不拉起）：重跑加 --run"
+    echo "[!] 开机常驻：sudo $HERE/install.sh --system --setup-key <中心 API 密钥>"
+    echo "[!] 没有 systemd 的机器（容器常见）用 --run，或让容器把桩当 CMD"
   fi
   echo "[i ] 生效配置（版本 / 配置路径 / account / 由 link_secret 派生的 node_id / 引擎，不含令牌）："
   "$BIN" --config "$CFG" --print-paths
@@ -751,5 +842,6 @@ if [ "$INSTALLED" = "1" ]; then
   echo "[i ] 卸载开机常驻：sudo $0 --uninstall（故意保留配置与状态）"
 else
   echo "[err] 文件已就位，但这台机器起不起来常驻服务（见上面的 [warn]）：退出码非 0。" >&2
+  echo "[err] 容器 / LXC / 没开 systemd 的 WSL：重跑本脚本加 --run；或把 $DEST_BIN --config ${CFG} 写成容器 CMD。" >&2
   exit 1
 fi

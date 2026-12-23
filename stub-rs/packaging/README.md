@@ -123,14 +123,14 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 读已有配置**不挑引号**：旧包的 `key = "v"`、新包的 `key = 'v'`、前面带空格或 Tab、行尾带注释
 都读得出来；读到有效值就原样复用，读到**重复 key、没有引号、引号没闭合、引号后还有杂串**
 这类可疑状态就报错退出、**一个文件都不动**——绝不会把「读不出来」当成「没有」再随机生成
-一个身份。首页给出的命令按同一条规则挑要传的参数。**换账号必须同时换令牌**：只改
-`--account` 而沿用旧 `link_secret` 会直接退出（中心按令牌归属校验，那条路不会成功），
-令牌和账号一起换则按「中心重新发令牌」处理。
+一个身份。首页给出的命令按同一条规则挑要传的参数。归属只由 `--setup-key`（中心「API 密钥」页里那条
+`sk-…`）决定：`--account` 已废弃，带上来只会提示「已废弃并被忽略」，改不了归属。要把一台已
+登记过的机器挪到别的账号，先在中心删掉那个节点，再用新账号的密钥重跑安装。
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
-sudo ./install.sh --system --account <your center username>
+sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
 # --center 可省：默认连包里烘好的中心（wss://x.ei.ac.cn/satnet/tunnel）；
 #   自建中心再加 --center wss://你的中心/satnet/tunnel
 # --secret 省略即可：安装器用密码学随机源生成一个 64 位十六进制写进配置，不打印明文；
@@ -145,8 +145,14 @@ journalctl -u satnet-stubd -f          # 看到 registered 即接入
 sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，保留配置与账本
 ```
 
-- 没有 systemd 的机器（容器、WSL1）：install.sh 照样装好二进制与配置，并提示你用
-  自己的进程管理器或前台跑 `stubd --config /etc/stubd/config.toml`。
+- 没有 systemd 的机器（容器、LXC、没开 systemd 的 WSL）：`--system` 只能把文件铺好、注册不了
+  服务，脚本会明确以非 0 退出，不会假装装好了。两条能落地的路：
+  `./install.sh --setup-key <sk-…> --run` —— 本次就把桩以后台进程拉起来，日志与 pid 写在状态目录
+  （用户级 `~/.local/share/stubd/`，`--system` 是 `/var/lib/stubd/`），`--uninstall` 会顺手停掉它；
+  它**不是**开机自启，容器或机器重启后要再拉一次。或者让桩当 PID 1，重启交给容器运行时：
+  `CMD ["stubd", "--config", "/etc/stubd/config.toml"]`。
+- 既不带 `--system` 也不带 `--run`：装完**什么都不启动**，只打印可直接粘贴的启动命令 —— 这是
+  有意的，脚本不在用户机器上偷偷多出一个常驻进程。
 - 只给当前用户装：`./install.sh`（不带 `--system`）→ `~/.local/bin/stubd` +
   `~/.config/stubd/config.toml`（0600）。
 - musl 的已知差异：不读 `nsswitch.conf`（`myhostname`/mdns 不生效）、`resolv.conf`
@@ -224,7 +230,7 @@ runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（
 # 跟 Linux 一模一样的三步：下载 → 解包 → 跑同一个 install.sh
 curl -LO https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-macos-arm64.tar.gz   # Intel 换 x86_64
 tar xzf stubd-<ver>-macos-arm64.tar.gz && cd stubd-<ver>-macos-arm64
-sudo ./install.sh --system --account <your center username>
+sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
 # --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
 # 引擎地址与密钥同 Linux：--engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>'
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
