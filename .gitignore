@@ -36,3 +36,10 @@ build.log
 
 # 本地起中心用的 pid
 center.pid
+
+# 本地工作目录，不入这个公开发包仓库
+epay-alipay-bridge/
+scripts/__pycache__/
+design/pasted-text-*.txt
+design/satnet-flows-sequence-*.svg
+design/satnet-inventory-glossary-*.md
