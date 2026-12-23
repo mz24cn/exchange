@@ -39,6 +39,14 @@ WORK=$TMP/work
 BIN=$TMP/fakebin
 CFG=/etc/stubd/config.toml
 
+# HOME 钉在沙箱里。这套是「主机现场」测试，/etc 那份是故意真装真删的；但用户级那份
+# （~/.config/stubd、~/.local/bin/stubd）不是 —— 0.1.21 起不带形态参数会自己选，
+# 用户级路径就会被走到。实测教训：跑完这套之后，开发机自己的
+# ~/.config/stubd/config.toml 尾巴上多了两行 sk-HOMETEST-*，可执行文件被换成假桩，
+# 而进程还在跑旧的那个 —— 看起来像「中心不收我的节点」，其实是测试吃了宿主。
+REAL_HOME=$HOME
+HOME="$TMP/home"; mkdir -p "$HOME"; export HOME
+
 PASS=0
 FAIL=0
 SKIP=0
@@ -54,6 +62,8 @@ PRE_ETC=0; [ -e /etc/stubd ] && PRE_ETC=1
 PRE_BIN=0; [ -e /usr/local/bin/stubd ] && PRE_BIN=1
 PRE_UNIT=0; [ -e /etc/systemd/system/satnet-stubd.service ] && PRE_UNIT=1
 PRE_USER=0; id stubd >/dev/null 2>&1 && PRE_USER=1
+PRE_RC=0; [ -e "$REAL_HOME/.config/stubd" ] && PRE_RC=1
+PRE_RBIN=0; [ -e "$REAL_HOME/.local/bin/stubd" ] && PRE_RBIN=1
 SYSTEMD_PREEXISTED=1
 [ -d /run/systemd/system ] || { SYSTEMD_PREEXISTED=0; mkdir -p /run/systemd/system; }
 cleanup() {
@@ -64,6 +74,15 @@ cleanup() {
   rm -rf /etc/systemd/system/satnet-stubd.service.d
   [ "$PRE_USER" = 0 ] && id stubd >/dev/null 2>&1 && userdel stubd 2>/dev/null
   [ "$SYSTEMD_PREEXISTED" = 0 ] && rmdir /run/systemd/system /run/systemd 2>/dev/null
+  # 兜底：万一哪天有用例把 HOME 又放回去，这里至少把宿主还原，并大声报出来。
+  if [ "$PRE_RC" = 0 ] && [ -e "$REAL_HOME/.config/stubd" ]; then
+    echo "  [污染] 测试写到了宿主 $REAL_HOME/.config/stubd —— HOME 没钉住，已删掉" >&2
+    rm -rf "$REAL_HOME/.config/stubd"
+  fi
+  if [ "$PRE_RBIN" = 0 ] && [ -e "$REAL_HOME/.local/bin/stubd" ]; then
+    echo "  [污染] 测试写到了宿主 $REAL_HOME/.local/bin/stubd —— 已删掉" >&2
+    rm -f "$REAL_HOME/.local/bin/stubd"
+  fi
   return 0
 }
 trap cleanup EXIT HUP INT TERM
