@@ -761,6 +761,92 @@ fn strip_setup_key_text(path: &str, text: &str) -> Option<String> {
     }
 }
 
+/// 换发身份：把配置里**顶层**的 `link_secret` 换成一把新的。
+///
+/// 只用在一件事上：中心已经把本机这枚 link_secret 作废了（节点在 web 上被删掉、或挪去
+/// 别的账号），而安装器重跑时照旧复用配置文件里那一枚。不换就等于拿一把作废的钥匙一直敲
+/// 门：桩进程活着、日志里一串串 401、界面上永远「离线 + 一个模型都没有」，而唯一能走通的
+/// 办法是让人手工删掉配置文件 —— 那是把人往「删了重跑」上推，不是修复。
+///
+/// 返回 false 的几种情况都是「不敢动」：文件读不出、顶层没有这一行（说明这台机器的身份
+/// 不是从这份配置来的，凭空写进去等于造第二把身份）、或这一行出现了不止一次（哪条生效
+/// 判定不了）。换完之后作废与否仍由中心判：这里只是把钥匙换掉。
+pub fn replace_link_secret_in_config(path: &str, new_secret: &str) -> bool {
+    let new_secret = new_secret.trim();
+    if new_secret.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = path.trim_end();
+    let Some(text) = replace_link_secret_text(trimmed, &text, new_secret) else {
+        return false;
+    };
+    if std::fs::write(trimmed, text).is_err() {
+        return false;
+    }
+    // 配置文件里剩下的是本机身份，权限必须还是 0600。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(trimmed, std::fs::Permissions::from_mode(0o600));
+    }
+    true
+}
+
+/// 纯函数版本：换掉顶层 `link_secret = ...` 那一行（JSON 换那个字段）。
+///
+/// `[table]` / `[[engine]]` 段内的同名键不动 —— 那是某条引擎自己的配置项，不是本机身份。
+/// 顶层出现 0 次或 2 次以上都返回 None：前者说明身份不在这里，后者说明哪条生效判定不了，
+/// 两种都不能「顺手挑一条改」。
+fn replace_link_secret_text(path: &str, text: &str, new_secret: &str) -> Option<String> {
+    // 空身份一律不写：宁可不动文件，也不能让配置里出现一把谁都连不上的空钥匙。
+    if new_secret.trim().is_empty() {
+        return None;
+    }
+    if path.ends_with(".json") {
+        let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+        let obj = v.as_object_mut()?;
+        if obj.get("link_secret").is_none() {
+            return None;
+        }
+        obj.insert(
+            "link_secret".to_string(),
+            serde_json::Value::String(new_secret.to_string()),
+        );
+        return serde_json::to_string_pretty(&v).ok();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut hits = 0usize;
+    let mut in_section = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_section = true;
+        }
+        if !in_section {
+            let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+            if key == "link_secret" {
+                hits += 1;
+                if hits == 1 {
+                    // 连行尾一起换掉：只 push 内容不 push 换行，会把下一行**粘**到这一行尾巴上
+                    // —— 文件从这一行起就不再是 TOML，换身份反而把配置弄坏（现场实测撞到的）。
+                    out.push_str(&format!("link_secret = \"{new_secret}\"\n"));
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if hits == 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// 引擎报告 unloaded/sleeping 而 provider 没显式声明冷启动预算时的兜底值。
 pub const DEFAULT_COLD_START_MS: i64 = 120_000;
 
@@ -1867,7 +1953,10 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_dirs_from, merge_aliases, parse_alias_list, Config, EngineSpec};
+    use super::{
+        base_dirs_from, merge_aliases, parse_alias_list, replace_link_secret_text, Config,
+        EngineSpec,
+    };
     use std::collections::HashMap;
 
     fn lookup(m: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -3219,5 +3308,56 @@ mod tests {
             e2.to_string().contains("绝对路径"),
             "要给出可执行的修法：{e2}"
         );
+    }
+
+    /// 换发身份只动顶层那一行：`[[engine]]` 里的同名键是某条引擎自己的配置项。
+    #[test]
+    fn replace_link_secret_swaps_only_the_top_level_line() {
+        let src = "link_secret = \"old-secret-0000\"\nengine_base = \"http://127.0.0.1:11434\"\n\n[[engine]]\nlink_secret = \"engine-own-field-keep-me\"\nid = \"ollama\"\n";
+        let out = replace_link_secret_text("cfg.toml", src, "new-secret-1111")
+            .expect("顶层那一行该被换掉");
+        assert!(out.contains("link_secret = \"new-secret-1111\""), "{out}");
+        assert!(!out.contains("old-secret-0000"), "旧身份没清掉：{out}");
+        assert!(
+            out.contains("link_secret = \"engine-own-field-keep-me\""),
+            "段内的同名键被动了：{out}"
+        );
+        // 其它行一字不改：换身份不该顺手重排别人的配置。
+        assert!(out.contains("engine_base = \"http://127.0.0.1:11434\""), "{out}");
+        assert!(out.contains("id = \"ollama\""), "{out}");
+        // 行界必须还在：少一个换行，下一行就粘到这一行尾巴上，文件从这里起不再是 TOML。
+        assert!(
+            out.contains("link_secret = \"new-secret-1111\"\n"),
+            "换完不是一行一条：{out}"
+        );
+        let parsed: toml::Value = toml::from_str(&out).expect("换完还得是合法 TOML");
+        assert_eq!(
+            parsed.get("link_secret").and_then(|v| v.as_str()),
+            Some("new-secret-1111"),
+            "{out}"
+        );
+    }
+
+    /// 顶层没有 / 出现两次都不动：前者说明身份不在这里，后者说明哪条生效判定不了。
+    #[test]
+    fn replace_link_secret_refuses_when_absent_or_duplicated() {
+        assert!(
+            replace_link_secret_text("cfg.toml", "engine_base = \"http://x\"\n", "new-1").is_none(),
+            "顶层没有 link_secret 时不能凭空写一把"
+        );
+        let dup = "link_secret = \"a\"\nlink_secret = \"b\"\n";
+        assert!(
+            replace_link_secret_text("cfg.toml", dup, "new-1").is_none(),
+            "重复时不能挑一条改：{dup}"
+        );
+        assert!(
+            replace_link_secret_text("cfg.toml", "link_secret = \"a\"\n", "").is_none(),
+            "空的新身份不写"
+        );
+        // JSON 配置同样只认顶层字段。
+        let j = replace_link_secret_text("cfg.json", r#"{"link_secret":"old"}"#, "new-2")
+            .expect("JSON 顶层字段该被换掉");
+        assert!(j.contains("\"new-2\""), "{j}");
+        assert!(replace_link_secret_text("cfg.json", r#"{"account":"u"}"#, "new-2").is_none());
     }
 }

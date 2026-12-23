@@ -21,6 +21,11 @@ use crate::config::Config;
 /// 中心那条登记路由。放在这里而不是散在调用点里：排查时要知道桩到底打到了哪个 URL。
 pub const ENROLL_PATH: &str = "/satnet/enroll";
 
+/// 中心判定「这台机器那枚 link_secret 已作废」（节点在 web 上被删掉、或挪去别的账号）时
+/// 回的那一条，跟 HTTP 409 一起来。本地的登记标记认不出这件事 —— 只有中心知道。
+/// 把它单独起个名字，是因为它是登记这条路上**唯一桩能自己修**的拒绝：换一把身份。
+pub const RETIRED: &str = "link_secret_retired";
+
 /// 登记的结果分类。中心用 `status` 而不是「成功/失败」两态，是因为「复用了别人已登记的
 /// link_secret」与「新建」在成功里含义不同——前者往往意味着有人复制粘贴错了机器身份。
 #[derive(Debug)]
@@ -35,10 +40,14 @@ pub struct EnrollReply {
 ///
 /// 失败时把中心的判定字段逐条摊开打出来：登记只发生一次，运维不会去翻日志格式，
 /// 「中心到底为什么不肯认这台机器」必须当场可读。
-pub async fn enroll(cfg: &Config) -> anyhow::Result<()> {
+pub async fn enroll(cfg: &mut Config) -> anyhow::Result<()> {
     // 先看标记再看凭据：装机成功后 setup_key 已被抹掉，此时 `--enroll` 若直接抱怨
     // 「登记需要 setup-key」，运维会以为登记坏了、去 web 上再造一枚 key 重烧一遍。
-    if already_enrolled(&cfg.link_secret) {
+    // 带着 setup_key 重跑是另一回事：那种时刻通常是在 web 上把节点删了/挪走了，又照安装页
+    // 装一次。此时本机那枚 link_secret 已被中心作废，相信本地标记等于拿一把废钥匙一直敲门
+    // —— 日志里一串串 401、界面上永远「离线、一个模型都没有」，而唯一走通的出路是让人手工
+    // 删掉配置文件。带凭据就向中心复查一次（判定为作废则就地换发新身份，见 enroll_reply）。
+    if already_enrolled(&cfg.link_secret) && cfg.setup_key.trim().is_empty() {
         eprintln!(
             "[stubd] 本机已登记过（标记 {}），--enroll 不再打中心。\n  \
              换一台机器 = 换 link_secret；确认要重登记就删掉那个标记文件。",
@@ -54,8 +63,10 @@ pub async fn enroll(cfg: &Config) -> anyhow::Result<()> {
 }
 
 /// 真正干活的那一个：返回中心的回复，`ensure_enrolled` 要用里面的 node_id 写登记标记。
-async fn enroll_reply(cfg: &Config) -> anyhow::Result<EnrollReply> {
-    let setup_key = cfg.setup_key.trim();
+async fn enroll_reply(cfg: &mut Config) -> anyhow::Result<EnrollReply> {
+    // 拷一份出来：下面可能要就地换发 link_secret（要可变借用 cfg），让一个 trim() 的借用
+    // 跨过它，编译器不同意，而这里的语义本来也是「这次登记用哪枚凭据」定死在入口处。
+    let setup_key = cfg.setup_key.trim().to_string();
     if setup_key.is_empty() {
         anyhow::bail!(
             "登记需要 setup-key（--setup-key / SATNET_SETUP_KEY / 配置里的 setup_key）：\n  \
@@ -74,7 +85,22 @@ async fn enroll_reply(cfg: &Config) -> anyhow::Result<EnrollReply> {
         "[stubd] 登记到中心：POST {base}{ENROLL_PATH}（setup-key 来源 {}）",
         cfg.setup_key_source
     );
-    let reply = send_enroll(&base, &enroll_body(cfg, setup_key)).await?;
+    let mut reply = send_enroll(&base, &enroll_body(cfg, &setup_key)).await?;
+    if reply.status == RETIRED {
+        // 中心认得这台机器、只是那枚 link_secret 已作废 —— 这是登记这条路上唯一一种
+        // **桩自己能修**的拒绝：换一把身份，用同一枚 setup-key 再建一次档案。
+        replace_retired_identity(cfg).await?;
+        reply = send_enroll(&base, &enroll_body(cfg, &setup_key)).await?;
+        if reply.status != "created" {
+            anyhow::bail!(
+                "换发新身份后仍然登记不上：status={} reason={} \n  \
+                 新身份已经写进 {}；这一步失败通常是 setup-key 不对，或中心不允许建档。",
+                blank_to_none(&reply.status),
+                blank_to_none(&reply.reason),
+                cfg.config_path
+            );
+        }
+    }
     match reply.status.as_str() {
         "created" | "reused" | "exists" => {}
         other => {
@@ -123,24 +149,58 @@ async fn enroll_reply(cfg: &Config) -> anyhow::Result<EnrollReply> {
 /// 失败时返回错误让启动失败，而不是打一行警告继续跑：登记没成而继续跑，现象会是
 /// 「桩一直在线、日志一直显示拨不通/名单里没有本机」，那种状态最难排查。
 /// 中心此时已经给了明确判定，照着判定修就行。
-pub async fn ensure_enrolled(cfg: &Config) -> anyhow::Result<()> {
-    if already_enrolled(&cfg.link_secret) {
-        // 已经登记过就不再打中心。配置文件里可能还留着 setup-key（系统级安装的配置是
-        // root:stubd 0640，桩读得到、写不回去），这里只提醒一次「手动删掉那一行」。
-        if !cfg.setup_key.trim().is_empty()
-            && !crate::config::strip_setup_key_from_config(&cfg.config_path)
-        {
-            eprintln!(
-                "[stubd] 提示：本机已登记过（{}），不再向中心登记；配置里的 setup_key 删不掉（权限），\
-                 请手动删掉那一行 —— 那枚 key 能花钱。",
-                marker_path().display()
-            );
-        }
+pub async fn ensure_enrolled(cfg: &mut Config) -> anyhow::Result<()> {
+    // 只有「本机登记过」且「这次没带凭据」才相信本地标记；带 setup_key 重跑一定向中心复查
+    // 一次。那种时刻多半是节点在 web 上被删/挪走，本机那枚 link_secret 已作废 —— 相信标记
+    // 就是拿一把废钥匙一直敲门（现场看到的是「桩进程在跑、界面永远离线没有模型」）。
+    // 代价：系统级安装的配置删不掉 setup_key 时，每次启动会多一次登记请求；中心对同一把
+    // link_secret 是幂等的（回 exists），这个代价换掉「永远修不好的离线」是值得的。
+    if already_enrolled(&cfg.link_secret) && cfg.setup_key.trim().is_empty() {
         return Ok(());
     }
     let r = enroll_reply(cfg).await?;
     mark_enrolled(&cfg.link_secret, &r.node_id);
     Ok(())
+}
+
+/// 中心已作废本机 link_secret：就地换发一把新身份，写回配置文件，再把内存里那份也换掉。
+///
+/// 顺序是刻意的：**先写文件、再登记**。反过来（登记上了但文件写不回去）会让本机内存里是
+/// 新身份、盘上是旧身份 —— 下次启动又是一个「已作废」，而且这一回的日志和中心档案对不上号，
+/// 比原来更难查。写不回去就当场停下，并说清人要做什么。
+///
+/// 换身份等于换一台节点：中心会建一份新档案，旧档案和它的历史结算都不动，逐模型的供应选择
+/// 要在新档案上重新点一次 —— 这是必须让人看见的代价，不能偷偷替他决定。
+async fn replace_retired_identity(cfg: &mut Config) -> anyhow::Result<()> {
+    let fresh = new_link_secret();
+    if !crate::config::replace_link_secret_in_config(&cfg.config_path, &fresh) {
+        anyhow::bail!(
+            "中心已把本机那枚 link_secret 作废（节点被删除或挪走），但新身份没能写回 {}。\n  \
+             可能是这份配置里根本没有顶层 link_secret（身份不是从它来的）、那一行出现了不止一次、\n  \
+             或者权限不允许写（系统级安装时配置属于 root）。请人工处理：删掉那枚已作废的 link_secret\n  \
+             （或整份配置），再用 --setup-key 重跑一次安装器。",
+            cfg.config_path
+        );
+    }
+    eprintln!(
+        "[stubd] 本机那枚 link_secret 已被中心作废（节点被删除或挪走），本地登记标记不能当真：\n  \
+         已就地换发一把新身份并写回 {}。中心会把它当成一台**新节点**建档；\n  \
+         旧档案与它的历史结算不动，逐模型的供应选择要在新档案上重新点一次。",
+        cfg.config_path
+    );
+    cfg.link_secret = fresh;
+    Ok(())
+}
+
+/// 一把新的 link_secret（32 位十六进制，和安装器生成的同格式）。
+///
+/// 只用在「中心已作废旧身份」这一条路上：格式跟安装器一致，是为了让人无论从哪条路换身份，
+/// 中心那侧看到的都是同一种东西（长度上限、可打印 ASCII 这些校验也都过）。
+fn new_link_secret() -> String {
+    use rand::RngCore;
+    let mut buf = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 const MARKER_FILE: &str = "enroll.ok";
@@ -259,14 +319,56 @@ pub async fn send_enroll(
     let text = resp.body.read_all_text().await.unwrap_or_default();
     let status = resp.status;
     if !(200..300).contains(&status) {
+        let (code, message) = center_verdict(&text);
+        // 「本机 link_secret 已作废」是登记这条路上唯一桩能自己修的拒绝（换一把身份再来），
+        // 所以不在这里报错，而是当一次正常回复交回调用方判。
+        if code == RETIRED {
+            return Ok(EnrollReply {
+                status: code,
+                node_id: String::new(),
+                owner: String::new(),
+                reason: message,
+            });
+        }
         anyhow::bail!(
-            "登记被拒：HTTP {}{}{}",
+            "登记被拒：HTTP {}{}{}{}",
             status,
-            field(" reason", parse_field(&text, "reason")),
+            field(" code", code),
+            field(
+                " reason",
+                if message.is_empty() {
+                    parse_field(&text, "reason")
+                } else {
+                    message
+                }
+            ),
             field(" hint", parse_field(&text, "hint"))
         );
     }
     Ok(parse_reply(&text))
+}
+
+/// 中心那条登记路由的错误体是 `{"error":{"message":…,"code":…}}`；更早的口径（以及测试里的
+/// 假中心）用顶层 `status`/`reason`。两种都读：只认后者的话，真中心的判定到了桩这边只剩
+/// 一行「HTTP 409」，而丢掉的恰好是「为什么不肯认这台机器」。
+fn center_verdict(text: &str) -> (String, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (String::new(), String::new());
+    };
+    let err = v.get("error");
+    let code = err
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| v.get("status").and_then(|s| s.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let message = err
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| v.get("reason").and_then(|r| r.as_str()))
+        .unwrap_or("")
+        .to_string();
+    (code, message)
 }
 
 fn blank_to_none(s: &str) -> String {
@@ -559,6 +661,53 @@ max_concurrency = 2
             !req.contains("Authorization:"),
             "登记请求不该带 Authorization 头：{req}"
         );
+    }
+
+    /// 真中心的错误体是 `{"error":{"message":…,"code":…}}`。只读顶层 reason 的话，
+    /// 现场看到的就是「登记被拒：HTTP 403」而判定被丢掉。
+    #[test]
+    fn reads_the_center_error_shape_too() {
+        let (code, msg) = center_verdict(
+            r#"{"error":{"message":"link secret was retired","code":"link_secret_retired"}}"#,
+        );
+        assert_eq!(code, RETIRED, "作废这件事必须读得出来：{code}");
+        assert!(msg.contains("retired"), "判定文字要带回来：{msg}");
+        // 老口径（测试里的假中心、以及更早的中心）仍然认。
+        let (code2, msg2) = center_verdict(r#"{"ok":false,"status":"setup_key_rejected","reason":"无礼"}"#);
+        assert_eq!(code2, "setup_key_rejected");
+        assert_eq!(msg2, "无礼");
+        // 前端 HTML / 反代页面：什么都读不出，但不炸。
+        let (code3, _) = center_verdict("<html>502</html>");
+        assert_eq!(code3, "");
+    }
+
+    /// 「本机 link_secret 已作废」不在这里报错，而是当一次正常回复交回调用方 ——
+    /// 调用方据此换发新身份（见 replace_retired_identity）。这条交不出去，桩就只能一直 401。
+    #[tokio::test]
+    async fn retired_secret_comes_back_as_a_verdict_not_an_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"this link_secret was retired","code":"link_secret_retired"}}"#;
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let base = format!("http://{addr}");
+        let body = serde_json::json!({"setup_key":"sk-web-KEY","link_secret":"dead-secret"});
+        let reply = send_enroll(&base, &body).await.expect("作废要交回调用方，不是报错");
+        assert_eq!(reply.status, RETIRED);
+        assert!(reply.reason.contains("retired"), "带上中心的原话：{}", reply.reason);
+        let _ = server.await;
     }
 
     #[tokio::test]

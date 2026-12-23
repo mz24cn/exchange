@@ -1613,7 +1613,7 @@ async fn main() -> Result<()> {
     tls::install_crypto_provider();
 
     let cli = Cli::parse();
-    let cfg = Config::resolve(&cli)?;
+    let mut cfg = Config::resolve(&cli)?;
     let (cfg_dir, state_dir, dirs_src, dirs_fallback) = config::base_dirs();
 
     // 需求 8（长期证书 / 自建 CA 路线）：把私有 CA 根**追加**进进程级信任集。
@@ -1954,14 +1954,14 @@ async fn main() -> Result<()> {
     // 而卫星名单又要先有档案才取得到，所以必须先把档案落到中心。
     // 装了 setup_key 就顺手登记一次（成功即焚），省掉「先 --enroll 再启动」这一步。
     if cli.enroll {
-        enroll::enroll(&cfg).await?;
+        enroll::enroll(&mut cfg).await?;
         return Ok(());
     }
     if !cfg.setup_key.is_empty() {
         // 登记失败就直接让启动失败：档案没落成而继续跑，现象会是「桩一直在重连、
         // 名单里始终没有本机」——那种状态最难排查。中心此刻已给了明确 reason。
         // 登记成功后这一行就被删掉了，之后每次启动都不会再走这条路（只有一次副作用）。
-        enroll::ensure_enrolled(&cfg).await?;
+        enroll::ensure_enrolled(&mut cfg).await?;
     }
     if !cfg.node_id.is_empty() {
         eprintln!(
