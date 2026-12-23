@@ -1,6 +1,7 @@
 mod config;
 mod engine;
 mod enginepool;
+mod enroll;
 mod frames;
 mod httpclient;
 mod localapi;
@@ -1003,7 +1004,8 @@ mod tests {
     /// 而每台桩都会把日志刷成一堵 503 墙，盖掉真正那一行（已接入哪个卫星）。
     #[test]
     fn a_closed_center_is_not_retried_like_a_flaky_link() {
-        let why = "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 503 Service Unavailable \
+        let why =
+            "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 503 Service Unavailable \
                    — 服务端说：{\"error\":{\"code\":\"direct_tunnel_disabled\"}}";
         let (back, closed) = longer_backoff_if_center_closed(why, 8);
         assert!(closed, "{why}");
@@ -1032,7 +1034,8 @@ mod tests {
             .status(503)
             .body(Some(
                 b"direct tunnel is closed on this center (satnet.direct_tunnel_enabled=false); \
-                  pair via a satellite in the center-signed directory".to_vec(),
+                  pair via a satellite in the center-signed directory"
+                    .to_vec(),
             ))
             .unwrap();
         let msg = dial_error(WsError::Http(resp), "wss://x.ei.ac.cn/satnet/tunnel").to_string();
@@ -1274,7 +1277,11 @@ async fn dir_refresh_once(cfg: &Config, slot: &DirSlot) -> Result<satdir::Accept
     let mut floor = satdir::DirState {
         accepted_epoch: disk.accepted_epoch.max(slot.epoch()),
         accepted_at: 1,
-        fp: if mem_newer { slot.fp() } else { disk.fp.clone() },
+        fp: if mem_newer {
+            slot.fp()
+        } else {
+            disk.fp.clone()
+        },
     };
     // 老版本升级上来的桩：水位文件里没有指纹那一行。从本地缓存补一份，
     // 否则它永远接不进「同 epoch 的续期」，TTL 过完就没有名单可路由了。
@@ -1921,8 +1928,13 @@ async fn main() -> Result<()> {
     // 引擎与渠道类型必须一致：Ollama 引擎 → 中心用内置 Ollama 类型（原生 /api/chat），
     // 只有真的会讲 OpenAI 语义的引擎才配 OpenAI 类型。
     println!(
-        "[stubd] account={} node_id={} engine={} base={} api_key={} center={} group={} weight={} priority={} cold_start_ms={} sla_ttft_ms={}",
-        cfg.account,
+        "[stubd] setup_key={} node_id={} engine={} base={} api_key={} center={} group={} weight={} priority={} cold_start_ms={} sla_ttft_ms={}",
+        // 只报「有没有读到、从哪读到」，值本身不进这行 —— 这个输出会被贴进工单。
+        if cfg.setup_key.is_empty() {
+            "unset".to_string()
+        } else {
+            format!("set(source={})", cfg.setup_key_source)
+        },
         cfg.node_id,
         engine.name(),
         cfg.engine_base,
@@ -1934,15 +1946,26 @@ async fn main() -> Result<()> {
         if cfg.cold_start_ms > 0 { cfg.cold_start_ms } else { DEFAULT_COLD_START_MS },
         cfg.sla_ttft_ms
     );
-    // 归属必须显式：account 决定这台机器的收益进哪个账号。
-    if cfg.account.is_empty() {
-        eprintln!(
-            "[stubd] 警告：未配置 account（供应者账号名）。中心会把这台机器记到默认户头（SATNET_NODE_OWNER_USER_ID），收益可能进错账号。请在配置里写 account = \"<中心用户名>\" 或用 --account。"
-        );
+    // 归属由中心按 setup-key（用户的 web API key）定，桩这边不再要求 account。
+    // 老配置里还留着 account 的会在读配置时看到一条废弃提示（config.rs），这里不再重复唠叨。
+    //
+    // 装机登记：桩这辈子第一次联系中心走的是 HTTP（POST /satnet/enroll），不是隧道 ——
+    // 中心对没有档案的 link_secret 是拒拨的（direct 关着时连 Upgrade 都不做），
+    // 而卫星名单又要先有档案才取得到，所以必须先把档案落到中心。
+    // 装了 setup_key 就顺手登记一次（成功即焚），省掉「先 --enroll 再启动」这一步。
+    if cli.enroll {
+        enroll::enroll(&cfg).await?;
+        return Ok(());
+    }
+    if !cfg.setup_key.is_empty() {
+        // 登记失败就直接让启动失败：档案没落成而继续跑，现象会是「桩一直在重连、
+        // 名单里始终没有本机」——那种状态最难排查。中心此刻已给了明确 reason。
+        // 登记成功后这一行就被删掉了，之后每次启动都不会再走这条路（只有一次副作用）。
+        enroll::ensure_enrolled(&cfg).await?;
     }
     if !cfg.node_id.is_empty() {
         eprintln!(
-            "[stubd] 提示：显式 node_id={} 只用于对接不认识 account 的老中心；正常留空，由中心编号。",
+            "[stubd] 提示：显式 node_id={} 只在对接不认识 setup-key 的老中心时才需要；正常留空，由中心编号。",
             cfg.node_id
         );
     }

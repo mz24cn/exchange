@@ -49,7 +49,7 @@ for pair in "install-service:install-service.ps1" "uninstall-service:uninstall-s
     && ok "${base}.cmd 写死 powershell -NoProfile -ExecutionPolicy Bypass -File（不吃 .ps1 关联）" \
     || bad "${base}.cmd 没有 powershell -File：起不到绕开关联的作用"
   grep -q -- "-File \"%PS1%\" %\*" "$cmd" \
-    && ok "${base}.cmd 把命令行原样转给 .ps1（%\* —— 少了它 -Account/-Name 全丢）" \
+    && ok "${base}.cmd 把命令行原样转给 .ps1（%\* —— 少了它 -SetupKey/-Name 全丢）" \
     || bad "${base}.cmd 没转发 %*"
 
   # 提权检查：注册/删除开机计划任务需要管理员。这里刻意不用 `net session` —— 它靠

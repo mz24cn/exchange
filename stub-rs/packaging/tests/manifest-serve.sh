@@ -20,9 +20,16 @@ python3 - > "$TMPD/urls.txt" 2>"$TMPD/m.err" <<PY
 import json, os
 d = json.load(open(os.path.join(os.environ["TMPD"], "m.json")))
 arts = d.get('artifacts', [])
-want = {'linux-x86_64', 'linux-arm64', 'windows-x86_64', 'macos-x86_64', 'macos-arm64'}
 got = {a['target'] for a in arts}
-assert got == want, f'平台不齐: {sorted(got)}'
+want = {'linux-x86_64', 'linux-arm64', 'windows-x86_64', 'macos-x86_64', 'macos-arm64'}
+# 平台可以缺，但必须**写在清单里**：not_buildable_here 里点名 + 给原因，首页才会显示
+# 一行「这版没做出来」。凭空少一行（0.1.18 的 macOS 就是这种情况：Linux 出不了 Mach-O，
+# 要等 mac runner）比整份清单缺失更难被发现——用户只会当成「这个中心没有 mac 版」。
+skipped = {s.get('target') for s in d.get('not_buildable_here', [])}
+assert got | skipped == want, f'平台不齐也没写明: 有包={sorted(got)} 声明缺={sorted(skipped)}'
+assert skipped <= want, f'清单里声明了不认识的平台: {sorted(skipped - want)}'
+for s in d.get('not_buildable_here', []):
+    assert (s.get('reason') or '').strip(), f'{s.get("target")} 被跳过却没写原因'
 assert all(a.get('sha256') and a.get('bytes', 0) > 0 for a in arts), '缺 sha256/bytes'
 assert d.get('default_center_url') == 'wss://x.ei.ac.cn/satnet/tunnel', d.get('default_center_url')
 print('OKJSON')
@@ -30,7 +37,7 @@ for a in arts:
     print(a['target'], a['file'])
 PY
 if grep -q '^OKJSON$' "$TMPD/urls.txt"; then
-  say_ok "JSON 有效、5 个平台、sha256/bytes 齐全、default_center_url=wss://x.ei.ac.cn/satnet/tunnel"
+  say_ok "JSON 有效、五个平台要么有包要么在 not_buildable_here 里写明、sha256/bytes 齐全、default_center_url 正确"
 else
   say_no "清单内容校验: $(head -2 "$TMPD/m.err" | tr '\n' ' ')"
 fi

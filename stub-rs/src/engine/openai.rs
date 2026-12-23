@@ -28,27 +28,28 @@ impl OpenAI {
 
         // llama-server 的 /props 会告诉我们引擎是不是在「闲时睡眠」（模型已卸载）。
         // 这类实例靠卸载换显存来最大化共享，第一次用要等加载，属需要披露的正常状态。
-        let sleeping = match crate::httpclient::get(
-            &super::openai_root(&self.base),
-            "/props",
-            &self.api_key,
-        )
-        .await
-        {
-            Ok(mut r) if r.status == 200 => {
-                let t = r.body.read_all_text().await.unwrap_or_default();
-                serde_json::from_str::<Value>(&t)
-                    .ok()
-                    .and_then(|p| p.get("is_sleeping").and_then(|x| x.as_bool()))
-                    .unwrap_or(false)
-            }
-            _ => false,
-        };
+        let sleeping =
+            match crate::httpclient::get(&super::openai_root(&self.base), "/props", &self.api_key)
+                .await
+            {
+                Ok(mut r) if r.status == 200 => {
+                    let t = r.body.read_all_text().await.unwrap_or_default();
+                    serde_json::from_str::<Value>(&t)
+                        .ok()
+                        .and_then(|p| p.get("is_sleeping").and_then(|x| x.as_bool()))
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
 
         let mut out = Vec::new();
         if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
             for m in arr {
-                let id = m.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let id = m
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if id.is_empty() {
                     continue;
                 }
@@ -147,7 +148,11 @@ fn upstream_model(m: &str) -> String {
 fn rewrite_body(body: &Value) -> String {
     let mut b = body.clone();
     if let Some(obj) = b.as_object_mut() {
-        if let Some(model) = obj.get("model").and_then(|x| x.as_str()).map(|s| s.to_string()) {
+        if let Some(model) = obj
+            .get("model")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+        {
             obj.insert("model".into(), json!(upstream_model(&model)));
         }
         let stream = obj.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);

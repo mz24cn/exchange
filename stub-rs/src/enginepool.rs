@@ -161,12 +161,18 @@ impl Pool {
             );
             return 0;
         }
-        g.gates.insert(scope.to_string(), Gate::new(max_concurrency));
+        g.gates
+            .insert(scope.to_string(), Gate::new(max_concurrency));
         max_concurrency
     }
 
     /// 拿一个名额。拿不到就**立刻**失败（不排队）：让上游换节点比让请求挂到超时好。
-    pub fn try_admit(&self, scope: &str, want_max: usize, source: &str) -> Result<Reservation, Refusal> {
+    pub fn try_admit(
+        &self,
+        scope: &str,
+        want_max: usize,
+        source: &str,
+    ) -> Result<Reservation, Refusal> {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -174,7 +180,9 @@ impl Pool {
         // 没登记过的 scope 也可以在准入时顺手建闸，但**不能绕过 scope 表上限**：
         // base 写错（每笔请求一个拼写）会把这张表变成无界增长，最后炸的是内存。
         if !g.gates.contains_key(scope) && g.gates.len() >= MAX_SCOPES {
-            eprintln!("[stubd] 闸：scope 数已达 {MAX_SCOPES}，拒绝准入 {scope}（不给未登记的引擎开门）");
+            eprintln!(
+                "[stubd] 闸：scope 数已达 {MAX_SCOPES}，拒绝准入 {scope}（不给未登记的引擎开门）"
+            );
             return Err(Refusal {
                 code: "gate_closed",
                 message: format!("引擎 {scope} 未登记，且 scope 表已满（{MAX_SCOPES}）"),
@@ -184,7 +192,10 @@ impl Pool {
                 holders: Vec::new(),
             });
         }
-        let gate = g.gates.entry(scope.to_string()).or_insert_with(|| Gate::new(want_max));
+        let gate = g
+            .gates
+            .entry(scope.to_string())
+            .or_insert_with(|| Gate::new(want_max));
         let max = gate.configured.min(want_max);
         if max == 0 {
             gate.rejected += 1;
@@ -315,12 +326,24 @@ mod tests {
 
     #[test]
     fn same_engine_with_different_spellings_is_one_gate() {
-        assert_eq!(scope_id("openai", "http://127.0.0.1:9099/v1"), scope_id("openai", "http://127.0.0.1:9099"));
-        assert_eq!(scope_id("openai", "http://LOCALHOST:8000/"), scope_id("openai", "http://localhost:8000"));
+        assert_eq!(
+            scope_id("openai", "http://127.0.0.1:9099/v1"),
+            scope_id("openai", "http://127.0.0.1:9099")
+        );
+        assert_eq!(
+            scope_id("openai", "http://LOCALHOST:8000/"),
+            scope_id("openai", "http://localhost:8000")
+        );
         // 端口不同 = 不同引擎（llama-server 常见的多端口），不该合池。
-        assert_ne!(scope_id("openai", "http://h:8000"), scope_id("openai", "http://h:8001"));
+        assert_ne!(
+            scope_id("openai", "http://h:8000"),
+            scope_id("openai", "http://h:8001")
+        );
         // ollama 与 openai 指向同一个 base 时仍然同池（同一个进程）：区别只在协议，不在机器。
-        assert_eq!(scope_id("ollama", "http://h:11434"), "ollama:http://h:11434");
+        assert_eq!(
+            scope_id("ollama", "http://h:11434"),
+            "ollama:http://h:11434"
+        );
     }
 
     /// 需求 2 的硬阈：同一 scope 上两条隧道 + 一个本地入口，每脉都说 max=1，
@@ -377,12 +400,18 @@ mod tests {
         assert_eq!(err.active, 1);
         assert_eq!(err.max, 1);
         assert_eq!(err.holders, vec!["local".to_string()]);
-        assert!(err.message.contains("local"), "消息要能给人看：{}", err.message);
+        assert!(
+            err.message.contains("local"),
+            "消息要能给人看：{}",
+            err.message
+        );
         // 恢复：本地释放后卫星立刻能接单（需求 6 的「恢复后可接单」）。
         drop(local);
         assert_eq!(pool.capacity(SCOPE).active, 0);
         assert_eq!(pool.capacity(SCOPE).state(), "idle");
-        let _sat = pool.try_admit(SCOPE, 1, "tunnel:sat-a").expect("释放后卫星可接单");
+        let _sat = pool
+            .try_admit(SCOPE, 1, "tunnel:sat-a")
+            .expect("释放后卫星可接单");
     }
 
     /// 上报竞态：卫星看到的那一帧是真的，但派单落地时本地已把名额拿走。
@@ -396,7 +425,9 @@ mod tests {
         // 本地先拿走（卫星那侧的视图还停在 idle）。
         let local = pool.try_admit(SCOPE, 1, "local").expect("local");
         // 卫星按陈旧上报派下来：必须被拒。
-        let err = pool.try_admit(SCOPE, 1, "tunnel:sat-a").expect_err("陈旧上报不得超卖");
+        let err = pool
+            .try_admit(SCOPE, 1, "tunnel:sat-a")
+            .expect_err("陈旧上报不得超卖");
         assert_eq!(err.code, "satnet_busy");
         assert_eq!(pool.capacity(SCOPE).peak, 1, "引擎并发峰值不能超过闸");
         drop(local);
@@ -469,7 +500,8 @@ mod tests {
             hs.push(std::thread::spawn(move || {
                 if i % 2 == 0 {
                     for _ in 0..40 {
-                        if let Ok(r) = pool.try_admit(SCOPE, MAX, &format!("tunnel:sat-{}", i % 3)) {
+                        if let Ok(r) = pool.try_admit(SCOPE, MAX, &format!("tunnel:sat-{}", i % 3))
+                        {
                             std::thread::sleep(std::time::Duration::from_micros(200));
                             drop(r);
                         }
@@ -493,7 +525,10 @@ mod tests {
             let _ = h.join();
         }
         let c = pool.capacity(SCOPE);
-        assert!(!bad.load(std::sync::atomic::Ordering::Relaxed), "快照脉反/超卖：{c:?}");
+        assert!(
+            !bad.load(std::sync::atomic::Ordering::Relaxed),
+            "快照脉反/超卖：{c:?}"
+        );
         assert!(c.peak <= MAX, "峰值 {} 超过闸上限 {MAX}", c.peak);
     }
 

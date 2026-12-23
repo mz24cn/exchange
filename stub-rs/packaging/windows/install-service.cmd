@@ -7,7 +7,7 @@ rem the user must read in Chinese is printed by install-service.ps1 (UTF-8 with
 rem BOM), never from here.  https://x.ei.ac.cn/help/ops-en
 rem
 rem Why this file exists (user report, 0.1.7): at a cmd.exe prompt, typing
-rem     .\install-service.ps1 -Account mike ...
+rem     .\install-service.ps1 -SetupKey sk-xxxx ...
 rem does NOT have to run PowerShell at all.  The default "Open" verb for .ps1
 rem on a lot of Windows installs is Notepad (it is what double-clicking a .ps1
 rem in Explorer does), so cmd hands the script to an editor: zero output, no

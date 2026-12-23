@@ -218,10 +218,7 @@ pub fn visible_name(m: &EngineModel) -> &str {
 pub fn native_id_of(raw: &str) -> String {
     let mut h = Sha256::new();
     h.update(raw.as_bytes());
-    h.finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `*` 通配匹配（`qwen2.5*`、`*embed*`）。`*` 之外的片段按顺序出现即可。
@@ -558,7 +555,10 @@ mod tests {
         // 混合分隔符（PowerShell 里两种都会出现）
         assert_eq!(c("D:\\models/sub/x.gguf").as_deref(), Some("x"));
         // 只给了文件名（在 cwd 里起的 llama-server）
-        assert_eq!(c("UI-Venus-2-9B-Q6_K_L.gguf").as_deref(), Some("UI-Venus-2-9B-Q6_K_L"));
+        assert_eq!(
+            c("UI-Venus-2-9B-Q6_K_L.gguf").as_deref(),
+            Some("UI-Venus-2-9B-Q6_K_L")
+        );
         // 不带后缀的裸目录名不是路径，不动
         assert_eq!(c("UI-Venus-2-9B"), Some("UI-Venus-2-9B".to_string()));
     }
@@ -578,10 +578,14 @@ mod tests {
             "org/Mistral-7B-Instruct-v0.2-GGUF",
             "registry.cn-hangzhou.aliyuncs.com/library/x:latest",
         ] {
-            assert_eq!(c(raw).as_deref(), Some(raw), "{} 是命名空间，不该被去掉", raw);
+            assert_eq!(
+                c(raw).as_deref(),
+                Some(raw),
+                "{} 是命名空间，不该被去掉",
+                raw
+            );
         }
     }
-
 
     /// 合法引擎 id 一个字符都不动：这里的 `/` 是命名空间，不是目录。
     #[test]
@@ -611,14 +615,24 @@ mod tests {
         for raw in ["", "   "] {
             assert_eq!(platform_name(raw), Err(Skip::Empty), "`{raw}`");
         }
-        for raw in ["/root/models/", "/", "\\", "C:\\", "C:/", "/root/models/.gguf"] {
+        for raw in [
+            "/root/models/",
+            "/",
+            "\\",
+            "C:\\",
+            "C:/",
+            "/root/models/.gguf",
+        ] {
             assert_eq!(platform_name(raw), Err(Skip::NoName), "`{raw}`");
         }
         // 中心把模型清单按逗号拼接，逗号名字必须先挡住
         assert_eq!(platform_name("a,b"), Err(Skip::Uncarriable));
         assert_eq!(platform_name("x\ty"), Err(Skip::Uncarriable));
         assert_eq!(platform_name("x\ny"), Err(Skip::Uncarriable));
-        assert_eq!(platform_name("/root/mo dels/a,b.gguf"), Err(Skip::Uncarriable));
+        assert_eq!(
+            platform_name("/root/mo dels/a,b.gguf"),
+            Err(Skip::Uncarriable)
+        );
     }
 
     /// 重名去重：留引擎顺序里的第一个，并说清撞了谁。
@@ -647,11 +661,16 @@ mod tests {
         assert_eq!(names, vec!["UI-Venus-2-9B-Q6_K_L", "qwen2.5:1.5b"]);
         assert_eq!(kept[0].name, "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
         assert!(
-            notes.iter().any(|n| n.contains("与") && n.contains("UI-Venus-2-9B-Q6_K_L")),
+            notes
+                .iter()
+                .any(|n| n.contains("与") && n.contains("UI-Venus-2-9B-Q6_K_L")),
             "去重说明里没点名撞了谁：{notes:?}"
         );
         // 引擎按路径报名很常见（同一份权重拷了两个目录）：说明要截断，别刷屏
-        assert!(notes.iter().all(|n| n.chars().count() < 220), "去重说明过长：{notes:?}");
+        assert!(
+            notes.iter().all(|n| n.chars().count() < 220),
+            "去重说明过长：{notes:?}"
+        );
     }
 
     /// 上报帧与目录的分工：目录里一个对外名字一条（同名的两条算力也卖不出两份），
@@ -680,9 +699,16 @@ mod tests {
         let reported: Vec<&str> = report.iter().map(visible_name).collect();
         assert_eq!(reported, vec!["a", "a"], "撞名的两条都得上报：{report:?}");
         let raws: Vec<&str> = report.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(raws, vec!["a", "a"], "上报帧里 name 也是规范名：新桩不外发本机路径");
         assert_eq!(
-            report.iter().map(|m| m.native_id.as_str()).collect::<Vec<_>>(),
+            raws,
+            vec!["a", "a"],
+            "上报帧里 name 也是规范名：新桩不外发本机路径"
+        );
+        assert_eq!(
+            report
+                .iter()
+                .map(|m| m.native_id.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 // sha256("/root/models/a.gguf") —— 与中心 satnet/nodes.go::nativeModelID 同一算法
                 "ba3de600ed2e8477f454c2dc8dca79576e4713fc7c986f114d55ad7542d1def7",
@@ -692,7 +718,9 @@ mod tests {
             "撞名的两条各自带原生 ID：中心只认这个摘要接旧登记名字上的停供"
         );
         assert!(
-            notes.iter().any(|n| n.contains("同一个对外名字") && n.contains("/srv/models/a.gguf")),
+            notes
+                .iter()
+                .any(|n| n.contains("同一个对外名字") && n.contains("/srv/models/a.gguf")),
             "撞名要在日志里点名：{notes:?}"
         );
 
@@ -715,7 +743,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let policy = Policy::new(vec![], vec!["secret*".into()], vec![("x".into(), "public-x".into())]);
+        let policy = Policy::new(
+            vec![],
+            vec!["secret*".into()],
+            vec![("x".into(), "public-x".into())],
+        );
         let (report, _) = policy.publish_report(ms);
         assert_eq!(report.len(), 1);
         assert_eq!(visible_name(&report[0]), "public-x");
@@ -764,7 +796,10 @@ mod tests {
         let (report, _) = Policy::default().publish_report(ms);
         let frame = serde_json::to_string(&report).expect("序列化上报帧");
         for raw in ["/root/models/a.gguf", "D:\\models\\Bartender-7B.gguf"] {
-            assert!(!frame.contains(raw), "上报帧里出现了本机路径 {raw}：{frame}");
+            assert!(
+                !frame.contains(raw),
+                "上报帧里出现了本机路径 {raw}：{frame}"
+            );
         }
         let names: Vec<&str> = report
             .iter()
@@ -782,7 +817,10 @@ mod tests {
             ],
             "name 与 platform_model 都必须是规范名"
         );
-        assert_eq!(report[1].native_id, "", "规范名 == 引擎原串：没有要接的旧选择");
+        assert_eq!(
+            report[1].native_id, "",
+            "规范名 == 引擎原串：没有要接的旧选择"
+        );
         assert_eq!(report[0].native_id, native_id_of("/root/models/a.gguf"));
         // 摘要确定、只对确切原串负责：路径不同 = 摘要不同，不做任何「像不像」的判断
         assert_eq!(
@@ -818,7 +856,10 @@ mod tests {
     #[test]
     fn cold_budget_lookup_covers_the_names_that_can_come_back() {
         let keys = lookup_keys("/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
-        assert!(keys.contains(&"UI-Venus-2-9B-Q6_K_L".to_string()), "{keys:?}");
+        assert!(
+            keys.contains(&"UI-Venus-2-9B-Q6_K_L".to_string()),
+            "{keys:?}"
+        );
         assert!(keys.contains(&"/root/models/UI-Venus-2-9B-Q6_K_L.gguf".to_string()));
 
         let keys = lookup_keys("ollama/qwen2.5:1.5b");
@@ -826,9 +867,17 @@ mod tests {
 
         // 带端口 / 命名空间的合法 id 不是 `ollama/` 前缀，剥了会造出一个假名字
         let keys = lookup_keys("localhost:5000/mymodel:latest");
-        assert_eq!(keys, vec!["localhost:5000/mymodel:latest".to_string()], "{keys:?}");
+        assert_eq!(
+            keys,
+            vec!["localhost:5000/mymodel:latest".to_string()],
+            "{keys:?}"
+        );
         let keys = lookup_keys("hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M");
-        assert_eq!(keys, vec!["hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M".to_string()], "{keys:?}");
+        assert_eq!(
+            keys,
+            vec!["hf.co/bartowski/UI-Venus-2-9B-GGUF:Q4_K_M".to_string()],
+            "{keys:?}"
+        );
 
         // 去重：同一名字不重复查
         let keys = lookup_keys("qwen2.5:1.5b");
@@ -840,7 +889,10 @@ mod tests {
     fn names_are_not_case_folded_or_transliterated() {
         assert_eq!(c("/models/文心-7B.gguf").as_deref(), Some("文心-7B"));
         assert_eq!(c("D:\\模型\\X.gguf").as_deref(), Some("X"));
-        assert_eq!(c("MiXeD-Case-Q6_K_L.gguf").as_deref(), Some("MiXeD-Case-Q6_K_L"));
+        assert_eq!(
+            c("MiXeD-Case-Q6_K_L.gguf").as_deref(),
+            Some("MiXeD-Case-Q6_K_L")
+        );
         assert_eq!(c("  qwen2.5:1.5b  ").as_deref(), Some("qwen2.5:1.5b"));
         assert_eq!(c("UI Venus 2 9B.gguf").as_deref(), Some("UI Venus 2 9B"));
     }

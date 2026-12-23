@@ -1,0 +1,468 @@
+//! 装机登记（enroll）—— 桩**这辈子第一次**联系中心时走的那条 HTTP 路。
+//!
+//! 为什么需要一条独立于隧道的路：隧道入口对没有档案的 link_secret 是**拒绝**的
+//! （satnet.direct_tunnel_enabled=false 时连 WebSocket Upgrade 都不做，直接 503），
+//! 而取卫星名单 `/satnet/directory` 的前提是中心已经认了这个 link_secret（那条路径要先鉴权）。
+//! 于是「新桩必须先有档案才能拿名单、必须先拿名单才能拨通中心」是个闭环死锁 —— 现场表现就是
+//! 新桩一边刷「卫星名单一条都拿不到」、一边对中心吃 503，永远起不来。登记这条路就是把这个环
+//! 从外面剪断：它不碰隧道、不占配额、不计量，只把「这把 link_secret 属于哪个账号」这一件事落到档案里。
+//!
+//! 所有权由用户的 **web API key**（setup-key）断言，不是另一枚专用凭据：装机的人手里本来就有
+//! 那枚 key（他在 web 上就是用这把 key 消费的），不需要中心再发一次什么。中心拿它查到 user_id，
+//! 直接写进 provider_nodes.owner_user_id —— 于是 web 上的账号、结算 payout 的账号、roster 里的
+//! owner 是同一个账号，不用维护第二套映射。中心**不保存**这把 key（只读它认不认）。
+//!
+//! 用完即焚：登记成功之后 setup_key 从配置文件里删掉（`config::strip_setup_key_from_config`）。
+//! 后续的权利义务全在 link_secret 上，那枚能花钱的 key 不该长期躺在别人机器的配置里。
+//! 一台机器换一次：多台机器就是同一个 setup-key 换多把各自生成的 link_secret。
+
+use crate::config::Config;
+
+/// 中心那条登记路由。放在这里而不是散在调用点里：排查时要知道桩到底打到了哪个 URL。
+pub const ENROLL_PATH: &str = "/satnet/enroll";
+
+/// 登记的结果分类。中心用 `status` 而不是「成功/失败」两态，是因为「复用了别人已登记的
+/// link_secret」与「新建」在成功里含义不同——前者往往意味着有人复制粘贴错了机器身份。
+#[derive(Debug)]
+pub struct EnrollReply {
+    pub status: String,
+    pub node_id: String,
+    pub owner: String,
+    pub reason: String,
+}
+
+/// 登记一次。返回 Ok 表示中心已经把这台机器的 link_secret 落成档案（新建或复用）。
+///
+/// 失败时把中心的判定字段逐条摊开打出来：登记只发生一次，运维不会去翻日志格式，
+/// 「中心到底为什么不肯认这台机器」必须当场可读。
+pub async fn enroll(cfg: &Config) -> anyhow::Result<()> {
+    let r = enroll_reply(cfg).await?;
+    // 手工 `--enroll` 也要落标记：否则这台机器每次开机都会再登一遍（中心只会回「已存在」，
+    // 但「已经登过」这件事在桩这边应该看得见、查得到）。
+    mark_enrolled(&cfg.link_secret, &r.node_id);
+    Ok(())
+}
+
+/// 真正干活的那一个：返回中心的回复，`ensure_enrolled` 要用里面的 node_id 写登记标记。
+async fn enroll_reply(cfg: &Config) -> anyhow::Result<EnrollReply> {
+    let setup_key = cfg.setup_key.trim();
+    if setup_key.is_empty() {
+        anyhow::bail!(
+            "登记需要 setup-key（--setup-key / SATNET_SETUP_KEY / 配置里的 setup_key）：\n  \
+             它就是你在 web 上用的那枚 API key，中心靠它确定这台机器属于哪个账号。\n  \
+             登记完就会被从配置里删掉，不需要也不应该长期留着。"
+        );
+    }
+    if cfg.link_secret.trim().is_empty() {
+        anyhow::bail!(
+            "本机没有 link_secret（配置里没写，也没在 state_dir 下生成）—— 登记没有东西可登记。\n  \
+             正常启动时会自动生成一把；用 --enroll 单独登记请先确认 config 里能读到 link_secret。"
+        );
+    }
+    let base = crate::config::enroll_http_base(&cfg.center_url);
+    eprintln!(
+        "[stubd] 登记到中心：POST {base}{ENROLL_PATH}（setup-key 来源 {}）",
+        cfg.setup_key_source
+    );
+    let reply = send_enroll(&base, &cfg.link_secret, setup_key).await?;
+    match reply.status.as_str() {
+        "created" | "reused" | "exists" => {}
+        other => {
+            anyhow::bail!(
+                "中心拒绝登记：status={other} reason={} node_id={}",
+                blank_to_none(&reply.reason),
+                blank_to_none(&reply.node_id)
+            );
+        }
+    }
+    eprintln!(
+        "[stubd] 登记成功：{} node_id={} owner={}",
+        match reply.status.as_str() {
+            "created" => "新建档案",
+            "reused" => "复用了既有档案（本机 link_secret 之前已登记过）",
+            _ => "档案已存在",
+        },
+        reply.node_id,
+        blank_to_none(&reply.owner)
+    );
+    // 用后即焚。删不掉不算失败：中心已经建好档，之后每一帧只验 link_secret；
+    // 但必须说清「这台机器上还剩一份能花钱的 key」，那是运维该知道的尾巴。
+    if cfg.setup_key_source == "config file" {
+        if crate::config::strip_setup_key_from_config(&cfg.config_path) {
+            eprintln!(
+                "[stubd] setup-key 已从 {} 删除（用后即焚）：往后这台机器的身份只有 link_secret",
+                cfg.config_path
+            );
+        } else {
+            eprintln!(
+                "[stubd] ⚠ setup-key 没能从 {} 删掉，请手动删除那一行：那枚 key 能花钱，不该留在机器上",
+                cfg.config_path
+            );
+        }
+    } else {
+        eprintln!(
+            "[stubd] setup-key 来自 {source}，不落配置文件 —— 进程退出就没了（本来就是设计如此）",
+            source = cfg.setup_key_source
+        );
+    }
+    Ok(reply)
+}
+
+/// 自动登记：装了 setup-key 就顺手把档案落到中心，省掉「先 --enroll 再启动」这一步。
+///
+/// 失败时返回错误让启动失败，而不是打一行警告继续跑：登记没成而继续跑，现象会是
+/// 「桩一直在线、日志一直显示拨不通/名单里没有本机」，那种状态最难排查。
+/// 中心此时已经给了明确判定，照着判定修就行。
+pub async fn ensure_enrolled(cfg: &Config) -> anyhow::Result<()> {
+    if already_enrolled(&cfg.link_secret) {
+        // 已经登记过就不再打中心。配置文件里可能还留着 setup-key（系统级安装的配置是
+        // root:stubd 0640，桩读得到、写不回去），这里只提醒一次「手动删掉那一行」。
+        if !cfg.setup_key.trim().is_empty()
+            && !crate::config::strip_setup_key_from_config(&cfg.config_path)
+        {
+            eprintln!(
+                "[stubd] 提示：本机已登记过（{}），不再向中心登记；配置里的 setup_key 删不掉（权限），\
+                 请手动删掉那一行 —— 那枚 key 能花钱。",
+                marker_path().display()
+            );
+        }
+        return Ok(());
+    }
+    let r = enroll_reply(cfg).await?;
+    mark_enrolled(&cfg.link_secret, &r.node_id);
+    Ok(())
+}
+
+const MARKER_FILE: &str = "enroll.ok";
+
+/// 登记标记放在状态目录，不放配置文件旁边：系统级安装下配置是 root:stubd 0640，
+/// 服务用户写不回去；状态目录是安装器建好的 0700，属主就是跑服务的那个人。
+fn marker_dir() -> std::path::PathBuf {
+    let (_, state, _, _) = crate::config::base_dirs();
+    state
+}
+
+pub fn marker_path() -> std::path::PathBuf {
+    marker_dir().join(MARKER_FILE)
+}
+
+fn secret_digest(link_secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(link_secret.trim().as_bytes());
+    let mut s = String::with_capacity(64);
+    for b in h.iter() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn mark_enrolled(link_secret: &str, node_id: &str) {
+    mark_in(&marker_dir(), link_secret, node_id)
+}
+
+fn mark_in(dir: &std::path::Path, link_secret: &str, node_id: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    // 写失败不报错：标记只是「别再打中心」的缓存，不是身份本体。最坏情况是下次启动
+    // 多登记一次，而中心对同一把 link_secret 是幂等的。
+    let _ = std::fs::write(
+        dir.join(MARKER_FILE),
+        format!("v1 {} {}\n", secret_digest(link_secret), node_id),
+    );
+}
+
+/// 这把 link_secret 是否已经在中心落过档。
+///
+/// 为什么必须有这个标记：系统级安装的配置文件桩写不回去，「用后即焚」必然失败，
+/// setup_key 会长期留在配置里；没有标记的话每次启动都重新登记一遍 —— 进程崩溃重启、
+/// 或中心侧 429/5xx 时，「登记失败 → 拒绝启动」会把一台本来健康的节点锁死。
+/// 标记按 link_secret 摘要绑定：换了 secret（等于换一台节点）标记自动失效，
+/// 不会把新身份误当成「已登记」。
+pub fn already_enrolled(link_secret: &str) -> bool {
+    already_enrolled_in(&marker_dir(), link_secret)
+}
+
+fn already_enrolled_in(dir: &std::path::Path, link_secret: &str) -> bool {
+    match std::fs::read_to_string(dir.join(MARKER_FILE)) {
+        Ok(text) => text
+            .trim_start()
+            .starts_with(&format!("v1 {}", secret_digest(link_secret))),
+        Err(_) => false,
+    }
+}
+
+/// 发一次登记请求并解析中心回复。抽成独立函数只为了能被测：中心那条路由的字段名
+/// （setup_key / link_secret / status / owner / reason）写错了，编译器和 Go 那边都不会发现。
+pub async fn send_enroll(
+    center_base: &str,
+    link_secret: &str,
+    setup_key: &str,
+) -> anyhow::Result<EnrollReply> {
+    // 凭据放在请求体里，不走 Authorization 头：中心那条路由读的就是 body.setup_key，
+    // 顺手把用户 key 拼进 Authorization 头反而会把「中心到底看了哪一份」搞成两处。
+    let body = serde_json::json!({"setup_key": setup_key, "link_secret": link_secret});
+    let mut resp =
+        match crate::httpclient::post_json(center_base, ENROLL_PATH, &body.to_string(), "").await {
+            Ok(r) => r,
+            Err(e) => {
+                // 连不上与「中心拒绝」是两类故障：前者要看 DNS/端口/证书，后者要看 reason 字段。
+                // 混在一起报，运维会去查防火墙，而真正的问题是 setup-key 打错了。
+                anyhow::bail!(
+                    "登记请求发不出去：POST {center_base}{ENROLL_PATH} —— {e}\n  \
+                 这条路径必须是中心的 **http(s)** 地址（不是隧道地址）；\
+                 直连隧道关着不影响它，它不在隧道上。"
+                )
+            }
+        };
+    let text = resp.body.read_all_text().await.unwrap_or_default();
+    let status = resp.status;
+    if !(200..300).contains(&status) {
+        anyhow::bail!(
+            "登记被拒：HTTP {}{}{}",
+            status,
+            field(" reason", parse_field(&text, "reason")),
+            field(" hint", parse_field(&text, "hint"))
+        );
+    }
+    Ok(parse_reply(&text))
+}
+
+fn blank_to_none(s: &str) -> String {
+    if s.trim().is_empty() {
+        "（中心未给出）".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn field(label: &str, v: String) -> String {
+    if v == "-" {
+        String::new()
+    } else {
+        format!("{label}={v}")
+    }
+}
+
+/// 中心回复：`{"ok":true,"status":"created","node_id":"node-…","owner":"mike","user_id":29}`
+/// 或 `{"ok":false,"status":"setup_key_rejected","reason":"…"}`。
+/// 字段缺失不报错 —— 中心换了字段名是「看不出新字段叫什么」，不是「登记没成」；
+/// status 拿不到时按空串处理，调用方那里会以「未知 status」失败，不会静默当成成功。
+pub fn parse_reply(text: &str) -> EnrollReply {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return EnrollReply {
+            status: String::new(),
+            node_id: String::new(),
+            owner: String::new(),
+            reason: format!("（回复不是 JSON：{}）", truncate(text)),
+        };
+    };
+    let get = |k: &str| -> String {
+        match v.get(k) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::Bool(b)) => b.to_string(),
+            _ => String::new(),
+        }
+    };
+    let mut reason = get("reason");
+    if reason.is_empty() {
+        // 中心带 hint 的场景（例如 link_secret 被换过一次、档案在删除冷却里）：
+        // 只报 status 等于没报，因为 status 是内部码。
+        reason = get("hint");
+    }
+    EnrollReply {
+        status: get("status"),
+        node_id: get("node_id"),
+        owner: get("owner"),
+        reason,
+    }
+}
+
+/// 从可能的 JSON 回复里抠一个字段，抠不到就返回 "-"（HTTP 错误那条路上可能连 body 都没有）。
+fn parse_field(text: &str, key: &str) -> String {
+    let Some(v) = text
+        .trim()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<serde_json::Value>(text))
+    else {
+        return if text.trim().is_empty() {
+            "-".to_string()
+        } else {
+            truncate(text)
+        };
+    };
+    match v.ok().and_then(|v| v.get(key).cloned()) {
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => "-".to_string(),
+    }
+}
+
+fn truncate(s: &str) -> String {
+    let t = s.trim();
+    if t.chars().count() <= 200 {
+        return t.to_string();
+    }
+    let cut: String = t.chars().take(200).collect();
+    format!("{cut}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 登记标记必须按 link_secret 绑定，并且只在成功后写。
+    /// 场景：系统级安装的配置文件桩写不回去，「用后即焚」必然失败，setup_key 会留在配置里。
+    /// 没有标记 → 每次启动都重新登记；中心按 IP 限流时「登记失败 → 拒绝启动」会把一台
+    /// 本来在服务的节点锁死。而换了 link_secret（= 换一台节点）标记必须失效。
+    #[test]
+    fn enroll_marker_is_bound_to_the_link_secret() {
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-{}", std::process::id()));
+        let secret = "24326f6ef501f297057a5026442720e7";
+        assert!(!already_enrolled_in(&dir, secret), "没登记过不该说登记过");
+        mark_in(&dir, secret, "node-d068");
+        assert!(already_enrolled_in(&dir, secret), "登记过就该认");
+        assert!(
+            !already_enrolled_in(&dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "换了 link_secret 就是另一台机器，标记必须失效"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_created_reply() {
+        let r = parse_reply(
+            r#"{"ok":true,"status":"created","node_id":"node-d068","owner":"mike","user_id":29}"#,
+        );
+        assert_eq!(r.status, "created");
+        assert_eq!(r.node_id, "node-d068");
+        assert_eq!(r.owner, "mike");
+    }
+
+    #[test]
+    fn parses_rejection_status_and_reason() {
+        let r = parse_reply(
+            r#"{"ok":false,"status":"setup_key_rejected","reason":"setup-key 无效：不存在、已禁用、已过期，或不是 API 格式的令牌"}"#,
+        );
+        assert_eq!(r.status, "setup_key_rejected");
+        assert!(
+            r.reason.contains("setup-key 无效"),
+            "reason 没带出来：{}",
+            r.reason
+        );
+    }
+
+    #[test]
+    fn falls_back_to_hint_when_reason_absent() {
+        let r = parse_reply(
+            r#"{"ok":false,"status":"link_secret_retired","hint":"请换一把 link_secret"}"#,
+        );
+        assert_eq!(r.status, "link_secret_retired");
+        assert_eq!(r.reason, "请换一把 link_secret");
+    }
+
+    #[test]
+    fn non_json_reply_still_surfaces_status_as_empty_not_success() {
+        // 网关吐了一段 HTML：status 必须是空串，调用方那里会按「未知 status」失败。
+        // 「拿不到 status 就当成功」是这类引导流程最典型的静默错法。
+        let r = parse_reply("<html>502 Bad Gateway</html>");
+        assert_eq!(r.status, "");
+        assert!(
+            r.reason.contains("不是 JSON"),
+            "非 JSON 要留原文：{}",
+            r.reason
+        );
+    }
+
+    #[test]
+    fn http_error_field_extraction_handles_missing_body() {
+        assert_eq!(
+            parse_field(r#"{"reason":"too many"}"#, "reason"),
+            "too many"
+        );
+        assert_eq!(parse_field("", "reason"), "-");
+        assert_eq!(parse_field("upstream failed", "reason"), "upstream failed");
+        assert_eq!(parse_field(r#"{"user_id":29}"#, "user_id"), "29");
+        // field() 把 "-" 折成空：错误行里不该出现 `reason=-` 这种噪音。
+        assert_eq!(field(" reason", "-".to_string()), "");
+    }
+
+    /// 整机线格式测试：假中心抓下桩真正发出去的请求。字段名写错（setup_key 写成 key、
+    /// link_secret 写成 secret）编译不会报、Go 那边只会当成缺参 —— 只能这么验。
+    #[tokio::test]
+    async fn enroll_posts_both_credentials_in_the_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"ok":true,"status":"created","node_id":"node-test","owner":"mike","user_id":29}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req
+        });
+        let base = format!("http://{addr}");
+        let reply = send_enroll(&base, "24326f6ef501f297057a5026442720e7", "sk-web-KEY")
+            .await
+            .expect("enroll 应当成功");
+        assert_eq!(reply.status, "created");
+        assert_eq!(reply.node_id, "node-test");
+        let req = server.await.expect("fake center task");
+        assert!(
+            req.contains(&format!("POST {ENROLL_PATH}")),
+            "请求行不对：{req}"
+        );
+        assert!(
+            req.contains(r#""setup_key":"sk-web-KEY""#),
+            "setup_key 没在请求体里：{req}"
+        );
+        assert!(
+            req.contains(r#""link_secret":"24326f6ef501f297057a5026442720e7""#),
+            "link_secret 没在请求体里：{req}"
+        );
+        // 用户的 web key 不进 Authorization 头：中心读的是请求体里那一份，
+        // 多一处发送就多一处「到底哪一份生效」的不确定性。
+        assert!(
+            !req.contains("Authorization:"),
+            "登记请求不该带 Authorization 头：{req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_401_surfaces_center_reason() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":false,"status":"setup_key_rejected","reason":"setup-key 无效"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let base = format!("http://{addr}");
+        let err = send_enroll(&base, "24326f6ef501f297057a5026442720e7", "sk-nope")
+            .await
+            .expect_err("401 必须报错");
+        let msg = err.to_string();
+        assert!(msg.contains("401"), "没带上状态码：{msg}");
+        assert!(msg.contains("setup-key 无效"), "没带中心的 reason：{msg}");
+        let _ = server.await;
+    }
+}

@@ -27,14 +27,20 @@
 #      都认，行首空白也认；裸值、引号没闭合、同一个键重复都不算「有值」—— 既不敢猜，
 #      也不会当成没令牌去现场生成一个新的（换 token = 换一台节点），退 2 要求人工看这个文件。
 #
-# 参数从哪来（必填只有 --account；--secret 省略就现场生成。参数没凑齐之前，本脚本不会
+# 参数从哪来（必填只有 --setup-key；--secret 省略就现场生成。参数没凑齐之前，本脚本不会
 # 安装、注册、enable 或启动任何东西）：
-#   --account  你在中心（https://x.ei.ac.cn）的账号名。没有就先去登录 / 注册一个；
-#              安装器绝不替你填默认账号，缺了就明确报错并非 0 退出。
-#              配置里已有的 account 会被复用；传了个不一样的会退 2：换账号但沿用旧 token
-#              不算「重新归属」，中心按 token 归属认收益，会直接拒掉。
-#   --secret   中心发的 link_secret（32 字节 = 十六进制 64 个字符）。省略就现场用
+#   --setup-key 你在中心（https://x.ei.ac.cn）「API 密钥」页里的那条密钥（sk-…）。
+#              它只用来在中心给这台机器开一条节点档案：桩第一次启动时拿它换 link_secret，
+#              换完即焚（配置里那行删掉）。多台机器 = 每台各换各的，不搞配额；
+#              之后删掉或停用这条密钥，也不影响已建好的节点继续服务。
+#              缺了它，新机器装的桩拨不进中心（直连隧道默认关闭、卫星名单也要先有档案），
+#              所以新身份一律非 0 退出拒装 —— 装上去只会得到一台连不上网的常驻服务。
+#   --secret   本机自己的 link_secret（32 字节 = 十六进制 64 个字符）。省略就现场用
 #              密码学随机源生成一个写进配置文件，不打印明文；已有合法值绝不会被换掉。
+#              只有「中心给同一节点 rotate 过令牌」时才手动传新值；从别的机器复制来的
+#              secret 配新机器 = 两台共用一个身份，中心按 token 认收益会拒。
+#   --account  已废弃（以前靠账号名定归属，中心会把节点挂到默认账号头上）。带上不报错，
+#              只提示忽略；归属现在只由 --setup-key 决定，改它换不了归属。
 #   macOS 怎么拿包：curl -LO <包地址> && tar xzf <包名>，然后 ./install.sh —— 跟 Linux 一样。
 #       命令行下载不带隔离位（com.apple.quarantine），Gatekeeper 不管它；浏览器下载才带。
 #       我们 ad-hoc 签名、不做 Developer ID 签名与公证，这是定下的取舍，不是漏做。
@@ -85,12 +91,16 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; SECRET=""; ACCOUNT=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
+SYSTEM=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
     --secret) [ $# -ge 2 ] || { echo "[err] --secret 后面要跟值" >&2; exit 2; }; SECRET="$2"; shift ;;
     --account) [ $# -ge 2 ] || { echo "[err] --account 后面要跟值" >&2; exit 2; }; ACCOUNT="$2"; shift ;;
+    # 装机登记凭据：你在中心 web 上那枚 API 密钥（sk-xxx）。桩第一次启动时拿它向中心
+    # POST /satnet/enroll 建档，登记成功后会被从配置文件里删掉（用后即焚）。
+    # 多台机器就各跑一次安装器：同一个 setup-key 换多把本机自生成的 link_secret。
+    --setup-key) [ $# -ge 2 ] || { echo "[err] --setup-key 后面要跟值" >&2; exit 2; }; SETUP_KEY="$2"; shift ;;
     --center) [ $# -ge 2 ] || { echo "[err] --center 后面要跟值" >&2; exit 2; }; CENTER="$2"; shift ;;
     # 引擎基址（vllm / ollama / llama_cpp / trtllm / custom 或 http://127.0.0.1:8000）。
     # 首页默认那条不带它（引擎在默认的 127.0.0.1:11434 就不用说），只在注释里给出可追加的写法；
@@ -225,7 +235,7 @@ validate_value() {
   # 报错时不回显 --api-key 的明文：错误信息会留在终端回滚缓冲和 CI 日志里，而那是某台机器的
   # 引擎密钥。只说长度和毛病，不重复值本身（account / center 那类值照旧打印，排查时要用）。
   SHOWN="$2"
-  case "$1" in api-key) SHOWN="（值不回显，${#2} 个字符）" ;; esac
+  case "$1" in api-key|setup-key) SHOWN="（值不回显，${#2} 个字符）" ;; esac
   case "$2" in
     *[\"\\]*)
       echo "[err] --$1 不能含双引号或反斜杠（会破坏 toml 字符串）：$SHOWN" >&2; exit 2 ;;
@@ -240,7 +250,7 @@ validate_value() {
 # 命令行给的值先验（--center / --engine-base / --api-key 可能压根没传，用 :- 兜住 set -u）。
 # 变量名必须跟上面解析出来的一致：这里曾写成 CENTER_URL / ENGINE_BASE，脚本里没有这两个
 # 变量，于是 --center 与 --engine-base 实际上从没经过这道门（下面动手写文件前还有一道）。
-for _pair in "account=${ACCOUNT:-}" "secret=${SECRET:-}" "center=${CENTER:-}" "engine-base=${ENGINE:-}" "api-key=${API_KEY:-}"; do
+for _pair in "account=${ACCOUNT:-}" "setup-key=${SETUP_KEY:-}" "secret=${SECRET:-}" "center=${CENTER:-}" "engine-base=${ENGINE:-}" "api-key=${API_KEY:-}"; do
   _value=${_pair#*=}
   if [ -n "$_value" ]; then validate_value "${_pair%%=*}" "$_value"; fi
 done
@@ -318,20 +328,14 @@ if is_placeholder_account "$ACCOUNT"; then
   # 日志里只有一串请求，用户根本看不出是账号没填。
   ACCOUNT=""
 fi
-if [ -z "$ACCOUNT" ]; then
-  {
-    printf '[err] 缺 account —— 这是你在中心 %s 的账号名，安装器不会替你填一个默认账号。\n' "$CENTER_WEB"
-    printf '      先在 %s 登录或注册一个中心用户，再重跑（参数齐了才会装服务）：\n' "$CENTER_WEB"
-    printf '          sudo ./install.sh --system --account <your center username>\n'
-    printf '      已经配好的机器不用担心：配置文件里已有的 account 直接算有效。\n'
-    printf '[err] Missing account: it is your account name on the center (%s). This installer will\n' "$CENTER_WEB"
-    printf '      not fall back to a default account. Sign in or register at %s, then re-run with\n' "$CENTER_WEB"
-    printf '      --account <your center username>.\n'
-    printf '      Nothing was installed, registered, enabled or started (exit code is non-zero).\n'
-  } >&2
-  exit 1
+if [ -n "$ACCOUNT" ]; then
+  # account 已废弃：中心不再按账号名定归属（归属只来自 setup-key）。老脚本还带着它，
+  # 不能报错（否则升级变成重装），但要说清楚它不再起作用，免得有人以为改了它就能换归属。
+  echo "[i ] --account 已废弃并被忽略：归属由 --setup-key（中心 API 密钥）决定，不在这里改。" >&2
 fi
-is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+if [ -n "$ACCOUNT" ]; then
+  is_safe_value "$ACCOUNT" || die_value "account 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+fi
 
 SECRET_SRC="命令行"
 if [ -z "$SECRET" ]; then
@@ -364,6 +368,24 @@ fi
 # 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
 [ "${#SECRET}" -ge "$SECRET_MIN_CHARS" ] || die_value "link_secret 太短（当前 ${#SECRET} 个字符，至少 ${SECRET_MIN_CHARS}；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 --secret <新令牌> 传进来。"
 is_safe_value "$SECRET" || die_value "link_secret 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+if [ "$GENERATED" = "1" ] && [ -z "$SETUP_KEY" ]; then
+  # 现场生成 link_secret = 这是一台**新**机器，中心那边还没有它的档案。而直连隧道默认是关的
+  # （satnet.direct_tunnel_enabled=false）：没档案的 link_secret 拨中心只吃 503，卫星名单也
+  # 取不到 —— 装上去就是一台连不上网的常驻服务。所以新身份一律拒装（非 0 退出、零副作用），
+  # 让人当场补 --setup-key，而不是几周后从日志里翻出「中心不认这条 link_secret」。
+  # 已经有档案的机器不受这条约束：配置里带着 link_secret，或 --secret 传了中心签发的令牌。
+  {
+    printf '[err] 缺 setup-key / Missing setup-key\n'
+    printf '      这台机器要生成新的 link_secret（中心还没有它的档案），但没带 --setup-key。\n'
+    printf '      没档案的 link_secret 拨不进中心：直连隧道默认关闭，取卫星名单也要先有档案。\n'
+    printf '      setup-key = 你在 %s 「API 密钥」页里的那条密钥（sk-…）。带上它重跑：\n' "$CENTER_WEB"
+    printf '          sudo ./install.sh --system --setup-key sk-xxxxxxxxxxxxxxxxxxxx\n'
+    printf '      桩第一次启动时拿它登记一次，登记完即焚（配置里那行会被删掉）。\n'
+    printf '      已经有档案的机器：从别处恢复 %s（那行 link_secret 就是这台机器的身份），\n' "$CFG"
+    printf '      或者用 --secret <中心为该节点重新签发的新令牌>。本次没装、没注册、没启动。\n'
+  } >&2
+  exit 1
+fi
 if LC_ALL=C printf '%s' "$SECRET" | LC_ALL=C grep -q '[^0-9a-fA-F]'; then
   printf '[warn] link_secret 不是纯十六进制：中心发的是 32 字节的十六进制串。带其它字符多半是粘贴时串了字符 —— 能装，但中心可能不认。\n' >&2
 fi
@@ -515,7 +537,15 @@ set_toml() {
   TMPCFG=""
 }
 set_toml link_secret "$SECRET"
-set_toml account "$ACCOUNT"
+if [ -n "$ACCOUNT" ]; then
+  # 只有显式给了才写：中心已不按 account 定归属，空值写进去只是多一条没人读的键。
+  set_toml account "$ACCOUNT"
+fi
+if [ -n "$SETUP_KEY" ]; then
+  # 装机登记凭据。桩第一次启动拿它 POST /satnet/enroll 建档，成功后会把这一行从配置里删掉
+  # （用后即焚）—— 那是一枚能花钱的 key，不该长期留在机器上。
+  set_toml setup_key "$SETUP_KEY"
+fi
 if [ -n "$CENTER" ]; then
   # key 名要跟 stubd 读的字段一致：配置里是 center_url（config.rs 的字段表），
   # 写成 center 就等于没写，还多出一条看不懂的键。
@@ -539,7 +569,12 @@ if [ -n "$DEVICE" ]; then
   set_toml device "$DEVICE"
 fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
-echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
+if [ -n "$SETUP_KEY" ]; then
+  echo "[i ] 身份参数已写入 ${CFG}（link_secret 来源：${SECRET_SRC}；setup_key 已写入，桩首次启动登记后会自动删掉这一行）"
+  echo "[i ] 登记走的是 ${CENTER_WEB}/satnet/enroll：不占隧道、不计量，只把这台机器的 link_secret 落成档案"
+else
+  echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
+fi
 if [ -n "$NAME" ] || [ -n "$DEVICE" ]; then
   echo "[i ] 中心侧显示：name=${NAME:-（未设，中心按 node_id 显示）} device=${DEVICE:-（未设，中心看不到硬件）}"
 else

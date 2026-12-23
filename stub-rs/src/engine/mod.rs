@@ -127,7 +127,11 @@ impl Engine {
             Engine::Ollama(e) => match path {
                 "/api/version" | "/api/ps" | "/api/tags" => {
                     let mut r = crate::httpclient::get(&e.base, path, &e.api_key).await?;
-                    Ok((r.status, r.content_type, r.body.read_all_text().await.unwrap_or_default()))
+                    Ok((
+                        r.status,
+                        r.content_type,
+                        r.body.read_all_text().await.unwrap_or_default(),
+                    ))
                 }
                 _ => Err(anyhow::anyhow!("ollama engine: no such probe {path}")),
             },
@@ -136,7 +140,11 @@ impl Engine {
                 let p = path.trim_start_matches("/v1");
                 let p = if p.is_empty() { "/health" } else { p };
                 let mut r = crate::httpclient::get(&root, p, &e.api_key).await?;
-                Ok((r.status, r.content_type, r.body.read_all_text().await.unwrap_or_default()))
+                Ok((
+                    r.status,
+                    r.content_type,
+                    r.body.read_all_text().await.unwrap_or_default(),
+                ))
             }
         }
     }
@@ -165,7 +173,10 @@ pub fn cold_budget_for_state(d: Disclosure, loaded: bool) -> i64 {
 
 /// 去掉 /v1 得到引擎根地址（llama-server 的 /props、/health 在根上）
 pub fn openai_root(base: &str) -> String {
-    base.trim_end().trim_end_matches("/v1").trim_end_matches('/').to_string()
+    base.trim_end()
+        .trim_end_matches("/v1")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// OpenAI 端点的 base 需要含 /v1（若用户没写，自动补上）。

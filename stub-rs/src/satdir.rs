@@ -732,7 +732,10 @@ pub fn load_epoch(path: &str) -> DirState {
                 // 水位读不出来当 0（也就是「没见过」）：epoch 检查只会因此变松，不会误拒。
                 accepted_epoch: head.parse::<i64>().unwrap_or(0).max(0),
                 accepted_at: 0,
-                fp: it.next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()),
+                fp: it
+                    .next()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty()),
             }
         }
         Err(_) => DirState::default(),
@@ -793,7 +796,8 @@ pub struct AnnouncedKey {
 /// 信任边界不变：仍然 TOFU 钉住第一次见到的那把，之后换 key 必须显式配置，
 /// 否则任何一条中间路径都会变成「换 key 也可发生」。
 pub async fn fetch_keys(center_base: &str, link_secret: &str) -> Result<Vec<AnnouncedKey>> {
-    let mut resp = crate::httpclient::get(center_base, "/satnet/directory/keys", link_secret).await?;
+    let mut resp =
+        crate::httpclient::get(center_base, "/satnet/directory/keys", link_secret).await?;
     let text = resp.body.read_all_text().await?;
     if resp.status < 200 || resp.status >= 300 {
         return Err(anyhow!(
@@ -1284,7 +1288,11 @@ mod center_corpus {
         // 同一份名单、epoch 不变：接受，且水位指纹不变
         let (p2, st2) = verify_dir(&base, &keys(), ISSUED + 330, 300, st.clone()).unwrap();
         assert_eq!(p2.epoch, 3, "同 epoch 的续期应当被接受");
-        assert_eq!(st2.fp.as_deref(), Some(fp.as_str()), "指纹不该因为重新签而改变");
+        assert_eq!(
+            st2.fp.as_deref(),
+            Some(fp.as_str()),
+            "指纹不该因为重新签而改变"
+        );
         assert_eq!(routing_fp(&p), routing_fp(&p2));
     }
 
@@ -1327,7 +1335,11 @@ mod center_corpus {
                 routing_epoch: 0,
             });
         }
-        assert_ne!(routing_fp(&p), routing_fp(&changed), "卫星/端点变了必须改变指纹");
+        assert_ne!(
+            routing_fp(&p),
+            routing_fp(&changed),
+            "卫星/端点变了必须改变指纹"
+        );
     }
 
     #[test]

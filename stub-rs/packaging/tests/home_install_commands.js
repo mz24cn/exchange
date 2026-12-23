@@ -2,7 +2,7 @@
 //
 //   node home_install_commands.js --dump <out.sh> --platform linux
 //   node home_install_commands.js --run  <out.sh> --platform linux [--engine]
-//                                      [--version V] [--base B] [--account A] [--key K]
+//                                      [--version V] [--base B] [--setup-key K2] [--key K]
 //
 // 为什么要在 stub-rs 这边去解析 new-api 的前端源码：首页那几行命令是给人复制粘贴的，
 // 测试里再手抄一份就成了第二份实现——改了首页、测试还在测旧命令，绿得最没用的那种。
@@ -85,7 +85,9 @@ for (let i = 0; i < argv.length; i++) {
 const platform = opts.platform || 'linux'
 const version = opts.version || '0.0.0-test'
 const base = opts.base === undefined ? '' : opts.base
-const account = opts.account || 'demo'
+// 页面上那一处要人填的是 setup-key（中心 API 密钥）：测试里给一个明显的假 key，
+// 顺手断言它不进终端输出、只落到 config 的 setup_key 那一行。
+const setupKey = opts['setup-key'] || 'sk-HOMETESTSETUPKEY0000'
 const engineKey = opts.key || 'sk-TESTKEY-0123456789'
 
 const found = blocks(version, base).find((b) => b.id === platform)
@@ -117,7 +119,7 @@ if (opts.engine) {
   }
   engineFlags = engineFlags
     .map((f) =>
-      f.replace(/<your center username>/g, account).replace(/<engine key>/g, engineKey)
+      f.replace(/<your center API key>/g, setupKey).replace(/<engine key>/g, engineKey)
     )
 }
 
@@ -139,7 +141,7 @@ lines = lines.slice(0, stop + 1)
 const shell = lines
   .map((l) => {
     let s = l
-      .replace(/<your center username>/g, account)
+      .replace(/<your center API key>/g, setupKey)
       .replace(/<engine key>/g, engineKey)
     if (opts.engine && /install\.sh|install-service\.(ps1|cmd)/.test(s) && !/^\s*#/.test(s)) {
       s = s + ' ' + engineFlags.join(' ')

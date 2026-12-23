@@ -59,7 +59,11 @@ impl Ollama {
                     context,
                     quant,
                     loaded,
-                    state: if loaded { "loaded".into() } else { "unloaded".into() },
+                    state: if loaded {
+                        "loaded".into()
+                    } else {
+                        "unloaded".into()
+                    },
                     // 不在显存里 = 首次调用要把模型读进显存，属已披露的慢
                     cold_start_ms: super::cold_budget_for_state(self.disclosure, loaded),
                     sla_ttft_ms: self.disclosure.sla_ttft_ms,
@@ -125,10 +129,7 @@ fn ollama_payload(body: &Value) -> Value {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let messages = body
-        .get("messages")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let messages = body.get("messages").cloned().unwrap_or_else(|| json!([]));
     let mut payload = json!({
         "model": map_model(&model),
         "messages": messages,
@@ -268,7 +269,10 @@ async fn run(
         }
 
         if v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) {
-            prompt_tokens = v.get("prompt_eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
+            prompt_tokens = v
+                .get("prompt_eval_count")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
             completion_tokens = v.get("eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
             saw_counts = prompt_tokens > 0 || completion_tokens > 0;
             finish_reason = v
@@ -334,7 +338,11 @@ async fn run_native(
     tx: &mpsc::UnboundedSender<ExecEvent>,
     start: Instant,
 ) -> Result<()> {
-    let path = if req.path.is_empty() { "/api/chat" } else { req.path.as_str() };
+    let path = if req.path.is_empty() {
+        "/api/chat"
+    } else {
+        req.path.as_str()
+    };
     let stream = req
         .body
         .get("stream")
@@ -342,7 +350,11 @@ async fn run_native(
         .unwrap_or(path == "/api/chat" || path == "/api/generate");
     let mut payload = req.body.clone();
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(m) = obj.get("model").and_then(|x| x.as_str()).map(|s| s.to_string()) {
+        if let Some(m) = obj
+            .get("model")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+        {
             obj.insert("model".into(), json!(map_model(&m)));
         }
     }
@@ -357,11 +369,18 @@ async fn run_native(
         return Ok(());
     }
     let ct = if resp.content_type.is_empty() {
-        if stream { "application/x-ndjson".to_string() } else { "application/json".to_string() }
+        if stream {
+            "application/x-ndjson".to_string()
+        } else {
+            "application/json".to_string()
+        }
     } else {
         resp.content_type.clone()
     };
-    let _ = tx.send(ExecEvent::Head { status: 200, content_type: ct });
+    let _ = tx.send(ExecEvent::Head {
+        status: 200,
+        content_type: ct,
+    });
 
     let mut body = resp.body;
     let mut pt = 0i64;
@@ -374,7 +393,10 @@ async fn run_native(
         if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
             return Err(anyhow!("ollama error: {e}"));
         }
-        pt = v.get("prompt_eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
+        pt = v
+            .get("prompt_eval_count")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
         ctok = v.get("eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
         let _ = tx.send(ExecEvent::Chunk(text.into_bytes()));
     } else {
@@ -390,7 +412,10 @@ async fn run_native(
                 return Err(anyhow!("ollama error: {e}"));
             }
             if v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) {
-                pt = v.get("prompt_eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
+                pt = v
+                    .get("prompt_eval_count")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
                 ctok = v.get("eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
                 finish = v
                     .get("done_reason")
@@ -402,7 +427,11 @@ async fn run_native(
             }
         }
     }
-    let source = if pt > 0 || ctok > 0 { "engine" } else { "estimate" };
+    let source = if pt > 0 || ctok > 0 {
+        "engine"
+    } else {
+        "estimate"
+    };
     if source == "estimate" {
         pt = estimate_tokens(&prompt_text(&req.body));
         if ctok == 0 {
@@ -441,12 +470,19 @@ async fn passthrough_json(
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
-    let pt = v.get("prompt_eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
+    let pt = v
+        .get("prompt_eval_count")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0);
     let ct = v.get("eval_count").and_then(|x| x.as_i64()).unwrap_or(0);
     let (pt, ct, source) = if pt > 0 || ct > 0 {
         (pt, ct, "engine".to_string())
     } else {
-        (estimate_tokens(&content), estimate_tokens(&content), "estimate".to_string())
+        (
+            estimate_tokens(&content),
+            estimate_tokens(&content),
+            "estimate".to_string(),
+        )
     };
     let resp = json!({
         "id": "chatcmpl-ollama",

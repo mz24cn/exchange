@@ -4,8 +4,8 @@ use crate::engine::{Engine, ExecEvent, ExecOutcome, ExecRequest};
 use crate::enginepool::{self, Capacity, Pool, ScopeId};
 use crate::frames::*;
 use crate::modelname::{self, Policy};
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -156,7 +156,11 @@ impl Sessions {
     pub fn note_models(&self, ms: &[EngineModel]) {
         if let Ok(mut m) = self.cold_ms.lock() {
             for e in ms {
-                let v = if e.cold_start_ms > 0 { e.cold_start_ms } else { 0 };
+                let v = if e.cold_start_ms > 0 {
+                    e.cold_start_ms
+                } else {
+                    0
+                };
                 m.insert(e.name.clone(), v);
                 if !e.platform_model.is_empty() {
                     m.insert(e.platform_model.clone(), v);
@@ -280,7 +284,10 @@ impl Sessions {
         };
 
         let method = f.method.clone().unwrap_or_else(|| "POST".into());
-        let path = f.path.clone().unwrap_or_else(|| "/v1/chat/completions".into());
+        let path = f
+            .path
+            .clone()
+            .unwrap_or_else(|| "/v1/chat/completions".into());
 
         // GET 类：目录与探针，由引擎直接回答（OpenAI 类型打 /v1/models，Ollama 类型打 /api/tags）
         if method == "GET" {
@@ -295,7 +302,13 @@ impl Sessions {
             {
                 self.serve_probe(&sid, &tx, &path).await;
             } else {
-                self.send_err(&tx, &sid, 404, "not_found", &format!("unsupported path {path}"));
+                self.send_err(
+                    &tx,
+                    &sid,
+                    404,
+                    "not_found",
+                    &format!("unsupported path {path}"),
+                );
             }
             return;
         }
@@ -310,7 +323,13 @@ impl Sessions {
             || path.ends_with("/embeddings")
             || path.ends_with("/responses");
         if !native && !chatlike {
-            self.send_err(&tx, &sid, 404, "not_found", &format!("unsupported path {path}"));
+            self.send_err(
+                &tx,
+                &sid,
+                404,
+                "not_found",
+                &format!("unsupported path {path}"),
+            );
             return;
         }
 
@@ -326,7 +345,13 @@ impl Sessions {
             h.update(&raw);
             let got = to_hex(&h.finalize());
             if !got.eq_ignore_ascii_case(want) {
-                self.send_err(&tx, &sid, 400, "body_digest_mismatch", &format!("sha256 {got} != {want}"));
+                self.send_err(
+                    &tx,
+                    &sid,
+                    400,
+                    "body_digest_mismatch",
+                    &format!("sha256 {got} != {want}"),
+                );
                 return;
             }
         }
@@ -395,7 +420,8 @@ impl Sessions {
             path: self.ledger_path.clone(),
             finished: Arc::clone(&finished),
         };
-        let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+        let hard_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
 
         let mut seq: i64 = 0;
         let mut head_status = 200u16;
@@ -411,7 +437,10 @@ impl Sessions {
                 Ok(Some(ev)) => ev,
             };
             match ev {
-                ExecEvent::Head { status, content_type } => {
+                ExecEvent::Head {
+                    status,
+                    content_type,
+                } => {
                     head_status = status;
                     head_sent = true;
                     Self::frame(
@@ -582,7 +611,10 @@ impl Sessions {
     /// GET 探针（/props、/api/version、/api/ps、/health）：由引擎直接回答
     async fn serve_probe(&self, sid: &str, tx: &mpsc::UnboundedSender<Value>, path: &str) {
         let clean = path.strip_prefix("/n").unwrap_or(&path).to_string();
-        let clean = clean.rsplit_once("/api/").map(|(_, r)| format!("/api/{r}")).unwrap_or(clean);
+        let clean = clean
+            .rsplit_once("/api/")
+            .map(|(_, r)| format!("/api/{r}"))
+            .unwrap_or(clean);
         let clean = if clean.contains("/props") {
             "/props".to_string()
         } else if clean.contains("/health") {
@@ -618,8 +650,16 @@ impl Sessions {
         );
     }
 
-    fn send_err(&self, tx: &mpsc::UnboundedSender<Value>, sid: &str, status: u16, code: &str, msg: &str) {
-        let body = json!({"error": {"message": msg, "type": "stub_error", "code": code}}).to_string();
+    fn send_err(
+        &self,
+        tx: &mpsc::UnboundedSender<Value>,
+        sid: &str,
+        status: u16,
+        code: &str,
+        msg: &str,
+    ) {
+        let body =
+            json!({"error": {"message": msg, "type": "stub_error", "code": code}}).to_string();
         Self::frame(
             tx,
             json!({"t": T_RESP_HEAD, "sid": sid, "seq": 0, "status": status,
@@ -711,11 +751,15 @@ mod tests {
         }];
         s.note_models(&ms);
         for came_back in [
-            "UI-Venus-2-9B-Q6_K_L",                        // 中心/面板上的规范名
-            "/root/models/UI-Venus-2-9B-Q6_K_L.gguf",      // 老渠道里手填的引擎名
-            "ollama/UI-Venus-2-9B-Q6_K_L",                 // 历史前缀写法
+            "UI-Venus-2-9B-Q6_K_L",                   // 中心/面板上的规范名
+            "/root/models/UI-Venus-2-9B-Q6_K_L.gguf", // 老渠道里手填的引擎名
+            "ollama/UI-Venus-2-9B-Q6_K_L",            // 历史前缀写法
         ] {
-            assert_eq!(s.cold_ms_for(came_back), 60_000, "`{came_back}` 查不到冷启动预算");
+            assert_eq!(
+                s.cold_ms_for(came_back),
+                60_000,
+                "`{came_back}` 查不到冷启动预算"
+            );
         }
         assert_eq!(s.cold_ms_for("别的模型"), 0);
     }
@@ -740,7 +784,10 @@ mod tests {
             },
         ]);
         let names: Vec<&str> = out.iter().map(modelname::visible_name).collect();
-        assert_eq!(names, vec!["UI-Venus-2-9B-Q6_K_L", "qwen2.5:7b-instruct-q4_K_M"]);
+        assert_eq!(
+            names,
+            vec!["UI-Venus-2-9B-Q6_K_L", "qwen2.5:7b-instruct-q4_K_M"]
+        );
         assert_eq!(out[0].name, "/root/models/UI-Venus-2-9B-Q6_K_L.gguf");
     }
 }

@@ -31,7 +31,7 @@ for f in "$SRC_INSTALL" "$UNIT_SRC" "$EXAMPLE_SRC" "$JS" "$STUB_TSX" "$PS1_SRC";
 done
 
 VERSION="9.9.9-hometest"
-ACCOUNT="demo"
+SETUP_KEY='sk-HOMETEST-SETUP-KEY-0123456789'
 ENGINE_KEY='sk-HOMETEST-0123456789'
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/stubd-home-flow.XXXXXX")
 DIST=$TMP/dist
@@ -77,8 +77,8 @@ node "$JS" --dump "$DUMP_MACOS" --platform macos   || { echo "首页 macos 块�
 node "$JS" --dump "$DUMP_WINDOWS" --platform windows || { echo "首页 windows 块取不出来" >&2; exit 1; }
 RUN_BASE=$TMP/run.sh
 RUN_ENGINE=$TMP/run.engine.sh
-node "$JS" --run "$RUN_BASE"   --platform linux --version "$VERSION" --base "file://$DIST" --account "$ACCOUNT" || exit 1
-node "$JS" --run "$RUN_ENGINE" --platform linux --version "$VERSION" --base "file://$DIST" --account "$ACCOUNT" --engine --key "$ENGINE_KEY" || exit 1
+node "$JS" --run "$RUN_BASE"   --platform linux --version "$VERSION" --base "file://$DIST" --setup-key "$SETUP_KEY" || exit 1
+node "$JS" --run "$RUN_ENGINE" --platform linux --version "$VERSION" --base "file://$DIST" --setup-key "$SETUP_KEY" --engine --key "$ENGINE_KEY" || exit 1
 ck1 '页面命令语法过得去' bash -n "$RUN_BASE"
 ck1 '页面命令（带引擎参数那版）语法过得去' bash -n "$RUN_ENGINE"
 
@@ -90,8 +90,9 @@ mkdir -p "$STAGE/$ROOTDIR/bin" "$STAGE/$ROOTDIR/etc/stubd" "$STAGE/$ROOTDIR/shar
 cp "$SRC_INSTALL" "$STAGE/$ROOTDIR/install.sh"; chmod 755 "$STAGE/$ROOTDIR/install.sh"
 cp "$UNIT_SRC"    "$STAGE/$ROOTDIR/share/satnet/satnet-stubd.service"; chmod 644 "$STAGE/$ROOTDIR/share/satnet/satnet-stubd.service"
 cp "$EXAMPLE_SRC" "$STAGE/$ROOTDIR/etc/stubd/config.example.toml"; chmod 644 "$STAGE/$ROOTDIR/etc/stubd/config.example.toml"
-# 假 stubd：只验「配置读不读得通」，口径跟真 stubd 一样（link_secret ≥16、account 非空非占位；
-# center_url 只在写了的时候验）。真二进制能不能连上中心由 packaging/verify.sh 与 harness 覆盖。
+# 假 stubd：只验「配置读不读得通」，口径跟真 stubd 一样（link_secret ≥16、；
+# center_url 只在写了的时候验）。
+# account 已不参与身份（归属由 setup-key 在中心侧定），这里绝不能再要求它非空。真二进制能不能连上中心由 packaging/verify.sh 与 harness 覆盖。
 cat >"$STAGE/$ROOTDIR/bin/stubd" <<'FAKESTUBD'
 #!/usr/bin/env bash
 CFG=""
@@ -115,11 +116,10 @@ get() {
 }
 sec=$(get link_secret); acc=$(get account); cen=$(get center_url)
 [ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 不对（少于 16 或没写）" >&2; exit 3; }
-[ -n "$acc" ] && [ "$acc" != "你的中心用户名" ] || { echo "fake-stubd: account 为空或还是占位" >&2; exit 4; }
 if [ -n "$cen" ]; then
   case "$cen" in ws://*|wss://*) : ;; *) echo "fake-stubd: center_url 不像 ws(s):// （${cen}）" >&2; exit 5 ;; esac
 fi
-printf 'stubd test\n  配置: %s\n  account: %s\n' "$CFG" "$acc"
+printf 'stubd test\n  配置: %s\n  account: %s\n' "$CFG" "${acc:-（未设，身份只认 link_secret）}"
 FAKESTUBD
 chmod 755 "$STAGE/$ROOTDIR/bin/stubd"
 ( cd "$STAGE" && tar czf "$DIST/$ROOTDIR.tar.gz" "$ROOTDIR" )
@@ -173,8 +173,11 @@ ck1 '装完有配置文件' test -f "$CFG"
 S1=$(get_cfg link_secret)
 ck1 '安装器自己生成了 link_secret' test -n "$S1"
 ck1 '生成的 link_secret 够长（32 字节 = 64 个十六进制）' test "${#S1}" -ge 64
-ck1 '账号落进配置' test "$(get_cfg account)" = "$ACCOUNT"
+ck1 'setup_key 落进配置（桩首次登记成功后会自己删掉这一行）' test "$(get_cfg setup_key)" = "$SETUP_KEY"
 ck1 '没让人手填 token：配置里只有一条 link_secret' test "$(count_key link_secret)" = 1
+ck1 '凭据条数：配置里也只有一条 setup_key' test "$(count_key setup_key)" = 1
+ck1 '终端输出不回显 setup-key' notgrepF -- "$SETUP_KEY" "$d/out"
+ck1 'stderr 也不回显 setup-key' notgrepF -- "$SETUP_KEY" "$d/err"
 ck1 '默认命令不写 center_url（出厂中心在包里）' test "$(count_key center_url)" = 0
 ck1 '装了 systemd 单元' test -f /etc/systemd/system/satnet-stubd.service
 ck1 '跑的是 --system：装了常驻（systemctl enable 被调过）' grep -q 'enable' "$d/systemctl.log"
@@ -184,7 +187,7 @@ ck1 '终端输出里没有 link_secret 明文' notgrepF -- "$S1" "$d/out"
 run_page "$d" "$RUN_BASE"
 ck1 '第二次跑退出码 0' test "$(cat "$d/rc")" = 0
 ck1 '第二次跑 link_secret 不变' test "$(get_cfg link_secret)" = "$S1"
-ck1 '第二次跑账号不变' test "$(get_cfg account)" = "$ACCOUNT"
+ck1 '第二次跑 setup_key 仍是那一条（删它的是桩登记成功之后，不是安装器）' test "$(get_cfg setup_key)" = "$SETUP_KEY"
 ck1 '第二次跑也没凭空写 api_key' test "$(count_key api_key)" = 0
 
 # ============ 3) 已有身份与引擎设置：重跑不许抹掉 ============
@@ -218,17 +221,25 @@ ck1 '重跑不带 --api-key：旧密钥还在' test "$(get_cfg api_key)" = "$ENG
 
 # ============ 5) 静态核对：三块命令与安装器口径一致 ============
 ck1 'linux 块用 install.sh --system' grepF "$DUMP_LINUX" 'install.sh --system'
-ck1 'linux 块的账号占位符带引号（裸 < 会被 shell 当重定向）' grepF "$DUMP_LINUX" "--account '<your center username>'"
+ck1 'linux 块的 setup-key 占位符带引号（裸 < 会被 shell 当重定向）' grepF "$DUMP_LINUX" "--setup-key '<your center API key>'"
+ck1 'linux 块不再让人填账号名' notgrepF -- "--account" "$DUMP_LINUX"
 ck1 'linux 块写了引擎地址参数' grepF "$DUMP_LINUX" '--engine-base http://127.0.0.1:8080'
 ck1 'linux 块写了引擎密钥参数' grepF "$DUMP_LINUX" "--api-key '<engine key>'"
-ck1 'macos 块同样一条 install.sh' grepF "$DUMP_MACOS" "sudo ./install.sh --system --account '<your center username>'"
+ck1 'macos 块同样一条 install.sh（带 setup-key）' grepF "$DUMP_MACOS" "sudo ./install.sh --system --setup-key '<your center API key>'"
 ck1 'macos 块也写了引擎参数' grepF "$DUMP_MACOS" "--api-key '<engine key>'"
 ck1 'windows 块写了 -EngineBase' grepF "$DUMP_WINDOWS" '-EngineBase http://127.0.0.1:8080'
 ck1 'windows 块写了 -ApiKey' grepF "$DUMP_WINDOWS" "-ApiKey '<engine key>'"
-ck1 'windows 块只让填账号' grepF "$DUMP_WINDOWS" "-Account '<your center username>'"
+ck1 'windows 块只让填 setup-key' grepF "$DUMP_WINDOWS" "-SetupKey '<your center API key>'"
+ck1 'windows 块不再让人填账号名' notgrepF -- "-Account" "$DUMP_WINDOWS"
 # 页面写的参数名必须在安装器里真存在（改名 = 首页命令装不上）
 ck1 'install.sh 认 --engine-base' grepF "$SRC_INSTALL" '--engine-base)'
 ck1 'install.sh 认 --api-key' grepF "$SRC_INSTALL" '--api-key)'
+ck1 'install.sh 认 --setup-key' grepF "$SRC_INSTALL" '--setup-key)'
+ck1 'install.sh 把 setup-key 写成 stubd 认的 setup_key' grepF "$SRC_INSTALL" 'set_toml setup_key'
+ck1 'ps1 有 -SetupKey 参数' grepF "$PS1_SRC" '[string]$SetupKey'
+ck1 'ps1 把 setup-key 写成 stubd 认的 setup_key' grepF "$PS1_SRC" 'Set-TomlValue "setup_key"'
+ck1 '新机器没有 setup-key 就拒装（linux）' grepF "$SRC_INSTALL" '缺 setup-key / Missing setup-key'
+ck1 '新机器没有 setup-key 就拒装（windows）' grepF "$PS1_SRC" '缺 setup-key / Missing setup-key'
 ck1 'install.sh 把密钥写成 stubd 认的 api_key' grepF "$SRC_INSTALL" 'set_toml api_key'
 ck1 'ps1 有 -ApiKey 参数' grepF "$PS1_SRC" '[string]$ApiKey'
 ck1 'ps1 把密钥写成 stubd 认的 api_key' grepF "$PS1_SRC" 'Set-TomlValue "api_key"'

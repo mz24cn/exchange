@@ -1,7 +1,9 @@
 ﻿# 把 stubd 装成 Windows 开机常驻（计划任务实现，不依赖第三方服务包装器）。
 #
-#   .\install-service.ps1 -Account <your center username>
-#   最常用就这一个参数。-Secret 省略时现场生成一个 link_secret 写进配置（不打印明文）；
+#   .\install-service.ps1 -SetupKey <你在中心的 API 密钥 sk-…>
+#   最常用就这一个参数：它只在中心给这台机器开一条节点档案 —— 桩第一次启动时拿它换
+#   link_secret，换完即焚（配置里那一行会被桩删掉）。多台机器每台各换各的，不搞配额；
+#   之后删掉或停用这条密钥，也不影响已建好的节点继续服务。-Secret 省略时现场生成一个 link_secret 写进配置（不打印明文）；
 #   已经有合法值的不会被动过。中心地址默认取 stubd.exe 里烘的值（公开版 wss://x.ei.ac.cn/satnet/tunnel）。
 #   可选：-Secret <管理员 rotate 后给你的新令牌>
 #         -Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
@@ -37,9 +39,14 @@ param(
     # 中心地址。留空 = 用 stubd.exe 里烘的出厂默认中心；自建中心/测试环境才传。
     [string]$Center = "",
     [string]$Secret = "",
-    # 供应商账号名 = 中心里的用户名：中心按它认定这台机器的收益归属。留空且不传 = 报错，
-    # 不静默填默认账号（填错/不填的收益会进管理员配的 node_owner 户头）。
+    # 已废弃：以前靠账号名定归属（中心会把节点挂到管理员配的 node_owner 户头上）。
+    # 带上不报错（老命令还能跑完），但归属只由 -SetupKey 决定，改它也换不了归属。
     [string]$Account = "",
+    # 装机登记凭据：你在中心 web「API 密钥」页里那枚 key（sk-…）。桩第一次启动拿它
+    # POST /satnet/enroll 建档，登记成功后这一行会被桩从配置里删掉（用后即焚）。
+    # 只有「现场生成新 link_secret」（= 中心还没有这台机器的档案）时必须有它，否则拒装；
+    # 已有档案的机器（配置里带着 link_secret，或 -Secret 传了中心签发的令牌）不带也能装。
+    [string]$SetupKey = "",
     [string]$EngineBase = "",
     # 引擎自己的密钥（llama-server --api-key / vLLM --api-key）。落在 config.toml 里，
     # 不拼进计划任务的命令行：命令行上的密钥在进程列表里谁都看得见。
@@ -121,18 +128,13 @@ if ($PlaceholderAccounts -contains $Account) {
     # 示例配置里那句「你的中心用户名」不是账号；照它装上去中心只会 401。
     $Account = ""
 }
-if ([string]::IsNullOrWhiteSpace($Account)) {
-    [Console]::Error.WriteLine("[err] 缺 account —— 这是你在中心 $CenterWeb 的账号名，安装器不会替你填一个默认账号。")
-    [Console]::Error.WriteLine("      先在 $CenterWeb 登录或注册一个中心用户，再重跑（参数齐了才会注册任务）：")
-    [Console]::Error.WriteLine("          .\install-service.ps1 -Account <your center username>")
-    [Console]::Error.WriteLine("      已经配好的机器不用担心：配置文件里已有的 account 直接算有效。")
-    [Console]::Error.WriteLine("[err] Missing account: it is your account name on the center ($CenterWeb). This installer will")
-    [Console]::Error.WriteLine("      not fall back to a default account. Sign in or register at $CenterWeb, then re-run with")
-    [Console]::Error.WriteLine("      -Account <your center username>.")
-    [Console]::Error.WriteLine("      Nothing was written, registered or started (exit code is non-zero).")
-    exit 1
+if ($Account) {
+    # account 已废弃：中心不再按账号名定归属（归属来自 setup-key）。老命令还带着它，
+    # 不能报错（否则升级变成重装），但要说清楚它不再起作用，免得有人以为改了它就能换归属。
+    [Console]::Error.WriteLine("[i ] -Account 已废弃并被忽略：归属由 -SetupKey（中心 API 密钥）决定，不在这里改。")
 }
 if ($Account -match '["\\\x00-\x1f\x7f]') { FailValue "account 不能含双引号、反斜杠或控制字符（当前值会写坏 $cfg）" }
+if ($SetupKey -match '["\\\x00-\x1f\x7f]') { FailValue "setup-key 不能含双引号、反斜杠或控制字符（当前值会写坏 $cfg）" }
 
 $SecretSource = "命令行"
 $Generated = $false
@@ -157,12 +159,28 @@ if (-not $Secret) {
     $SecretSource = "本机生成"
     $Generated = $true
 }
+if ($Generated -and [string]::IsNullOrWhiteSpace($SetupKey)) {
+    # 现场生成 link_secret = 这是一台**新**机器，中心那边还没有它的档案；而直连隧道默认是关的
+    # （satnet.direct_tunnel_enabled=false）：没档案的 link_secret 拨中心只吃 503，卫星名单也
+    # 取不到 —— 注册成计划任务就是一台连不上网、开机就重试的常驻服务。所以新身份一律拒装
+    # （非 0 退出、零副作用），让人当场补 -SetupKey，而不是几周后从日志里翻出
+    # 「中心不认这条 link_secret」。已经有档案的机器不受这条约束（见上面 -SetupKey 注释）。
+    [Console]::Error.WriteLine("[err] 缺 setup-key / Missing setup-key")
+    [Console]::Error.WriteLine("      这台机器要生成新的 link_secret（中心还没有它的档案），但没带 -SetupKey。")
+    [Console]::Error.WriteLine("      没档案的 link_secret 拨不进中心：直连隧道默认关闭，取卫星名单也要先有档案。")
+    [Console]::Error.WriteLine("      setup-key = 你在 $CenterWeb 「API 密钥」页里的那条密钥（sk-…）。带上它重跑：")
+    [Console]::Error.WriteLine("          .\install-service.ps1 -SetupKey sk-xxxxxxxxxxxxxxxxxxxx")
+    [Console]::Error.WriteLine("      桩第一次启动时拿它登记一次，登记完即焚（配置里那行会被删掉）。")
+    [Console]::Error.WriteLine("      已经有档案的机器：恢复 $cfg（那行 link_secret 就是这台机器的身份），")
+    [Console]::Error.WriteLine("      或者用 -Secret <中心为该节点重新签发的新令牌>。本次没写、没注册、没启动。")
+    exit 1
+}
 # 显式给过短 / 带引号 / 带控制字符的值：报错退出，绝不「顺手换一个」。
 # 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
 if ($Secret.Length -lt $SecretMinChars) {
     FailValue "link_secret 太短（当前 $($Secret.Length) 个字符，至少 $SecretMinChars；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 -Secret <新令牌> 传进来。"
 }
-foreach ($value in @($Account, $Secret, $Center, $EngineBase, $ApiKey, $Name, $Device)) {
+foreach ($value in @($Account, $SetupKey, $Secret, $Center, $EngineBase, $ApiKey, $Name, $Device)) {
     if ($value -match '["\\\x00-\x1f\x7f]') { FailValue "配置值不能含双引号、反斜杠或控制字符（会写坏 $cfg）" }
 }
 if ($Secret -notmatch '^[0-9a-fA-F]+$') {
@@ -182,7 +200,8 @@ function Set-TomlValue([string]$Key, [string]$Value) {
         $script:cfgText = [regex]::Replace($script:cfgText, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $line })
     } else { $script:cfgText += "`r`n" + $line + "`r`n" }
 }
-Set-TomlValue "account" $Account
+if ($Account) { Set-TomlValue "account" $Account }      # 显式给了才写：中心已不按 account 定归属
+if ($SetupKey) { Set-TomlValue "setup_key" $SetupKey }  # 登记凭据，桩首次启动登记成功后会被桩删掉（用后即焚）
 Set-TomlValue "link_secret" $Secret
 if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
 if ($EngineBase) { Set-TomlValue "engine_base" $EngineBase }
@@ -209,7 +228,12 @@ try {
 icacls $cfg /inheritance:r /grant:r "SYSTEM:F" "${RunAsUser}:F" "BUILTIN\Administrators:F" | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "无法保护配置文件（icacls 失败）。" }
 $ConfigOrigin = if ($SeededFromExample) { "配置由随包示例生成" } else { "沿用已有配置" }
-Write-Host "身份参数已写入 $cfg（account 来源：$AccountSource；link_secret 来源：$SecretSource；$ConfigOrigin）"
+if ($SetupKey) {
+    Write-Host "身份参数已写入 $cfg（link_secret 来源：$SecretSource；setup_key 已写入，桩首次启动登记后会自动删掉这一行；$ConfigOrigin）"
+    Write-Host "登记走的是 $CenterWeb/satnet/enroll：不占隧道、不计量，只把这台机器的 link_secret 落成档案。"
+} else {
+    Write-Host "身份参数已写入 $cfg（account 来源：$AccountSource；link_secret 来源：$SecretSource；$ConfigOrigin）"
+}
 # 引擎密钥说一句就够：它落在配置文件里（不在计划任务命令行上），且只用于「桩 → 引擎」。
 if ($ApiKey) {
     Write-Host "引擎密钥已写入 $cfg（$($ApiKey.Length) 个字符，值不回显）：只有「桩 → 引擎」这一跳会带上它。"

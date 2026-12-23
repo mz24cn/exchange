@@ -57,11 +57,21 @@ pub struct Cli {
     /// 用中心后台的轮换 POST /api/provider/nodes/:id/rotate，节点、渠道、历史都保留。
     #[arg(long)]
     pub secret: Option<String>,
-    /// 供应者账号名（中心里的用户名）：这台机器的收益归它。例 --account prov1
-    /// 这个参数、已有配置文件、环境变量 STUB_ACCOUNT 三处任一处给了就行；三处都没有时
-    /// 安装器报错退出并给出中心网址，不会替你编一个默认账号，也不会先把服务装起来。
+    /// 供应者账号名（中心里的用户名）：**已废弃**，中心不再据此决定这台机器的归属。
+    /// 留着只是为了旧安装脚本不炸；它现在只用于 --print-paths 诊断显示。
+    /// 归属改由 `--setup-key`（你在中心 web 上的 API 密钥）在装机时决定。
     #[arg(long)]
     pub account: Option<String>,
+    /// 装机凭据：你在中心 web 上那枚 **API 密钥**（`sk-...`），不是账号名，也不是引擎 key。
+    /// 它只干一件事：换一次 link_secret 建档。换到之后权利和义务都落在 link_secret 上，
+    /// 所以**用后即焚**——不写进配置文件、不进日志、不进 --print-paths、不进 hello 之外的帧。
+    /// 多台机器 = 多换一次：每台装机时各自出示一次。
+    #[arg(long)]
+    pub setup_key: Option<String>,
+    /// 只登记不服务：拿 `--setup-key` + link_secret 到中心建档，打印 node_id 后退出。
+    /// 桩装机时既没有卫星名单也没有隧道，只能直连中心走这一步。
+    #[arg(long)]
+    pub enroll: bool,
     /// 兼容项（不建议）：中心侧已有的 node_id。新流程只填 account，编号由中心生成
     #[arg(long)]
     pub node_id: Option<String>,
@@ -225,8 +235,11 @@ pub struct Cli {
 pub struct FileConfig {
     pub center_url: Option<String>,
     pub link_secret: Option<String>,
-    /// 供应者账号名（中心用户名）：决定这台机器的收益归属
+    /// 已废弃：见 Cli.account。中心不再据此定归属；留着只为读旧配置不报「未知键」。
     pub account: Option<String>,
+    /// 装机凭据（中心 web 上的 API 密钥）。**不该长期留在配置文件里**：`--enroll` 成功后
+    /// 会被 strip_setup_key_from_config 从文件里删掉（用后即焚）。
+    pub setup_key: Option<String>,
     /// 兼容项：中心侧已有的 node_id；留空由中心编号
     pub node_id: Option<String>,
     pub name: Option<String>,
@@ -506,10 +519,15 @@ pub struct Config {
     pub config_path: String,
     pub center_url: String,
     pub link_secret: String,
-    /// 供应者账号名（中心用户名）。空 = 未配置，中心退回默认户头并被警告
+    /// 已废弃：中心不再据此定归属。空 = 从未填过；非空只用于 --print-paths 诊断。
     pub account: String,
     /// account 的来源，供 --print-paths 诊断用（cli/env/config file/unset）
     pub account_source: &'static str,
+    /// 装机凭据（中心 web 上的 API 密钥）。只在装机那一次有意义：换到 link_secret 之后
+    /// 桩就不再需要它。运行时若为空说明已烧掉/从未给出。绝不进日志、--print-paths、ledger。
+    pub setup_key: String,
+    /// setup_key 的来源（cli/env/config file/unset），供 --print-paths 诊断（只报来源不报值）
+    pub setup_key_source: &'static str,
     /// 兼容 override：空 = 不发送 node_id，由中心编号
     pub node_id: String,
     pub name: String,
@@ -673,6 +691,76 @@ fn http_base_of(center_url: &str) -> String {
     u.to_string().trim_end_matches('/').to_string()
 }
 
+/// 装机登记用的 http(s) 基址：中心那条 POST /satnet/enroll 与取目录同一套地址推导。
+/// 之所以单独暴露一个名字：登记是「桩这辈子第一次联系中心」，出错时日志里要能看出
+/// 它打到了哪儿——跟取目录混在同一个调用点上会看不清。
+pub fn enroll_http_base(center_url: &str) -> String {
+    http_base_of(center_url)
+}
+
+/// 登记成功之后把 setup_key 从配置文件里删掉（用后即焚）。
+///
+/// 为什么必须删：那枚 key 是**能花钱的凭据**——它跟用户在 web 上消费用的是同一枚。
+/// 装机只需要它一次；留在别人机器上的配置文件里，就等于把一张卡长期放在别人抽屉里。
+/// 删不掉也不影响服务（中心只在建档那一刻看它），所以这里返回「删了没有」而不报错。
+pub fn strip_setup_key_from_config(path: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let trimmed = path.trim_end();
+    let Some(text) = strip_setup_key_text(trimmed, &text) else {
+        return false;
+    };
+    if std::fs::write(trimmed, text).is_err() {
+        return false;
+    }
+    // 配置文件里剩下的 link_secret 是本机身份，权限必须还是 0600。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(trimmed, std::fs::Permissions::from_mode(0o600));
+    }
+    true
+}
+
+/// 纯函数版本：TOML 删掉顶层 `setup_key = ...` 那一行，JSON 删掉那个字段。
+/// 没有该键时返回 None（不写文件、不改 mtime）——「没东西可删」不该看起来像改过配置。
+fn strip_setup_key_text(path: &str, text: &str) -> Option<String> {
+    if path.ends_with(".json") {
+        let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+        let obj = v.as_object_mut()?;
+        if obj.remove("setup_key").is_none() {
+            return None;
+        }
+        return serde_json::to_string_pretty(&v).ok();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut removed = false;
+    // 只删顶层的 setup_key：进了 `[table]` / `[[engine]]` 段之后的同名键不是这个语义
+    // （那是某个引擎自己的配置项），顺手删会把别人的配置删掉。
+    let mut in_section = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_section = true;
+        }
+        if !in_section {
+            let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+            if key == "setup_key" {
+                removed = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if removed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// 引擎报告 unloaded/sleeping 而 provider 没显式声明冷启动预算时的兜底值。
 pub const DEFAULT_COLD_START_MS: i64 = 120_000;
 
@@ -820,6 +908,7 @@ fn state_dir() -> PathBuf {
 const KNOWN_KEYS: &[&str] = &[
     "center_url",
     "link_secret",
+    "setup_key",
     "account",
     "node_id",
     "name",
@@ -1162,6 +1251,27 @@ impl Config {
             &["STUB_ACCOUNT", "SATNET_ACCOUNT"],
             file.account,
         );
+        // 装机凭据：中心 web 上那枚 API 密钥。给了就只在装机这一步用一次。
+        let (setup_key, setup_key_source) = pick_src(
+            cli.setup_key.as_deref(),
+            &["SATNET_SETUP_KEY", "STUB_SETUP_KEY"],
+            file.setup_key,
+        );
+        if !account.is_empty() {
+            // 废弃但要可操作：老脚本还带着 --account，直接报错会让升级变成重装。
+            eprintln!(
+                "[stubd] 提示：account=\"{account}\" 已废弃并被忽略——中心不再按账号名定归属。\
+                 装机时用 --setup-key 出示你在中心 web 上的 API 密钥（它换一次 link_secret 建档）。"
+            );
+        }
+        if setup_key_source == "config file" && !setup_key.is_empty() {
+            // 密钥躺在配置文件里 = 一枚能花钱的凭据长期留在别人机器上。装机成功后会被
+            // 从文件里删掉；这里先说明白，免得 provider 以为「写进配置才是正解」。
+            eprintln!(
+                "[stubd] 提示：setup_key 写在配置文件里只是装机用的，建档成功后会被删掉（用后即焚）；\
+                 之后的权利和义务都在 link_secret 上。"
+            );
+        }
         // 引擎密钥：命令行 > 环境变量 > 配置文件，和其余项走同一条优先级链。
         let (api_key_raw, api_key_source) = pick_src(
             cli.api_key.as_deref(),
@@ -1678,6 +1788,8 @@ impl Config {
             link_secret,
             account,
             account_source,
+            setup_key,
+            setup_key_source,
             node_id,
             // 展示名默认留空：桩不编名字，中心也不兜底组名（历史上中心写过「账号 · 设备」）。
             // 没名字的档案在新中心按 node_id 显示；已登记的档案之后补一次 --name 就会被补上
@@ -1891,6 +2003,48 @@ mod tests {
         assert!(super::unknown_keys("center_url=\"ws://x\"\nlink_secret=\"s\"\n", true).is_empty());
     }
 
+    /// 用后即焚的删除逻辑必须只删顶层那一行。
+    /// 场景不是假想：装机脚本会把 setup_key 写进配置文件，登记成功后如果删错行
+    /// （删了某个 `[[engine]]` 段里的同名键、或把 link_secret 一起带走），
+    /// 结果是「登记成功了但引擎配置坏了 / 本机身份没了」——比不删更糟。
+    #[test]
+    fn strip_setup_key_removes_only_the_top_level_line() {
+        let src = "link_secret = \"0123456789abcdef0123\"\nsetup_key = \"sk-abc\"\nengine_base = \"http://127.0.0.1:11434\"\n\n[[engine]]\nid = \"ollama\"\nsetup_key = \"engine-own-field-keep-me\"\n";
+        let out = super::strip_setup_key_text("/etc/stubd/config.toml", src)
+            .expect("顶层 setup_key 应被删掉");
+        assert!(!out.contains("sk-abc"), "顶层 setup_key 还在：{out}");
+        assert!(
+            out.contains("link_secret = \"0123456789abcdef0123\""),
+            "link_secret 被顺手删了：{out}"
+        );
+        assert!(
+            out.contains("engine-own-field-keep-me"),
+            "[[engine]] 段里的同名键不该被删：{out}"
+        );
+    }
+
+    /// 没有可删的东西时必须返回 None —— 调用方据此不写文件。
+    /// 否则每次启动都会重写一遍配置：一个只读挂载的配置文件会被这条路径莫名报错，
+    /// 而「改过配置」的假象也会误导排查（mtime 变了）。
+    #[test]
+    fn strip_setup_key_reports_nothing_to_remove() {
+        let src =
+            "link_secret = \"0123456789abcdef0123\"\nengine_base = \"http://127.0.0.1:11434\"\n";
+        assert!(super::strip_setup_key_text("/etc/stubd/config.toml", src).is_none());
+    }
+
+    #[test]
+    fn strip_setup_key_handles_json_config() {
+        let src = r#"{"link_secret":"0123456789abcdef0123","setup_key":"sk-abc"}"#;
+        let out =
+            super::strip_setup_key_text("/etc/stubd/config.json", src).expect("json 配置也要能删");
+        assert!(!out.contains("sk-abc"), "json 里的 setup_key 还在：{out}");
+        assert!(
+            out.contains("0123456789abcdef0123"),
+            "link_secret 不该被动：{out}"
+        );
+    }
+
     /// 随包的示例配置必须能被解析、且只用认识的键 —— 文档与代码不能漂移。
     #[test]
     fn shipped_example_config_is_valid() {
@@ -1915,10 +2069,39 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .starts_with("http://"));
+        // 示例配置不能再教人填 account：归属只来自 setup-key，account 已废弃。
+        // 这条断言就是防止「文档退回旧写法」—— 装过机的人照着示例抄，示例写错就等于流程写错。
+        assert!(
+            fc.account.is_none(),
+            "示例配置不该再出现有效的 account：归属由 setup-key 决定，account 已废弃"
+        );
+        assert!(
+            text.contains(r#"setup_key = "sk-"#),
+            "示例配置必须把 setup_key（中心 web 上那枚 API 密钥）摆在明面上：装机靠它换 link_secret"
+        );
+    }
+
+    /// 登记走的是**中心 web**，配置里存的却是隧道地址：这两者的换算必须可测。
+    /// 装错一个字母，桩首次开机就联系不上中心，而那份配置看起来完全正常。
+    #[test]
+    fn enroll_base_is_derived_from_the_tunnel_url() {
         assert_eq!(
-            fc.account.as_deref().unwrap_or(""),
-            "你的中心用户名",
-            "示例配置必须把 account 摆在明面上：它决定收益进哪个账号"
+            super::enroll_http_base("wss://sat.example:19191/satnet/tunnel"),
+            "https://sat.example:19191"
+        );
+        assert_eq!(
+            super::enroll_http_base("ws://127.0.0.1:19191/satnet/tunnel"),
+            "http://127.0.0.1:19191"
+        );
+        // 已经写成 http(s) 的配置原样能用（有人直接把 center_url 填成 web 地址）
+        assert_eq!(
+            super::enroll_http_base("https://x.ei.ac.cn"),
+            "https://x.ei.ac.cn"
+        );
+        // 认不出的协议**原样返回**而不是瞎猜一个：宁可让日志里出现那条真 URL
+        assert_eq!(
+            super::enroll_http_base("socks://h:1/satnet/tunnel"),
+            "socks://h:1/satnet/tunnel"
         );
     }
 
