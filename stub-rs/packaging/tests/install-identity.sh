@@ -560,7 +560,7 @@ if [ "$(id -u)" = "0" ]; then
   sys_reset
   rm -rf /run/systemd/system           # 本组就是要没有 systemd；退出时 cleanup 会照原样处理
   OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
-  [ "$CODE" != 0 ] && ok "退出码非 0（$CODE）：没常驻成功就不报成功" || bad "没有 systemd 却报了成功"
+  [ "$CODE" != 0 ] && ok "退出码非 0（${CODE}）：没常驻成功就不报成功" || bad "没有 systemd 却报了成功"
   has "没有跑着的 systemd"
   has "加 --run"
   has "容器 CMD"
@@ -590,7 +590,7 @@ if [ "$(id -u)" = "0" ]; then
   OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run 2>&1); CODE=$?
   PIDS_BEFORE="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
   if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then
-    ok "用户级 --run 也在跑（pid $PIDS_BEFORE）"
+    ok "用户级 --run 也在跑（pid ${PIDS_BEFORE}）"
   else
     bad "用户级 --run 没把进程拉起来"
   fi
@@ -621,7 +621,7 @@ sleep 1
 t "进程起来又退：--run 必须失败、贴日志尾巴、不留 pid 文件"
 home_reset
 OUT=$(FAKE_STUBD_DIE=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
-[ "$CODE" != 0 ] && ok "退出码非 0（$CODE）" || bad "进程秒退却报了成功"
+[ "$CODE" != 0 ] && ok "退出码非 0（${CODE}）" || bad "进程秒退却报了成功"
 case "$OUT" in *"进程起来又退了"*) ok "说清了「起来又退了」" ;; *) bad "没说明进程退出：$OUT" ;; esac
 case "$OUT" in *"模拟引擎地址错了"*) ok "把日志尾巴贴出来了" ;; *) bad "没有贴日志尾巴" ;; esac
 [ ! -f "$STATE_USER/stubd.pid" ] && ok "没留下 pid 文件" || bad "留下了死 pid 文件"
