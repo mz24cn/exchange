@@ -130,7 +130,9 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
-sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
+sudo ./install.sh --setup-key <中心「API 密钥」页里的 sk-…>
+# 形态不用选：能装常驻服务就装（systemd / launchd，开机自启），装不了就退成后台
+#   进程，最后打印「本次形态：…」说清选了哪种。要钉死：--system / --run / --no-start
 # --center 可省：默认连包里烘好的中心（wss://x.ei.ac.cn/satnet/tunnel）；
 #   自建中心再加 --center wss://你的中心/satnet/tunnel
 # --secret 省略即可：安装器用密码学随机源生成一个 64 位十六进制写进配置，不打印明文；
@@ -142,19 +144,24 @@ sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
 #   （密钥也可 export STUB_API_KEY 或写进配置里的 api_key，优先级 CLI > 环境变量 > 文件；
 #    值只落进 config，不进服务命令行 / 日志，--print-paths 只打 set(N 字符)）
 journalctl -u satnet-stubd -f          # 看到 registered 即接入
-sudo ./install.sh --system --uninstall # 停服 + 取消自启 + 删二进制，保留配置与账本
+sudo ./install.sh --uninstall        # 停服/停后台进程 + 删二进制，保留配置与账本
 ```
 
-- 没有 systemd 的机器（容器、LXC、没开 systemd 的 WSL）：`--system` 只能把文件铺好、注册不了
-  服务，脚本会明确以非 0 退出，不会假装装好了。两条能落地的路：
-  `./install.sh --setup-key <sk-…> --run` —— 本次就把桩以后台进程拉起来，日志与 pid 写在状态目录
-  （用户级 `~/.local/share/stubd/`，`--system` 是 `/var/lib/stubd/`），`--uninstall` 会顺手停掉它；
-  它**不是**开机自启，容器或机器重启后要再拉一次。或者让桩当 PID 1，重启交给容器运行时：
-  `CMD ["stubd", "--config", "/etc/stubd/config.toml"]`。
-- 既不带 `--system` 也不带 `--run`：装完**什么都不启动**，只打印可直接粘贴的启动命令 —— 这是
-  有意的，脚本不在用户机器上偷偷多出一个常驻进程。
-- 只给当前用户装：`./install.sh`（不带 `--system`）→ `~/.local/bin/stubd` +
-  `~/.config/stubd/config.toml`（0600）。
+- 形态（0.1.21 起默认自动挑，末尾那行「本次形态：…」会告诉你挑了哪种）：
+
+  | 怎么跑 | 结果 |
+  |---|---|
+  | 不带形态参数 | root + 跑着的 systemd / macOS 上有 launchd 清单 → 常驻服务；否则退成后台进程；普通用户 → 只落文件并打印启动命令 |
+  | `--system` | 必须常驻服务：装不成非 0 退出（CI、镜像构建要的是这个——别出现「装成功了但没进程」）；与 `--run` 同时给 = 服务优先、服务起不来退成进程（0.1.19 在容器里的老写法） |
+  | `--run` | 必须后台进程：不碰 systemd/launchd，日志与 pid 写在状态目录（用户级 `~/.local/share/stubd/`，root 是 `/var/lib/stubd/`），`--uninstall` 会顺手停掉它。它**不是**开机自启 |
+  | `--no-start` | 只落文件：不 enable、不起服务、也不起进程（自己拼镜像、或让容器把桩当 PID 1） |
+
+  「有 systemd」判断的是 **systemd 真在跑**（`/run/systemd/system` 在），不是机器上有没有
+  `systemctl` 这个二进制：很多容器里有 `systemctl` 但没有跑着的 init，光看命令会认错的。
+  容器里想开机自启，别用 `--run`，把桩写进容器 CMD：`CMD ["stubd", "--config", "/etc/stubd/config.toml"]`。
+- 只给当前用户装、又不想起进程：`./install.sh --no-start --setup-key <sk-…>` →
+  `~/.local/bin/stubd` + `~/.config/stubd/config.toml`（0600）。root + 有 systemd 的机器上
+  不带参数会装成系统级服务，想留在用户级就显式加 `--run` 或 `--no-start`。
 - musl 的已知差异：不读 `nsswitch.conf`（`myhostname`/mdns 不生效）、`resolv.conf`
   只取前 3 个 ns。对只出站连中心的桩没有实质影响；IPv6 坏的网络里最多首次连接慢几秒。
 - 别改链接方式：glibc 静态链接会让 `getaddrinfo` 加载不了 NSS 模块，DNS 会以更隐蔽的
@@ -236,7 +243,7 @@ sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
 sudo launchctl print system/com.satnet.stubd        # 看是否已加载
 log stream --predicate 'process == "stubd"'          # 或看 /var/log/satnet-stubd.log
-sudo ./install.sh --system --uninstall               # 停 + 删 plist/二进制，保留配置
+sudo ./install.sh --uninstall                        # 停 + 删 plist/二进制，保留配置
 ```
 
 签名这一层要说清楚，否则装不上时找不到原因：
@@ -312,8 +319,8 @@ stubd --self-check --engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>
 ## 升级
 
 ```sh
-# tar.gz：重跑 install.sh --system（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
-sudo ./install.sh --system
+# tar.gz：重跑 install.sh（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
+sudo ./install.sh
 # 或者只换二进制：sudo cp bin/stubd /usr/local/bin/stubd && sudo systemctl restart satnet-stubd
 # windows: 先 UnRegister 再覆盖，或让 install-service.ps1 覆盖后再触发任务
 ```

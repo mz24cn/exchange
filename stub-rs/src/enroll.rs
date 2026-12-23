@@ -163,6 +163,53 @@ pub async fn ensure_enrolled(cfg: &mut Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 隧道握手被挡，是不是「本机这枚 link_secret 中心不认」这一类？
+///
+/// 为什么要分这一类：卫星在花名册模式下拒人的话术是固定的（现场见过
+/// `401 Unauthorized — 服务端说：link_secret is not in the center-signed roster`），
+/// 而它意味着**桩这边能自己修**——带着 setup-key 向中心复查一次，中心判作废就换身份重登。
+/// 不认这一类，现场就变成「桩进程在跑、日志一串 401、界面永远离线一个模型都没有」，
+/// 唯一出路是人工删配置文件。
+///
+/// 注意别把卫星自己的过渡态算进来：`no verified node roster yet` 是它还没拿到名册，
+/// 跟本机身份无关，误判会把人引去换身份，反而把好端端的节点拆成两份档案。
+pub fn looks_like_identity_rejection(why: &str) -> bool {
+    let l = why.to_ascii_lowercase();
+    let denied = l.contains("401")
+        || l.contains("403")
+        || l.contains("unauthorized")
+        || l.contains("forbidden");
+    if !denied {
+        return false;
+    }
+    if l.contains("no verified node roster yet") || l.contains("roster not loaded") {
+        return false;
+    }
+    l.contains("roster")
+        || l.contains("link_secret")
+        || l.contains("unknown node")
+        || l.contains("not known")
+}
+
+/// 被挡之后该做什么，写在一条能照着执行的话里。
+///
+/// 没有 setup-key 时只能指路：`setup_key` 登记完即从配置里抹掉（用后即焚），所以事后
+/// 光重跑安装器并不能自愈——必须再给一次凭据。这句话就是要省掉「删配置文件试一下」这一轮。
+pub fn identity_rejected_hint(has_setup_key: bool) -> String {
+    if has_setup_key {
+        "本机这枚 link_secret 中心侧已不认（多半是在 web 上把节点删除或挪走了）。\n  \
+         配置里有 setup-key，桩会向中心复查一次：判作废就就地换发新身份重新建档。\n  \
+         新身份要等卫星下一次取名册（最长约 5 分钟）才准入，这条隧道会自己连上。"
+            .to_string()
+    } else {
+        "本机这枚 link_secret 中心侧已不认（多半是在 web 上把节点删除或挪走了）。\n  \
+         凭据登记完即从配置里删掉，本机现在没有凭据可自愈——重跑一次安装器并再给凭据：\n  \
+         sudo ./install.sh --setup-key '<你在 web 上的 API key>'（桩会就地换发新身份并重新建档，\n  \
+         逐模型的供给选择要在新档案上重点一次）。"
+            .to_string()
+    }
+}
+
 /// 中心已作废本机 link_secret：就地换发一把新身份，写回配置文件，再把内存里那份也换掉。
 ///
 /// 顺序是刻意的：**先写文件、再登记**。反过来（登记上了但文件写不回去）会让本机内存里是
@@ -673,7 +720,8 @@ max_concurrency = 2
         assert_eq!(code, RETIRED, "作废这件事必须读得出来：{code}");
         assert!(msg.contains("retired"), "判定文字要带回来：{msg}");
         // 老口径（测试里的假中心、以及更早的中心）仍然认。
-        let (code2, msg2) = center_verdict(r#"{"ok":false,"status":"setup_key_rejected","reason":"无礼"}"#);
+        let (code2, msg2) =
+            center_verdict(r#"{"ok":false,"status":"setup_key_rejected","reason":"无礼"}"#);
         assert_eq!(code2, "setup_key_rejected");
         assert_eq!(msg2, "无礼");
         // 前端 HTML / 反代页面：什么都读不出，但不炸。
@@ -704,9 +752,15 @@ max_concurrency = 2
         });
         let base = format!("http://{addr}");
         let body = serde_json::json!({"setup_key":"sk-web-KEY","link_secret":"dead-secret"});
-        let reply = send_enroll(&base, &body).await.expect("作废要交回调用方，不是报错");
+        let reply = send_enroll(&base, &body)
+            .await
+            .expect("作废要交回调用方，不是报错");
         assert_eq!(reply.status, RETIRED);
-        assert!(reply.reason.contains("retired"), "带上中心的原话：{}", reply.reason);
+        assert!(
+            reply.reason.contains("retired"),
+            "带上中心的原话：{}",
+            reply.reason
+        );
         let _ = server.await;
     }
 
@@ -739,5 +793,62 @@ max_concurrency = 2
         assert!(msg.contains("401"), "没带上状态码：{msg}");
         assert!(msg.contains("setup-key 无效"), "没带中心的 reason：{msg}");
         let _ = server.await;
+    }
+
+    /// 现场原话必须被认出来：卫星在花名册模式下拒的就是这一句。
+    /// 认不出来的代价是「桩一直重连、界面永远离线没有任何模型」而没人知道该重跑安装器。
+    #[test]
+    fn recognizes_the_roster_rejection_seen_in_the_field() {
+        let field =
+            "与隧道 wss://x.ei.ac.cn:19191/satnet/tunnel 完成 WS 握手失败: 401 Unauthorized \
+                     — 服务端说：link_secret is not in the center-signed roster";
+        assert!(
+            looks_like_identity_rejection(field),
+            "现场那句被漏掉：{field}"
+        );
+        assert!(
+            looks_like_identity_rejection("完成 WS 握手失败: 403 Forbidden — unknown node"),
+            "中心直连时的同类拒绝也要认"
+        );
+    }
+
+    /// 卫星自己还没拿到名册不是本机身份的错：误判会把好端端的节点拆成两份档案。
+    #[test]
+    fn does_not_mistake_the_satellites_own_transients_for_our_identity() {
+        assert!(
+            !looks_like_identity_rejection("401 Unauthorized — no verified node roster yet"),
+            "卫星过渡态被当成了本机身份问题"
+        );
+        assert!(
+            !looks_like_identity_rejection("完成 WS 握手失败: 503 Service Unavailable"),
+            "中心关闭/网络抖动不该触发换身份"
+        );
+        assert!(
+            !looks_like_identity_rejection("连接超时"),
+            "没有拒绝状态码就不算身份被拒"
+        );
+    }
+
+    /// 没有凭据时hint必须给出可执行的下一步：setup_key 登记完即焚，光重跑安装器不自愈。
+    #[test]
+    fn hint_tells_the_operator_what_to_run_when_no_credential_is_left() {
+        let no_key = identity_rejected_hint(false);
+        assert!(
+            no_key.contains("--setup-key"),
+            "没告诉他下一步带凭据：{no_key}"
+        );
+        assert!(
+            no_key.contains("install.sh"),
+            "没给出可执行的命令：{no_key}"
+        );
+        let with_key = identity_rejected_hint(true);
+        assert!(
+            with_key.contains("复查"),
+            "有凭据时应说明会复查登记：{with_key}"
+        );
+        assert!(
+            with_key.contains("5 分钟"),
+            "新身份要等卫星取名册，这个等待要说清：{with_key}"
+        );
     }
 }

@@ -3323,7 +3323,10 @@ mod tests {
             "段内的同名键被动了：{out}"
         );
         // 其它行一字不改：换身份不该顺手重排别人的配置。
-        assert!(out.contains("engine_base = \"http://127.0.0.1:11434\""), "{out}");
+        assert!(
+            out.contains("engine_base = \"http://127.0.0.1:11434\""),
+            "{out}"
+        );
         assert!(out.contains("id = \"ollama\""), "{out}");
         // 行界必须还在：少一个换行，下一行就粘到这一行尾巴上，文件从这里起不再是 TOML。
         assert!(

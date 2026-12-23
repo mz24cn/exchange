@@ -54,7 +54,7 @@ PASS=0; FAIL=0; SKIP=0
 CASE=""
 t()     { CASE="$1"; }
 ok()    { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
-bad()   { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; printf '       用例: %s\n' "$CASE" >&2; }
+bad()   { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; printf '       用例: %s\n' "$CASE" >&2;  printf -- '----[诊断] 最近输出:\n' >&2; printf '%s\n' "$OUT" | tail -14 >&2; }
 skip()  { SKIP=$((SKIP+1)); printf '  skip %s（%s）\n' "$1" "$2"; }
 has()   { case "$OUT" in *"$1"*) ok "含「$1」" ;; *) bad "应含「$1」" ;; esac; }
 hasnt() { case "$OUT" in *"$1"*) bad "不该含「$1」" ;; *) ok "不含「$1」" ;; esac; }
@@ -133,13 +133,16 @@ home_reset() { rm -rf "$WORK/home"; mkdir -p "$WORK/home"; }
 TEST_SK="sk-IDENTITYTEST00000000000000000"
 run_user() {
   : > "$SYSCCTL_LOG"
-  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" "$@" 2>&1)
+  # --run --no-start：把形态钉死成「用户级、只落文件」。0.1.21 起不带形态参数会自己选
+  # （root + 有 systemd 就装成服务！），身份类用例只关心配置文件怎么写，必须钉住形态，
+  # 也不能顺手拉起一个 sleep 的假进程留给下一个用例。
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start "$@" 2>&1)
   CODE=$?
   CFG_READ=$(cat "$CFG_USER" 2>/dev/null)   # 断言「值还在不在」用原始文件内容，不依赖某一种引号读法
 }
 run_user_bare() {
   : > "$SYSCCTL_LOG"
-  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" "$@" 2>&1)
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run --no-start "$@" 2>&1)
   CODE=$?
   CFG_READ=$(cat "$CFG_USER" 2>/dev/null)
 }
@@ -215,7 +218,7 @@ home_reset
 # 环境变量必须挂在替换命令里的命令上，不能挂在 OUT= 赋值上：没有命令字时赋值直接改当前
 # shell，noopy（一个 exit 1 的假 python3）会漏进后面所有用例的 PATH —— 末尾的
 # bash32-lint 就是这样被假 python3 顶掉、明明没问题却报失败的。
-OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$WORK/noopy:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --account bob 2>&1); CODE=$?
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$WORK/noopy:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --account bob --run --no-start 2>&1); CODE=$?
 command -v python3 | grep -q noopy && bad "noopy 漏进了 PATH（后面每个用例都在假 python3 下跑）"
 code_is 0
 SEC2="$(cfg_get link_secret "$CFG_USER")"
@@ -382,7 +385,7 @@ code_is 0
 t "XDG_CONFIG_HOME / XDG_STATE_HOME：脚本的口径要和 stubd 一致（否则备份只备了一半）"
 home_reset
 : > "$SYSCCTL_LOG"
-OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/xdgconf" XDG_STATE_HOME="$WORK/xdgstate" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --account alice 2>&1); CODE=$?
+OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/xdgconf" XDG_STATE_HOME="$WORK/xdgstate" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --account alice --run --no-start 2>&1); CODE=$?
 code_is 0
 exists "$WORK/xdgconf/stubd/config.toml" "XDG_CONFIG_HOME 下的配置"
 exists "$WORK/xdgstate/stubd" "XDG_STATE_HOME 下的状态目录"
@@ -626,6 +629,111 @@ case "$OUT" in *"进程起来又退了"*) ok "说清了「起来又退了」" ;;
 case "$OUT" in *"模拟引擎地址错了"*) ok "把日志尾巴贴出来了" ;; *) bad "没有贴日志尾巴" ;; esac
 [ ! -f "$STATE_USER/stubd.pid" ] && ok "没留下 pid 文件" || bad "留下了死 pid 文件"
 
+echo "== 4c. 形态是自动选的：默认先试常驻服务，撑不起就退成后台进程"
+# 为什么单独测：这一条决定「装完到底有没有东西在跑」。用户抄的是首页那行命令，
+# 在容器里 --system 硬失败 = 「装坏了」；反过来在正常机器上默认不起进程 = 「装完了但没上线」。
+# 两种都得被钉住，还要保证结尾把选的路和卸载命令写清楚。
+stop_fake_stubd() {
+  for pf in "$WORK/home/.local/share/stubd/stubd.pid" "$WORK/home/.local/state/stubd/stubd.pid"; do
+    if [ -f "$pf" ]; then
+      _p=$(cat "$pf" 2>/dev/null)
+      if [ -n "$_p" ]; then kill "$_p" 2>/dev/null || true; fi
+      rm -f "$pf" 2>/dev/null || true
+    fi
+  done
+  unset pf _p
+}
+
+t "默认（不带形态参数）+ 没有 systemd：自动退成后台进程，并把选的路写在结尾"
+home_reset; stop_fake_stubd
+SYS_BEFORE=$(cat "$SYSCCTL_LOG" 2>/dev/null)
+OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+code_is 0
+has "本次退成后台进程"
+has "本次形态：后台进程（本次自动选的"
+has "已后台启动"
+has "没有注册任何服务"
+hasnt "[err]"
+hasnt "--account"
+if [ -f "$WORK/home/.local/share/stubd/stubd.pid" ] && kill -0 "$(cat "$WORK/home/.local/share/stubd/stubd.pid" 2>/dev/null)" 2>/dev/null; then
+  ok "进程真的在跑（pid 文件里那个还活着）"
+else
+  bad "自动退成后台进程却没有把进程拉起来"
+fi
+[ ! -s "$SYSCCTL_LOG" ] && ok "没有 systemd 时不去碰 systemctl" || bad "不该调用 systemctl：$(cat "$SYSCCTL_LOG")"
+stop_fake_stubd
+
+t "默认 + 这台机器有 systemd 且是 root：直接装成开机常驻服务，不留后台进程"
+if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+  mkdir -p /run/systemd/system
+  sys_reset; home_reset
+  OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+  mkdir -p /run/systemd/system 2>/dev/null || true
+  code_is 0
+  has "默认装成开机常驻服务"
+  has "本次形态：常驻服务（本次自动选的"
+  has "已 enable + start"
+  grep -q 'enable' "$SYSCCTL_LOG" && ok "真的 enable 了（开机自启）" || bad "默认选了服务形态却没 enable"
+  [ ! -f /var/lib/stubd/stubd.pid ] && ok "服务形态没有 --run 那种 pid 文件" || bad "服务形态却落了 pid 文件"
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+else
+  skip "默认 + 有 systemd → 服务形态" "需要 root 且本机原本没有 systemd"
+fi
+
+t "服务装得上但起不来：默认自动退成后台进程，不留一个开机自启的坏服务"
+if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+  mkdir -p /run/systemd/system
+  sys_reset; home_reset
+  OUT=$(FAKE_STUBD_DAEMON=1 FAIL_START=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
+  code_is 0
+  has "服务起不来"
+  has "改走后台进程"
+  has "本次形态：后台进程（systemd 服务起不来，自动退的）"
+  has "已后台启动"
+  [ ! -f /etc/systemd/system/satnet-stubd.service ] && ok "坏单元已撤掉" || bad "留下了一个起不来的开机自启单元"
+  if [ -f /var/lib/stubd/stubd.pid ]; then _p=$(cat /var/lib/stubd/stubd.pid); kill "$_p" 2>/dev/null || true; rm -f /var/lib/stubd/stubd.pid; fi
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+else
+  skip "服务起不来自动退级" "需要 root 且本机原本没有 systemd"
+fi
+
+t "明确 --system 但服务起不来：照样非 0，不悄悄换个形态交付（CI / 镜像构建要的是这个）"
+if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+  mkdir -p /run/systemd/system
+  sys_reset; home_reset
+  OUT=$(FAIL_START=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
+  [ "$CODE" != 0 ] && ok "退出码非 0（${CODE}）" || bad "明确要服务却起不来，还报了成功"
+  hasnt "改走后台进程"
+  [ ! -f /etc/systemd/system/satnet-stubd.service ] && ok "没留下半注册的坏单元" || bad "留下了半注册的坏单元"
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
+else
+  skip "--system 硬失败" "需要 root 且本机原本没有 systemd"
+fi
+
+t "--no-start：文件就位，没有服务也没有进程（自己拼镜像 / 让桩当容器 PID 1）"
+home_reset; stop_fake_stubd
+: > "$SYSCCTL_LOG"
+OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start 2>&1); CODE=$?
+code_is 0
+has "本次形态：只落文件、不启动（--no-start）"
+has "前台试跑"
+has "本次就要它在后台跑"
+[ ! -f "$WORK/home/.local/share/stubd/stubd.pid" ] && ok "没有 pid 文件，也没有后台进程" || bad "--no-start 却还是把进程拉起来了"
+[ ! -s "$SYSCCTL_LOG" ] && ok "没有碰 systemctl" || bad "--no-start 却调了 systemctl"
+
+t "--system 与 --run 同时给不是参数错误：那是「服务优先、失败退进程」的老写法"
+if [ "$(id -u)" = "0" ]; then
+  home_reset; sys_reset
+  OUT=$(FAKE_STUBD_DAEMON=1 PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --run --setup-key "$TEST_SK" 2>&1); CODE=$?
+  [ "$CODE" != 2 ] && ok "退出码不是 2（不是参数错误，实际 ${CODE}）" || bad "--system --run 被当成互斥参数拒了"
+  has "本次形态：常驻服务（--system 指定"
+  if [ -f /var/lib/stubd/stubd.pid ]; then _p=$(cat /var/lib/stubd/stubd.pid); kill "$_p" 2>/dev/null || true; rm -f /var/lib/stubd/stubd.pid; fi
+  unset _p
+else
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --run --setup-key "$TEST_SK" 2>&1)
+  case "$OUT" in *"不能同时给"*) bad "--system --run 被当成互斥参数拒了" ;; *) ok "非 root 下也没把它当参数错误" ;; esac
+fi
+
 echo "== 5. 用户级不塞后台进程；--help 覆盖整段头部"
 t "用户级安装：不注册服务，只给可执行的启动命令"
 home_reset
@@ -635,7 +743,7 @@ has "没有注册任何服务"
 has "$BIN_USER --config $CFG_USER"
 hasnt "[err]"            # 成功路径的输出里不该出现 [err]
 has "也没有起后台进程"
-has "重跑加 --run"
+has "去掉 --no-start 重跑"
 has "已废弃并被忽略"   # 传了 --account 就该明确说它被忽略
 hasnt "--account <"    # 但绝不能再把废弃参数当可用写法教给用户
 hasnt "already running" "输出里没有「已在运行」这类误导"
@@ -660,7 +768,7 @@ has "未知参数"
 hasnt "set -eu" "帮助没有截到代码行"
 t "同一个包用 bash 跑也能过（脚本只声明 #!/bin/sh）"
 home_reset
-OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" bash "$PKG/install.sh" --setup-key "$TEST_SK" --account alice 2>&1); CODE=$?
+OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" bash "$PKG/install.sh" --setup-key "$TEST_SK" --account alice --run --no-start 2>&1); CODE=$?
 code_is 0
 exists "$CFG_USER" "bash 下也写出了配置"
 

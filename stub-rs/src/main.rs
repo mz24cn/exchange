@@ -2145,8 +2145,28 @@ async fn main() -> Result<()> {
                     retry_at.insert(end.label.clone(), Instant::now() + std::time::Duration::from_secs(5));
                 } else {
                     eprintln!("[stubd] 隧道 {} 失败：{}", end.label, end.why);
+                    // 被挡在门外且话术指向身份：中心那边没有本机这枚 link_secret 的档案。
+                    // 有凭据就当场复查一次（判作废会就地换身份，见 enroll_reply），没凭据就把
+                    // 「重跑安装器并再给凭据」这句话打到人眼前——否则现场只剩一串 401，
+                    // 谁能想到出路是删配置文件？
+                    let mut re_enrolled = false;
+                    if enroll::looks_like_identity_rejection(&end.why) {
+                        eprintln!("[stubd] {}", enroll::identity_rejected_hint(!cfg.setup_key.trim().is_empty()));
+                        if !cfg.setup_key.trim().is_empty() {
+                            match enroll::ensure_enrolled(&mut cfg).await {
+                                Ok(()) => re_enrolled = true,
+                                Err(e) => eprintln!("[stubd] 向中心复查身份没成：{e}"),
+                            }
+                        }
+                    }
                     let back = backoff_for(&mut retry_at, &end.label);
-                    let (back, closed) = longer_backoff_if_center_closed(&end.why, back);
+                    let (mut back, closed) = longer_backoff_if_center_closed(&end.why, back);
+                    if re_enrolled {
+                        // 刚落地的新身份要等的是「卫星下一次取名册」（分钟级窗口），不是网络抖动：
+                        // 按旧退避干等会让人以为没救。10s 一探，取名册一到就进得来。
+                        back = 10;
+                        retry_at.insert(end.label.clone(), Instant::now() + std::time::Duration::from_secs(back));
+                    }
                     if closed {
                         // 「明确关闭」不是抖动：中心不会 30 秒后就好。按抖动退避会把日志
                         // 刷成一堵 503 墙，反而盖掉真正的那一行（推理走目录里的卫星）。

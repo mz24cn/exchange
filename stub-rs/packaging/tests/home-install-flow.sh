@@ -6,7 +6,7 @@
 # 两条线：
 #   1) 逐字跑：命令从 new-api 的 stub.tsx 源码里取（home_install_commands.js），不在测试里重抄。
 #      造假包：真 install.sh + 假 stubd，按 build.sh 的布局打成 dist/stubd-V-linux-x86_64.tar.gz，
-#      再把页面里的 curl / tar xzf / cd / sudo ./install.sh --system 原样喂给 bash 执行，
+#      再把页面里的 curl / tar xzf / cd / sudo ./install.sh 原样喂给 bash 执行，
 #      看 /etc/stubd/config.toml 里到底剩下什么。这一组像真安装一样写 /etc 与 /usr/local/bin，
 #      退出时按「跑之前存不存在」恢复原状。
 #   2) 只静态核对：macOS 与 Windows 那两块在这台 Linux 上跑不了（没有 launchd、没有 pwsh），
@@ -220,12 +220,17 @@ run_page "$d" "$RUN_BASE"
 ck1 '重跑不带 --api-key：旧密钥还在' test "$(get_cfg api_key)" = "$ENGINE_KEY"
 
 # ============ 5) 静态核对：三块命令与安装器口径一致 ============
-ck1 'linux 块用 install.sh --system' grepF "$DUMP_LINUX" 'install.sh --system'
+# 形态不用人在页面上选：0.1.21 起安装器自己挑（能装常驻服务就装，装不了退后台进程）。
+# 页面再写 --system，容器 / WSL 上照抄的人就又撞一次「没有跑着的 systemd」。
+ck1 'linux 块用 install.sh（不带 --system：形态由安装器自己选）' grepF "$DUMP_LINUX" "sudo ./install.sh --setup-key"
+ck1 'linux 块不再写 --system' notgrepF -- 'install.sh --system' "$DUMP_LINUX"
+ck1 'linux 块说了会自动退成后台进程' grepF "$DUMP_LINUX" 'falls back to a background process'
 ck1 'linux 块的 setup-key 占位符带引号（裸 < 会被 shell 当重定向）' grepF "$DUMP_LINUX" "--setup-key '<your center API key>'"
 ck1 'linux 块不再让人填账号名' notgrepF -- "--account" "$DUMP_LINUX"
 ck1 'linux 块写了引擎地址参数' grepF "$DUMP_LINUX" '--engine-base http://127.0.0.1:8080'
 ck1 'linux 块写了引擎密钥参数' grepF "$DUMP_LINUX" "--api-key '<engine key>'"
-ck1 'macos 块同样一条 install.sh（带 setup-key）' grepF "$DUMP_MACOS" "sudo ./install.sh --system --setup-key '<your center API key>'"
+ck1 'macos 块同样一条 install.sh（带 setup-key，不带 --system）' grepF "$DUMP_MACOS" "sudo ./install.sh --setup-key '<your center API key>'"
+ck1 'macos 块也不写 --system' notgrepF -- 'install.sh --system' "$DUMP_MACOS"
 ck1 'macos 块也写了引擎参数' grepF "$DUMP_MACOS" "--api-key '<engine key>'"
 ck1 'windows 块写了 -EngineBase' grepF "$DUMP_WINDOWS" '-EngineBase http://127.0.0.1:8080'
 ck1 'windows 块写了 -ApiKey' grepF "$DUMP_WINDOWS" "-ApiKey '<engine key>'"
@@ -235,6 +240,7 @@ ck1 'windows 块不再让人填账号名' notgrepF -- "-Account" "$DUMP_WINDOWS"
 ck1 'install.sh 认 --engine-base' grepF "$SRC_INSTALL" '--engine-base)'
 ck1 'install.sh 认 --api-key' grepF "$SRC_INSTALL" '--api-key)'
 ck1 'install.sh 认 --setup-key' grepF "$SRC_INSTALL" '--setup-key)'
+ck1 'install.sh 认 --no-start（只落文件、不起服务也不起进程）' grepF "$SRC_INSTALL" '--no-start)'
 ck1 'install.sh 把 setup-key 写成 stubd 认的 setup_key' grepF "$SRC_INSTALL" 'set_toml setup_key'
 ck1 'ps1 有 -SetupKey 参数' grepF "$PS1_SRC" '[string]$SetupKey'
 ck1 'ps1 把 setup-key 写成 stubd 认的 setup_key' grepF "$PS1_SRC" 'Set-TomlValue "setup_key"'

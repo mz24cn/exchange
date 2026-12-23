@@ -1,24 +1,30 @@
 #!/bin/sh
 # 安装 stubd（Linux / macOS 通用）。最常用的用法：
-#     sudo ./install.sh --system --setup-key <中心「API 密钥」页里那条 sk-…>
+#     sudo ./install.sh --setup-key <中心「API 密钥」页里那条 sk-…>
+#     不带形态参数时自己选：能装成开机常驻服务就装成服务，装不成（容器 / LXC /
+#     没开 systemd 的 WSL / 不是 root）就自动退成后台进程；结尾会写清选的是哪条路、
+#     以及卸载该敲哪一条。
 #
 # 装到哪里、配置读哪里（--help 就是打印本文件开头这段注释：遇到第一行非注释自动收尾，
 # 所以改这段注释不会让 --help 截多或截少 —— 之前写死 `sed -n 2,16p` 就是这个坑）：
-#   --system（Linux 建议这样，开机自启 + 崩溃自拉起）：
+#   形态怎么选（四个里只有一个生效，显式参数优先于自动判断）：
+#       默认      有真在跑的 systemd/launchd 且能写 /etc（root）→ 常驻服务；否则 → 后台进程
+#       --system  硬要求常驻服务：起不来就非 0 退出（CI、镜像构建、明确要开机自启的人）
+#       --run     硬要求后台进程：不碰 systemd/launchd
+#       --system --run  服务优先、服务起不来退成进程（容器里 0.1.19 的老写法，照样有效）
+#       --no-start 以上三种都不碰：照样按上面的规则决定装到哪（有 systemd 仍是 /etc + 单元
+#              文件），只是不 enable、不启动，也不起后台进程（自己拼镜像、想让桩当 PID 1 时用）
+#   常驻服务形态（--system，或默认选中它）：
 #       可执行文件  /usr/local/bin/stubd
 #       配置        /etc/stubd/config.toml（systemd 单元里 ExecStart 写死的就是这个路径）
 #       systemd     /etc/systemd/system/satnet-stubd.service，enable + restart
 #       身份        专用用户 stubd，状态目录 /var/lib/stubd
-#   --system（macOS）：同样开机常驻 —— /usr/local/bin/stubd、/etc/stubd/config.toml、
+#       macOS 同理开机常驻：/usr/local/bin/stubd、/etc/stubd/config.toml、
 #       /Library/LaunchDaemons/com.satnet.stubd.plist（launchctl bootstrap + kickstart）
-#   不带 --system：可执行文件 ~/.local/bin/stubd，配置 ~/.config/stubd/config.toml
-#       （XDG_CONFIG_HOME 优先）。默认照样不起任何进程 —— 只打印一条能直接粘贴的启动
-#       命令，免得在用户机器上偷偷多出一个常驻进程；要本次就把桩拉起来，加 --run。
-#   --run：把桩以后台进程拉起来。没有 systemd/launchd 的机器就用它（容器、LXC、没开
-#       systemd 的 WSL —— 这些机器上 --system 起不了常驻服务）。日志写
-#       用户级装到 ~/.local/share/stubd/{stubd.log,stubd.pid}，--system 是 /var/lib/stubd/ 下；
-#       拉起后确认真的还活着，
-#       两秒内就退了就打印日志尾巴并以非 0 退出，不会假装 [ok]。
+#   后台进程形态（--run，或默认退到它）：可执行文件 ~/.local/bin/stubd，配置
+#       ~/.config/stubd/config.toml（XDG_CONFIG_HOME 优先）。日志与 pid 写
+#       ~/.local/share/stubd/{stubd.log,stubd.pid}（常驻服务形态是 /var/lib/stubd/ 下）。
+#       拉起后确认真的还活着：两秒内就退了就打印日志尾巴并以非 0 退出，不会假装 [ok]。
 #       它不是开机自启：机器或容器重启后得再拉一次。容器里更稳的做法是把
 #       「stubd --config <配置文件>」直接写成容器 CMD，让桩当 PID 1，重启交给容器运行时。
 #   已经跑着的机器上再跑一次本脚本是安全的：只换二进制、把参数写回原配置文件，
@@ -26,9 +32,9 @@
 #
 # 退出码（脚本被自动化调用时按这个分流，别只看有没有红字）：
 #   0  装好并按当前安装模式起好了（或按要求没起）
-#   1  身份没凑齐：缺 --setup-key（新机器）又没现成的 link_secret，或缺随机源生成不出
-#      link_secret。--system 但这台机器没有可跑的 systemd/launchd 且没加 --run 也算这一类。
-#      什么都没装、没注册、
+#   1  身份没凑齐：缺 --setup-key（新机器）又没有现成的 link_secret，或缺随机源生成不出
+#      link_secret。明确给了 --system 但这台机器没有可跑的 systemd/launchd、或服务起不来
+#      也算这一类（不带形态参数时不会走到这儿：默认会自动退成后台进程）。什么都没装、没注册、
 #      没 enable、没启动。
 #   2  参数本身不可用：未知参数、--secret/--account/--center 后面漏值，或传进来的值不合法
 #      （太短、带双引号/反斜杠/控制字符）。这类绝不「顺手换一个」，同样什么都没动。
@@ -100,7 +106,7 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; RUN=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
+SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
@@ -125,11 +131,61 @@ while [ $# -gt 0 ]; do
     --name) [ $# -ge 2 ] || { echo "[err] --name 后面要跟值" >&2; exit 2; }; NAME="$2"; shift ;;
     --device) [ $# -ge 2 ] || { echo "[err] --device 后面要跟值" >&2; exit 2; }; DEVICE="$2"; shift ;;
     --uninstall) UNINSTALL=1 ;;
+    # --no-start 是「形态」之外的修饰：照样决定装到哪（有 systemd 就还是 /etc + 单元文件），
+    # 只是不 enable、不启动。给「自己拼镜像、想让桩当容器 PID 1」的人留一条不落半注册状态的路。
+    --no-start) NO_START=1 ;;
     -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
   esac
   shift
 done
+
+# ---------------- 0) 形态：先决定「常驻服务还是后台进程」，因为装到哪由它决定 ----------------
+# 有真在跑的 systemd/launchd 并且能写 /etc，就默认装成开机常驻服务；否则自动退成后台进程。
+# 为什么判在这里、并把 have_systemd 搬上来：配置路径、可执行文件路径、状态目录全跟着形态走
+# （/etc/stubd + /usr/local/bin 还是 ~/.config + ~/.local/bin），等走到启动那一步再判就晚了。
+have_systemd() {
+  # 不是「有没有 systemctl 这个命令」，而是「现在跑在 init=systemd 的系统里吗」。
+  # 判据只有 systemd 会建的 /run/systemd/system（debian policy 同款）：deb 装进容器、
+  # 早期 WSL、systemd 没起来的机器上都有 systemctl，直接 enable 会报错让安装卡死。
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+# 这台机器现在能把桩常驻起来吗？root 是硬条件：非 root 写不动 /etc 与 /usr/local/bin，
+# 硬试只会得到一串权限报错；正确出路（sudo 重跑，或退成用户级后台进程）由这条判断替人说清。
+service_possible() {
+  case "$(uname -s)" in
+    Darwin) [ "$(id -u)" = "0" ] && [ -f "$PLIST" ] ;;
+    Linux)  [ "$(id -u)" = "0" ] && have_systemd && [ -f "$UNIT" ] ;;
+    *)      return 1 ;;
+  esac
+}
+
+MODE_EXPLICIT=1
+MODE_NOTE=""
+if [ "$SYSTEM" = "1" ] && [ "$RUN" = "1" ]; then
+  MODE_NOTE="常驻服务（--system 指定；起不来会退成后台进程，这是 --run 已经答应的退路）"
+elif [ "$SYSTEM" = "1" ]; then
+  MODE_NOTE="常驻服务（--system 指定）"
+elif [ "$RUN" = "1" ]; then
+  MODE_NOTE="后台进程（--run 指定）"
+else
+  MODE_EXPLICIT=0
+  if service_possible; then
+    SYSTEM=1
+    MODE_NOTE="常驻服务（本次自动选的：这台机器有在跑的 systemd/launchd）"
+    echo "[i ] 这台机器有可常驻的服务管理器（systemd/launchd 在跑、能写 /etc）：默认装成开机常驻服务。"
+    echo "[i ] 换形态：--run 只要后台进程；--system 硬要求服务（起不来就报错退出）；--no-start 只落文件不启动。"
+  else
+    RUN=1
+    MODE_NOTE="后台进程（本次自动选的：这台机器给不了开机常驻服务）"
+    echo "[i ] 这台机器撑不起开机常驻服务（没有跑着的 systemd/launchd，或不是 root）：本次退成后台进程。"
+    echo "[i ] 想要开机自启：在有 systemd 的机器上 sudo 重跑本脚本；容器里更稳的是把桩写成容器 CMD。"
+  fi
+fi
+if [ "$NO_START" = "1" ]; then
+  MODE_NOTE="只落文件、不启动（--no-start）"
+fi
 
 # 配置文件位置要先定下来：读已有 account / link_secret 全靠它，用不着等到装完。
 # 用户态走 stubd 自己的默认路径（XDG_CONFIG_HOME 优先，否则 ~/.config/stubd）；
@@ -229,13 +285,6 @@ is_safe_value() {
   has_line_break "$1" && return 1
   if LC_ALL=C printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
   return 0
-}
-
-have_systemd() {
-  # 不是「有没有 systemctl 这个命令」，而是「现在跑在 init=systemd 的系统里吗」。
-  # 判据用只有 systemd 会建的 /run/systemd/system（debian policy 同款）：deb 装进容器、
-  # 早期 WSL、systemd 没起来的机器上都有 systemctl，直接 enable 会报错让安装卡死。
-  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
 die() { printf '[err] %s\n' "$1" >&2; exit 1; }
@@ -689,6 +738,7 @@ fi
 
 # ---------------- 6) 按安装模式把常驻起来（身份已校验，这里只管起）----------------
 STARTED=0
+STARTED_BG=0
 start_background() {
   # 没有 systemd/launchd 的机器（最常见就是容器）只能自己拉进程。这里刻意做三件事：
   # 幂等（已经在跑就不再拉第二个）、脱离安装脚本的控制端（nohup/setsid，curl|bash 也不会
@@ -727,7 +777,23 @@ start_background() {
 }
 
 INSTALLED=1
-if [ "$SYSTEM" = "1" ]; then
+# 服务这条路走不通时怎么办，取决于形态是谁选的：
+#   明确 --system（CI、镜像构建、就是要开机自启）→ 大声失败，别悄悄换形态；
+#   默认自动选的 → 退成后台进程。撞到这个的多半是容器/WSL，用户抄的是首页那一行
+#   sudo ./install.sh；在这儿 exit 1 只会让人以为「装坏了」，而桩本来还能以进程方式跑起来。
+service_failed() {
+  # 两种情况允许退级：形态是自动选的；或用户自己同时给了 --run（0.1.19 起文档里
+  # 「容器就这一条」写的就是 --system --run）。只给 --system 的人要的是硬失败。
+  if [ "$MODE_EXPLICIT" = "1" ] && [ "$RUN" = "0" ]; then return 1; fi
+  echo "[warn] 常驻服务这条路在这台机器上没走通（原因见上）：本次改走后台进程，桩照样跑起来。" >&2
+  echo "[warn] 这不是开机自启：机器或容器重启后得再拉一次；想要开机自启就在有 systemd 的机器上 sudo 重跑。" >&2
+  return 0
+}
+if [ "$SYSTEM" = "1" ] && [ "$NO_START" = "1" ]; then
+  # 单元文件已在第 5 步就位，但不 enable、不启动：拼镜像的人自己决定谁当 PID 1。
+  MODE_NOTE="只落文件、不启动（--no-start）"
+  echo "[i ] --no-start：文件与单元就位，没有 enable、没有启动。要开机自启：systemctl enable --now satnet-stubd"
+elif [ "$SYSTEM" = "1" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     # 新键 bootstrap（老系统退回 load -w），再 kickstart -k 强制立刻起一次：
     # 不然改了配置要等到下次开机才生效，用户以为没装好。
@@ -741,12 +807,19 @@ if [ "$SYSTEM" = "1" ]; then
       echo "[err] 不留一个下次开机才生效的半注册状态（KeepAlive=true 起不来会一直重试）。" >&2
       echo "[err] 配置和二进制都在，手动装载试一次：" >&2
       echo "[err]   sudo launchctl bootstrap system /Library/LaunchDaemons/com.satnet.stubd.plist" >&2
-      exit 1
+      if service_failed; then STARTED_BG=1; else exit 1; fi
     fi
-    # 改了配置要立刻生效，不然得等下次开机，用户以为没装好。
-    launchctl kickstart -k system/com.satnet.stubd 2>/dev/null || true
-    echo "[ok] 已让 launchd 常驻（日志：/var/log/satnet-stubd.log）"
+    if [ "$STARTED_BG" = "1" ]; then
+      start_background || exit 1
+      STARTED=1; SYSTEM=0
+      MODE_NOTE="后台进程（launchd 装载失败，自动退的）"
+    else
+      # 改了配置要立刻生效，不然得等下次开机，用户以为没装好。
+      launchctl kickstart -k system/com.satnet.stubd 2>/dev/null || true
+      echo "[ok] 已让 launchd 常驻（日志：/var/log/satnet-stubd.log）"
+    fi
   elif have_systemd; then
+    SERVICE_OK=1
     if ! systemctl enable satnet-stubd >/dev/null 2>&1; then
       # enable 都做不到就别把 unit 留在那儿：下一次开机它可能被别的 trigger 拉起来，
       # 而这次安装实际上没配成。
@@ -754,9 +827,9 @@ if [ "$SYSTEM" = "1" ]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       echo "[err] systemctl enable 失败：已把刚装的单元撤掉（配置与二进制留着，没动身份）。" >&2
       echo "[err] 手动试一次看细节：systemctl enable --now satnet-stubd" >&2
-      exit 1
+      SERVICE_OK=0
     fi
-    if ! systemctl restart satnet-stubd 2>/dev/null; then
+    if [ "$SERVICE_OK" = "1" ] && ! systemctl restart satnet-stubd 2>/dev/null; then
       # 起不来就 disable：单测里这台机器现在就在 crash loop（RestartSec=5 会一直拉），
       # 而且用户完全看不出来。
       systemctl disable satnet-stubd >/dev/null 2>&1 || true
@@ -764,9 +837,18 @@ if [ "$SYSTEM" = "1" ]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       echo "[err] 服务起不来：已 disable 并撤掉单元，不留一个开机自启的坏服务。" >&2
       echo "[err] 先手动跑一次看真实报错：$(basename "$DEST_BIN") --config $CFG" >&2
+      SERVICE_OK=0
+    fi
+    if [ "$SERVICE_OK" = "1" ]; then
+      echo "[ok] 已 enable + start（开机自启，崩溃 5 秒后自动重试）"
+    elif service_failed; then
+      # 单元已经撤干净，这里只补一个进程：桩照样在线干活，代价是重启后不会自己回来。
+      start_background || exit 1
+      STARTED=1; SYSTEM=0
+      MODE_NOTE="后台进程（systemd 服务起不来，自动退的）"
+    else
       exit 1
     fi
-    echo "[ok] 已 enable + start（开机自启，崩溃 5 秒后自动重试）"
   else
     # 没有可跑的 systemd：--system 这条路起不了常驻服务。加了 --run 就退一步用后台进程，
     # 没加就照旧判失败 —— 不能既不 enable 也不启动还报成功。
@@ -778,7 +860,8 @@ if [ "$SYSTEM" = "1" ]; then
     fi
   fi
 else
-  if [ "$RUN" = "1" ]; then
+  # --no-start 在两种形态下都不启动：单元文件照样就位，启动交给调用方（容器 CMD 等）。
+  if [ "$RUN" = "1" ] && [ "$NO_START" = "0" ]; then
     start_background || exit 1
     STARTED=1
   fi
@@ -804,6 +887,9 @@ if [ "$GENERATED" = "1" ]; then
   }
 fi
 if [ "$INSTALLED" = "1" ]; then
+  # 形态必须写在结尾：服务用 systemctl/launchctl 停，进程用 kill + pid 文件停，
+  # 搞错的人只会对着一个不存在的 service 名敲命令。
+  echo "[i ] 本次形态：${MODE_NOTE}"
   if [ "$STARTED" = "1" ]; then
     # 进程在跑，但没有任何服务注册过：这两句必须说清楚，否则机器一重启就会发现
     # 「昨天还在的桩今天没了」，而用户以为装的是开机自启。
@@ -828,18 +914,23 @@ if [ "$INSTALLED" = "1" ]; then
       else
         echo "[next] 看日志：tail -f /var/log/satnet-stubd.log"
       fi
+      echo "[next] 停一次：sudo systemctl stop satnet-stubd；彻底撤掉：sudo $0 --uninstall"
     fi
   else
-    echo "[!] 用户级安装：没有注册任何服务，也没有起后台进程（本脚本不偷偷常驻）。"
+    echo "[!] 用户级安装：没有注册任何服务，也没有起后台进程（本次按 --no-start 只落文件）。"
     echo "[!] 前台试跑（看日志最直接，Ctrl-C 就停）：$DEST_BIN --config $CFG"
-    echo "[!] 本次就放后台（重启不拉起）：重跑加 --run"
-    echo "[!] 开机常驻：sudo $HERE/install.sh --system --setup-key <中心 API 密钥>"
-    echo "[!] 没有 systemd 的机器（容器常见）用 --run，或让容器把桩当 CMD"
+    echo "[!] 本次就要它在后台跑：去掉 --no-start 重跑（默认形态会自动选服务或后台进程）"
+    echo "[!] 开机常驻：在有 systemd 的机器上 sudo $HERE/install.sh --setup-key <中心 API 密钥>"
+    echo "[!] 没有 systemd 的机器（容器常见）：直接重跑本脚本就会退成后台进程；更稳的是让容器把桩当 CMD"
   fi
   echo "[i ] 生效配置（版本 / 配置路径 / account / 由 link_secret 派生的 node_id / 引擎，不含令牌）："
   "$BIN" --config "$CFG" --print-paths
   echo "[i ] 装完后中心侧还要新建 / 编辑渠道才能用（中心文档「接入推理资源」）。"
-  echo "[i ] 卸载开机常驻：sudo $0 --uninstall（故意保留配置与状态）"
+  if [ "$SYSTEM" = "1" ]; then
+    echo "[i ] 卸载：sudo $0 --uninstall（停服务 + 删 systemd 单元/LaunchDaemon，故意保留配置与状态）"
+  else
+    echo "[i ] 卸载：sudo $0 --uninstall（顺手停掉本次的后台进程，故意保留配置与状态）"
+  fi
 else
   echo "[err] 文件已就位，但这台机器起不起来常驻服务（见上面的 [warn]）：退出码非 0。" >&2
   echo "[err] 容器 / LXC / 没开 systemd 的 WSL：重跑本脚本加 --run；或把 $DEST_BIN --config ${CFG} 写成容器 CMD。" >&2
