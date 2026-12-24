@@ -1000,28 +1000,81 @@ mod tests {
         }
     }
 
-    /// 中心明确关闭直连时不许按「网络抖动」退避：那样的中心不会 30 秒后就好，
-    /// 而每台桩都会把日志刷成一堵 503 墙，盖掉真正那一行（已接入哪个卫星）。
-    #[test]
-    fn a_closed_center_is_not_retried_like_a_flaky_link() {
-        let why =
-            "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 503 Service Unavailable \
-                   — 服务端说：{\"error\":{\"code\":\"direct_tunnel_disabled\"}}";
-        let (back, closed) = longer_backoff_if_center_closed(why, 8);
-        assert!(closed, "{why}");
-        assert_eq!(back, 900, "策略性关闭按 15 分钟再探一次");
+    /// 两份卫星名单，够检验「卫星在列表里、中心在不在」这件事。
+    fn dir_payload_with_two() -> satdir::DirPayload {
+        satdir::DirPayload {
+            iss: "center".into(),
+            aud: "satnet-satellite-dir".into(),
+            epoch: 7,
+            issued_at: 100,
+            expires_at: 200,
+            policy_epoch: 1,
+            satellites: vec![
+                satdir::SatelliteEntry {
+                    sat_id: "sat-a".into(),
+                    endpoint: "https://127.0.0.1:19191".into(),
+                    region: None,
+                    trust_tier: "official".into(),
+                    spki_sha256: None,
+                    bearer_cert: None,
+                    weight: 100,
+                    routing_epoch: 1,
+                },
+                satdir::SatelliteEntry {
+                    sat_id: "sat-b".into(),
+                    endpoint: "wss://127.0.0.1:19192".into(),
+                    region: None,
+                    trust_tier: "official".into(),
+                    spki_sha256: None,
+                    bearer_cert: None,
+                    weight: 50,
+                    routing_epoch: 1,
+                },
+            ],
+        }
     }
 
-    /// 只认那个标记。普通的 502/503（反代挂了、中心正在重启）真会 30 秒后恢复，
-    /// 把它也压到 15 分钟会让一台本可以复连的桩长时间不连。
+    /// 0.1.23：链路 A（桩直连中心）默认**不进拨号列表**。
+    ///
+    /// 为什么要有这条测试而不是只改一行：中心早就把 `direct_tunnel_disabled` 写在握手响应里，
+    /// 但桩仍按 30s 一轮去撞 —— 每台关闭了直连的桩都刷一堵 503 墙，把「已接入哪颗卫星」
+    /// 那行盖掉。现在默认压根不拨，只有自建中心/本机联调显式 `center_tunnel = "on"` 才拨。
     #[test]
-    fn an_ordinary_gateway_error_still_backs_off_like_a_flaky_link() {
-        let (back, closed) = longer_backoff_if_center_closed(
-            "与隧道 wss://x.ei.ac.cn/satnet/tunnel 完成 WS 握手失败: 502 Bad Gateway",
-            8,
+    fn center_is_not_a_tunnel_target_by_default() {
+        let c = "wss://x.ei.ac.cn/satnet/tunnel";
+        assert!(
+            dial_targets_for(false, c, None).is_empty(),
+            "没有名单时也不许偷偷去拨中心"
         );
-        assert!(!closed, "没有标记就不许自作主张");
-        assert_eq!(back, 8);
+        // 有名单也一样：center_url 不再作为兜底挂在尾巴上
+        let a = satdir::Accepted {
+            payload: dir_payload_with_two(),
+            source: "center",
+            seen_at: 1,
+        };
+        let got = dial_targets_for(false, c, Some(&a));
+        assert!(
+            !got.iter().any(|t| t.sat_id == "center"),
+            "名单之外不许再塞中心这一条：{:?}",
+            got.iter().map(|t| &t.sat_id).collect::<Vec<_>>()
+        );
+        assert!(!got.is_empty(), "卫星本身还是要拨的");
+    }
+
+    /// 自建中心 / 本机联调：显式打开才恢复那条兜底，且打开后行为和 0.1.22 一致。
+    #[test]
+    fn an_explicit_center_tunnel_still_dials_the_center() {
+        let c = "ws://127.0.0.1:3000/satnet/tunnel";
+        let got = dial_targets_for(true, c, None);
+        assert_eq!(got.len(), 1, "打开后 center_url 回到列表里");
+        assert_eq!(got[0].sat_id, "center");
+        let a = satdir::Accepted {
+            payload: dir_payload_with_two(),
+            source: "center",
+            seen_at: 1,
+        };
+        let got = dial_targets_for(true, c, Some(&a));
+        assert!(got.iter().any(|t| t.sat_id == "center"));
     }
 
     /// 中心拒绝接入时把「为什么 + 改哪行」写在响应体里。桩必须把那句话带到日志，
@@ -1386,7 +1439,7 @@ async fn dir_refresh_loop(
         }
         if slot.expire_if_stale(unix_now(), cfg.dir_stale_grace_secs) {
             eprintln!(
-                "[stubd] 目录过期（宽限 {}s 已过）且没拿到新的：清掉选路依据，退回 center_url",
+                "[stubd] 目录过期（宽限 {}s 已过）且没拿到新的：清掉选路依据，这一轮没有可拨端点",
                 cfg.dir_stale_grace_secs
             );
             // 同一句话也要落到中继：拿一份过期名单去替用户花那张 apikey，比不消费更危险。
@@ -1417,7 +1470,7 @@ fn log_dir_view(a: &satdir::Accepted) {
         a.source,
         urls.len(),
         if urls.is_empty() {
-            "（没有可拨端点，退回 center_url）".to_string()
+            "（名单里没有可拨端点；桩不直连中心）".to_string()
         } else {
             urls.join(" | ")
         }
@@ -1445,12 +1498,28 @@ const DIAL_TIMEOUT_SECS: u64 = 10;
 /// 或对端不是 satnet），不能把桩钉死在这里。
 const HELLO_ACK_TIMEOUT_SECS: u64 = 20;
 
-/// 这一轮要拨的地址：目录里的卫星优先，center_url 兜底。
-/// 目录没启用 / 还没验签成功过时，列表就只有 center_url —— 与 0.1.10 行为一致。
+/// 这一轮要拨的地址：**只有目录里的卫星**（0.1.23 起默认如此）。
+///
+/// `center_url` 不再自动进拨号列表：公开中心没有推理由口（握手回 `direct_tunnel_disabled`），
+/// 留着只会每轮换一次 503，把「已接入哪颗卫星」那行盖掉。它仍然负责登记（/satnet/enroll）、
+/// 取名单（/satnet/directory）、取引导公钥（/satnet/directory/keys）—— 这三件都走 http(s)。
+/// 自建中心 / 本机联调要恢复这条兜底：配置里写 `center_tunnel = "on"`。
 fn dial_targets(cfg: &Config, slot: &DirSlot) -> Vec<satdir::DialTarget> {
-    match slot.snapshot() {
-        Some(a) => a.dial_urls(&cfg.center_url),
-        None => vec![satdir::DialTarget::center(&cfg.center_url)],
+    dial_targets_for(cfg.center_tunnel, &cfg.center_url, slot.snapshot().as_ref())
+}
+
+/// `dial_targets` 的纯函数内核（不必造一份 Config 就能测「默认不拨中心」这条新规矩）。
+fn dial_targets_for(
+    center_tunnel: bool,
+    center_url: &str,
+    snapshot: Option<&satdir::Accepted>,
+) -> Vec<satdir::DialTarget> {
+    match snapshot {
+        Some(a) => a.dial_urls(if center_tunnel { center_url } else { "" }),
+        None if center_tunnel => vec![satdir::DialTarget::center(center_url)],
+        // 一份名单都没有 + 不拨中心 = 这一轮没处可去。空列表不是错误：目录刷新一轮
+        // （默认 10s）就可能有了，比闷头拨一台已知关着的端口诚实。
+        None => Vec::new(),
     }
 }
 
@@ -1584,6 +1653,15 @@ fn dial_error(e: tokio_tungstenite::tungstenite::Error, url: &str) -> anyhow::Er
 
 /// 打一份已验签目录的选路视图。卫星地址不是秘密（它就是给别人连的），
 /// 但 link_secret 一个字都不出现在这里。
+/// 自检展示用的「中心是否算一条隧道」——与 `dial_targets` 同一个判断，别两处各写一遍。
+fn dial_center_for_display(cfg: &Config) -> &str {
+    if cfg.center_tunnel {
+        cfg.center_url.as_str()
+    } else {
+        ""
+    }
+}
+
 fn print_accepted(a: &satdir::Accepted, center_fallback: &str) {
     println!(
         "目录（来源={}）：epoch={} policy_epoch={} issued_at={} expires_at={} entries={}",
@@ -1843,7 +1921,7 @@ async fn main() -> Result<()> {
                     floor,
                     "center",
                 ) {
-                    Ok(a) => print_accepted(&a, &cfg.center_url),
+                    Ok(a) => print_accepted(&a, dial_center_for_display(&cfg)),
                     // 「中心 200 + 我这侧拒收」是最难查的一种，必须原样说出理由。
                     Err(e) => println!("中心发来的目录**不被接受**：{e}"),
                 }
@@ -1871,7 +1949,7 @@ async fn main() -> Result<()> {
                                 source: "cache",
                                 seen_at: now,
                             },
-                            &cfg.center_url,
+                            dial_center_for_display(&cfg),
                         );
                     }
                     Err(e) => println!("缓存目录不可用：{e}"),
@@ -2041,8 +2119,8 @@ async fn main() -> Result<()> {
         );
     } else {
         eprintln!(
-            "[stubd] 目录：未启用（dir_cache=\"\"）：选路只有 center_url，\n  \
-             中心关掉直通后这台桩不会有推理通路，除非有人把它直连的卫星地址写死在配置里。"
+            "[stubd] 目录：未启用（dir_cache=\"\"）：桩没有可拨的隧道端点（0.1.23 起不直连中心）。\n  \
+             要这台机器被拨到，要么开目录（默认就是开的），要么自己把卫星地址写进 center_url 并 center_tunnel = \"on\"。"
         );
     }
 
@@ -2159,30 +2237,17 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    let back = backoff_for(&mut retry_at, &end.label);
-                    let (mut back, closed) = longer_backoff_if_center_closed(&end.why, back);
-                    if re_enrolled {
+                    let back = if re_enrolled {
                         // 刚落地的新身份要等的是「卫星下一次取名册」（分钟级窗口），不是网络抖动：
                         // 按旧退避干等会让人以为没救。10s 一探，取名册一到就进得来。
-                        back = 10;
-                        retry_at.insert(end.label.clone(), Instant::now() + std::time::Duration::from_secs(back));
-                    }
-                    if closed {
-                        // 「明确关闭」不是抖动：中心不会 30 秒后就好。按抖动退避会把日志
-                        // 刷成一堵 503 墙，反而盖掉真正的那一行（推理走目录里的卫星）。
-                        retry_at.insert(
-                            end.label.clone(),
-                            Instant::now() + std::time::Duration::from_secs(back),
-                        );
-                        eprintln!(
-                            "[stubd] {}{back}s 后再探一次 {}：该中心已明确关闭中心直连，这不是网络故障；\n  \
-                             推理走目录里的卫星，这条只是兜底探测。",
-                            label_wait_note(&end.label),
-                            end.label
-                        );
+                        retry_at.insert(end.label.clone(), Instant::now() + std::time::Duration::from_secs(10));
+                        10
                     } else {
-                        eprintln!("[stubd] {}{back}s 后重试 {}", label_wait_note(&end.label), end.label);
-                    }
+                        backoff_for(&mut retry_at, &end.label)
+                    };
+                    // 0.1.23 起不再为「中心明确关闭直连」单开 900s 一档：默认压根不拨中心
+                    // （center_tunnel = off），这条退避只剩卫星，退避就是退避。
+                    eprintln!("[stubd] {}{back}s 后重试 {}", label_wait_note(&end.label), end.label);
                 }
             }
             Some(label) = drain_rx.recv() => {
@@ -2283,20 +2348,6 @@ fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
         now + std::time::Duration::from_secs(step),
     );
     step
-}
-
-/// 「中心明确关闭」不是抖动：那样的中心不会 30 秒后就好。返回 (退避秒数, 是否明确关闭)。
-///
-/// 中心在握手阶段用 `direct_tunnel_disabled` 说清是策略决定。这时按 15 分钟再探一次就够：
-/// 否则每台关闭了直连的桩都会把日志刷成一堵 503 墙，把真正有用的那一行（已接入哪个卫星）
-/// 盖掉。注意只认这个标记 —— 普通的 503（nginx 挂了、反代重启）仍按抖动退避，
-/// 那类是真会 30 秒后恢复的。
-fn longer_backoff_if_center_closed(why: &str, normal: u64) -> (u64, bool) {
-    if why.contains("direct_tunnel_disabled") {
-        (900, true)
-    } else {
-        (normal, false)
-    }
 }
 
 /// 一条隧道结束的事实：`ok=true` 表示对端礼貌关闭（含排空跑完），否则是故障。

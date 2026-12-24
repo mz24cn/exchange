@@ -216,7 +216,7 @@ async fn run(
 
     let mut body = resp.body;
     if !stream_mode {
-        return passthrough_json(&mut body, tx, &model, start).await;
+        return passthrough_json(&mut body, tx, &model, &req, start).await;
     }
 
     let mut prompt_tokens = 0i64;
@@ -225,6 +225,9 @@ async fn run(
     let mut first = true;
     let mut ttft = -1i64;
     let mut content_chars = String::new();
+    // 思考正文（qwen3 的 `message.thinking`）。它和 content 一样是生成出来的字，
+    // 只在「引擎没给 eval_count」的兜底估算里参与计数 —— 引擎给了就按引擎的算（已经含思考）。
+    let mut thinking_chars = String::new();
     let mut saw_counts = false;
 
     while let Some(line) = body.read_line().await? {
@@ -246,6 +249,16 @@ async fn run(
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
             .unwrap_or("");
+        // qwen3 / deepseek-r 这类思考模型把推理写在 `message.thinking` 里，`content` 可能
+        // 一路是空串。以前这里只取 content ⇒ 两件事同时发生：消费者拿到空回答（现场踩过），
+        // 而**思考那部分算力没人计量** —— 卫星看到的是空响应，按字符计费就变成 0。
+        // 思考是真实生成的 token，必须照常计：把它按 OpenAI 风格的 `reasoning_content`
+        // 原样转出去（Ollama 自己的 /v1/chat/completions 也是这么放的），下游按正常输出计。
+        let thinking = v
+            .get("message")
+            .and_then(|m| m.get("thinking"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
 
         if first {
             let chunk = json!({
@@ -264,6 +277,19 @@ async fn run(
             let chunk = json!({
                 "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{"index":0, "delta": {"content": content}, "finish_reason": null}]
+            });
+            emit(tx, sse(&chunk));
+        }
+
+        if !thinking.is_empty() {
+            // 第一个可见 token 可能就是思考 —— SLA 的 TTFT 按它算，不当成「还没开始出字」。
+            if ttft < 0 {
+                ttft = super::now_millis(start);
+            }
+            thinking_chars.push_str(thinking);
+            let chunk = json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index":0, "delta": {"reasoning_content": thinking}, "finish_reason": null}]
             });
             emit(tx, sse(&chunk));
         }
@@ -297,7 +323,8 @@ async fn run(
     let mut source = "engine".to_string();
     if !saw_counts {
         prompt_tokens = estimate_tokens(&prompt_text(&req.body));
-        completion_tokens = estimate_tokens(&content_chars);
+        // 思考按正常 token 计：兜底估算里必须把 thinking 的字算进输出，否则思考越多越便宜。
+        completion_tokens = estimate_tokens(&content_chars) + estimate_tokens(&thinking_chars);
         source = "estimate".to_string();
     }
     let usage_chunk = json!({
@@ -460,6 +487,7 @@ async fn passthrough_json(
     body: &mut Body,
     tx: &mpsc::UnboundedSender<ExecEvent>,
     model: &str,
+    req: &ExecRequest,
     start: Instant,
 ) -> Result<()> {
     let text = body.read_all_text().await?;
@@ -467,6 +495,14 @@ async fn passthrough_json(
     let content = v
         .get("message")
         .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    // 思考正文同样按正常输出转出去（OpenAI 风格 reasoning_content）：qwen3 这类模型
+    // content 可能为空，不转就既看不见也没人计量。
+    let thinking = v
+        .get("message")
+        .and_then(|m| m.get("thinking"))
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
@@ -478,9 +514,11 @@ async fn passthrough_json(
     let (pt, ct, source) = if pt > 0 || ct > 0 {
         (pt, ct, "engine".to_string())
     } else {
+        // 兜底估算：prompt 数**按请求正文**估（以前误按回答正文估，答案越短 prompt 数越假），
+        // 输出数 = 回答 + 思考（思考是真实生成的字，不计就是把思考当免费）。
         (
-            estimate_tokens(&content),
-            estimate_tokens(&content),
+            estimate_tokens(&prompt_text(&req.body)),
+            estimate_tokens(&content) + estimate_tokens(&thinking),
             "estimate".to_string(),
         )
     };
@@ -489,7 +527,7 @@ async fn passthrough_json(
         "object": "chat.completion",
         "created": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
         "model": model,
-        "choices": [{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+        "choices": [{"index":0,"message":{"role":"assistant","content":content,"reasoning_content":thinking},"finish_reason":"stop"}],
         "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
     });
     let bytes = resp.to_string().into_bytes();

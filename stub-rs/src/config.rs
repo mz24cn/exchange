@@ -234,6 +234,16 @@ pub struct Cli {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct FileConfig {
     pub center_url: Option<String>,
+    /// 是否还把**中心**当一条隧道拨（0.1.23 起默认 `off`）。
+    ///
+    /// 关掉之后 `center_url` 只剩三件事：登记（POST /satnet/enroll）、取卫星名单
+    /// （GET /satnet/directory）、取引导公钥（GET /satnet/directory/keys）。推理只有
+    /// 卫星这一条路（名单里的 `wss://…:19191/satnet/tunnel`）。
+    ///
+    /// 写 `on` 只该出现在两种地方：自建中心（中心自己也开 /satnet/tunnel）、本机联调
+    /// （`ws://127.0.0.1:3000/satnet/tunnel`）。公开中心已把直连关掉，留着只会每轮
+    /// 换一次 503，把「已接入哪颗卫星」这行盖掉。
+    pub center_tunnel: Option<String>,
     pub link_secret: Option<String>,
     /// 已废弃：见 Cli.account。中心不再据此定归属；留着只为读旧配置不报「未知键」。
     pub account: Option<String>,
@@ -518,6 +528,14 @@ pub struct Config {
     /// 实际加载的配置文件（没有加载时是「将会查找」的默认路径）
     pub config_path: String,
     pub center_url: String,
+    /// 是否还拨「中心直连隧道」这一条兜底（0.1.23 起默认 false：中心没有推理由口）。
+    ///
+    /// 关掉时 `center_url` 仍用于登记、取名单、取引导公钥 —— 这三件都走 http(s)，
+    /// 与推理通路无关。打开（`center_tunnel = "on"`）只给自建中心和本机联调用。
+    ///
+    /// 为什么默认值换掉：公开中心 `satnet.direct_tunnel_enabled=false`，桩每 30s 撞一次
+    /// 503、每小时再撞一次，日志里全是这条，真正该看见的「已接入哪颗卫星」被盖住。
+    pub center_tunnel: bool,
     pub link_secret: String,
     /// 已废弃：中心不再据此定归属。空 = 从未填过；非空只用于 --print-paths 诊断。
     pub account: String,
@@ -993,6 +1011,7 @@ fn state_dir() -> PathBuf {
 /// 加字段时同步这里：拼错的键会被点名，而不是静默失效。
 const KNOWN_KEYS: &[&str] = &[
     "center_url",
+    "center_tunnel",
     "link_secret",
     "setup_key",
     "account",
@@ -1314,6 +1333,31 @@ impl Config {
         let center_url = pick(cli.center.as_deref(), "SATNET_CENTER_URL", file.center_url)
             .or_else(|| env("STUB_CENTER_URL"))
             .unwrap_or_else(|| DEFAULT_CENTER_URL.to_string());
+        // 中心直连隧道：默认关。认 off/false/0 与 on/true/1 —— 不接受「auto」，
+        // 因为「要不要拨中心」这件事没人能替运营者猜：拨了就是有一条不经卫星的推理路。
+        let center_tunnel = match pick(
+            None,
+            "SATNET_CENTER_TUNNEL",
+            file.center_tunnel
+                .clone()
+                .or_else(|| env("STUB_CENTER_TUNNEL")),
+        )
+        .map(|v| v.trim().to_ascii_lowercase())
+        {
+            None => false,
+            Some(v) => {
+                if matches!(v.as_str(), "on" | "true" | "1" | "keep" | "legacy") {
+                    true
+                } else if matches!(v.as_str(), "off" | "false" | "0" | "none") {
+                    false
+                } else {
+                    return Err(anyhow!(
+                        "center_tunnel = {v:?} 不认识：写 off（推理只走卫星名单，默认）\
+                         或 on（自建中心/本机联调，桩继续拨 center_url）"
+                    ));
+                }
+            }
+        };
         let link_secret = pick(
             cli.secret.as_deref(),
             "SATNET_LINK_SECRET",
@@ -1871,6 +1915,7 @@ impl Config {
         Ok(Config {
             config_path: path,
             center_url,
+            center_tunnel,
             link_secret,
             account,
             account_source,
