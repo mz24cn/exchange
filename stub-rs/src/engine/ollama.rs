@@ -123,6 +123,96 @@ fn map_model(m: &str) -> String {
     }
 }
 
+/// 调用方放在**顶层**、Ollama 也认的顶层字段：原样搬，不改名、不解释。
+/// （`think` 是 qwen3 / deepseek-r / gemma3 这类思考模型的开关，之前被丢掉，
+/// 于是「关掉思考」这条再普通不过的指令在这条路上根本传不到 Ollama ——
+/// num_predict=64 的请求会全被 thinking 吃光，用户看到的是 content 为空。）
+const OLLAMA_TOP_FIELDS: &[&str] = &[
+    "think",
+    "keep_alive",
+    "format",
+    "raw",
+    "tools",
+    "tool_choice",
+    "template",
+    "truncate",
+];
+
+/// 只有 OpenAI 一侧才有意义、不该混进 Ollama `options` 的字段：不转发。
+/// 计费口径不靠它们（token 是中心自己数的），列出来只为了一句：
+/// **没有**「上游参数太多不敢传」这回事 —— 除了这堆和上面我们自己要控的，
+/// 其余一律透传。
+const OPENAI_ONLY_FIELDS: &[&str] = &[
+    "max_tokens",
+    "max_completion_tokens",
+    "stop",
+    "response_format",
+    "thinking",
+    "chat_template_kwargs",
+    "reasoning_effort",
+    "n",
+    "logprobs",
+    "top_logprobs",
+    "service_tier",
+    "parallel_tool_calls",
+    "stream_options",
+    "user",
+    "modalities",
+    "audio",
+    "web_search_options",
+    "functions",
+    "function_call",
+    "prediction",
+    "store",
+    "metadata",
+    "seed_from", // 上游自己生成 seed 的机制，与引擎无关
+];
+
+/// 把 OpenAI 侧「要不要思考」的几种写法折成 Ollama 的 `think`。
+/// 顶层显式给了 `think` 的话以它为准（那是调用方自己写明白的）。
+fn think_from_openai_shape(body: &Value) -> Option<bool> {
+    // thinking: {"type": "disabled" | "enabled"}（OpenAI/Anthropic 风格）
+    if let Some(t) = body
+        .get("thinking")
+        .and_then(|x| x.get("type"))
+        .and_then(|x| x.as_str())
+    {
+        match t {
+            "disabled" => return Some(false),
+            "enabled" | "adaptive" => return Some(true),
+            _ => {}
+        }
+    }
+    // chat_template_kwargs: {"enable_thinking": false}（vLLM 侧常见写法）
+    if let Some(v) = body
+        .get("chat_template_kwargs")
+        .and_then(|x| x.get("enable_thinking"))
+        .and_then(|x| x.as_bool())
+    {
+        return Some(v);
+    }
+    // reasoning_effort: "none" / "minimal" = 不思考
+    if let Some(v) = body.get("reasoning_effort").and_then(|x| x.as_str()) {
+        if v == "none" || v == "minimal" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// OpenAI 兼容请求体 → Ollama `/api/chat` 载荷。
+///
+/// 只有三样东西是**桩说了算**的：`model`（要映射掉前缀）、`messages`、`stream`
+/// （流式与否由会话决定）。其余参数属于调用方与引擎之间的事，桩不做筛选：
+///   * Ollama 认的顶层字段（[OLLAMA_TOP_FIELDS]）原样搬到顶层；
+///   * 调用方直接给的 `options` 对象整份搬进 options —— **它优先**，
+///     因为「显式 options」比「顶层的 OpenAI 别名」更具体；
+///   * OpenAI 侧的同名/近似名（temperature、top_p、num_ctx、mirostat、
+///     repeat_penalty…）补进 options 里没被显式占掉的空位；
+///   * [OPENAI_ONLY_FIELDS] 里那些只有上游一侧意义的字段不混进 options；
+///   * 剩下我们不认识的字段一律透传：认不认识它们是 Ollama 的事，
+///     不是桩的事。之前是白名单（只搬 4 个 sampling 参数），于是
+///     `think:false`、`num_ctx`、`keep_alive`、`format` 到了桩这儿就没了。
 fn ollama_payload(body: &Value) -> Value {
     let model = body
         .get("model")
@@ -135,22 +225,64 @@ fn ollama_payload(body: &Value) -> Value {
         "messages": messages,
         "stream": true,
     });
-    let mut options = json!({});
-    if let Some(v) = body.get("max_tokens").and_then(|x| x.as_i64()) {
-        options["num_predict"] = json!(v);
-    } else if let Some(v) = body.get("max_completion_tokens").and_then(|x| x.as_i64()) {
-        options["num_predict"] = json!(v);
-    }
-    for k in ["temperature", "top_p", "top_k", "seed"] {
-        if let Some(v) = body.get(k) {
-            options[k] = v.clone();
+    let mut options: serde_json::Map<String, Value> = serde_json::Map::new();
+
+    // 显式 options 先占位：后面所有「补空位」都不覆盖它。
+    if let Some(obj) = body.get("options").and_then(|x| x.as_object()) {
+        for (k, v) in obj {
+            options.insert(k.clone(), v.clone());
         }
     }
-    if let Some(stop) = body.get("stop") {
-        payload["stop"] = stop.clone();
+
+    // max_tokens / max_completion_tokens → num_predict（OpenAI 的别名）。
+    let limit = body
+        .get("max_tokens")
+        .and_then(|x| x.as_i64())
+        .or_else(|| body.get("max_completion_tokens").and_then(|x| x.as_i64()));
+    if let Some(v) = limit {
+        options.entry("num_predict").or_insert(json!(v));
     }
-    if options.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-        payload["options"] = options;
+    // stop：Ollama 只认 options.stop —— 之前挂在顶层，Ollama 直接看不见。
+    if let Some(stop) = body.get("stop") {
+        options.entry("stop").or_insert(stop.clone());
+    }
+    // response_format → Ollama 的 format（"json" 或 json_schema 整份）。
+    if let Some(rf) = body.get("response_format") {
+        match rf.get("type").and_then(|x| x.as_str()) {
+            Some("json_object") | Some("json") => payload["format"] = json!("json"),
+            Some("json_schema") => payload["format"] = rf.clone(),
+            _ => {}
+        }
+    }
+    // 思考开关：显式 think > OpenAI 形状的几种写法。
+    match body.get("think") {
+        Some(v) => payload["think"] = v.clone(),
+        None => {
+            if let Some(t) = think_from_openai_shape(body) {
+                payload["think"] = json!(t);
+            }
+        }
+    }
+
+    for k in OLLAMA_TOP_FIELDS {
+        if let Some(v) = body.get(k) {
+            payload[k] = v.clone();
+        }
+    }
+    // 其余（含我们不认识的）：进 options，别丢。
+    if let Some(obj) = body.as_object() {
+        for (k, v) in obj {
+            if matches!(k.as_str(), "model" | "messages" | "stream" | "options")
+                || OPENAI_ONLY_FIELDS.contains(&k.as_str())
+                || OLLAMA_TOP_FIELDS.contains(&k.as_str())
+            {
+                continue;
+            }
+            options.entry(k.as_str()).or_insert(v.clone());
+        }
+    }
+    if !options.is_empty() {
+        payload["options"] = Value::Object(options);
     }
     payload
 }
@@ -580,5 +712,188 @@ fn trim(s: &str) -> String {
         format!("{}…", &s[..240])
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    // 桩不是参数过滤器。唯一由桩说了算的是 model / messages / stream；
+    // 其余参数属于调用方与引擎之间的事，桩不认识也不丢。
+    // 这一组测试钉的是 0.1.24 之前那次真实的漏：`think:false` 到了桩这儿就没了，
+    // Ollama 把整个 max_tokens 预算花在思考上，用户看到一条空回复。
+
+    #[test]
+    fn top_level_think_passes_through() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "think": false,
+            "options": {"num_predict": 40}
+        }));
+        assert_eq!(p["think"], json!(false), "think 是 Ollama 的顶层字段");
+        assert_eq!(p["options"]["num_predict"], json!(40));
+    }
+
+    #[test]
+    fn openai_thinking_shapes_map_to_think() {
+        for (body, want) in [
+            (json!({"thinking": {"type": "disabled"}}), json!(false)),
+            (json!({"thinking": {"type": "enabled"}}), json!(true)),
+            (
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                json!(false),
+            ),
+            (json!({"reasoning_effort": "none"}), json!(false)),
+        ] {
+            let mut b = body.clone();
+            b["model"] = json!("qwen3:4b");
+            b["messages"] = json!([{"role": "user", "content": "hi"}]);
+            let p = ollama_payload(&b);
+            assert_eq!(p["think"], want, "{body} 应折成 think={want}");
+        }
+        // 显式 think 优先于 OpenAI 形状的写法。
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "think": true,
+            "thinking": {"type": "disabled"}
+        }));
+        assert_eq!(p["think"], json!(true));
+    }
+
+    #[test]
+    fn other_ollama_top_level_fields_pass_through() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "keep_alive": "30s",
+            "raw": true,
+            "truncate": false,
+            "template": "{{ .Prompt }}"
+        }));
+        assert_eq!(p["keep_alive"], json!("30s"));
+        assert_eq!(p["raw"], json!(true));
+        assert_eq!(p["truncate"], json!(false));
+        assert_eq!(p["template"], json!("{{ .Prompt }}"));
+    }
+
+    #[test]
+    fn response_format_becomes_ollama_format() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "response_format": {"type": "json_object"}
+        }));
+        assert_eq!(p["format"], json!("json"));
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x"}}
+        }));
+        assert_eq!(p["format"]["type"], json!("json_schema"));
+    }
+
+    #[test]
+    fn openai_aliases_land_in_options() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "max_tokens": 64,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 20,
+            "seed": 7,
+            "stop": ["END"]
+        }));
+        assert_eq!(
+            p["options"]["num_predict"],
+            json!(64),
+            "max_tokens 的 Ollama 别名"
+        );
+        assert_eq!(p["options"]["temperature"], json!(0.7));
+        assert_eq!(p["options"]["top_p"], json!(0.9));
+        assert_eq!(p["options"]["top_k"], json!(20));
+        assert_eq!(p["options"]["seed"], json!(7));
+        assert_eq!(
+            p["options"]["stop"],
+            json!(["END"]),
+            "stop 必须在 options 里"
+        );
+    }
+
+    #[test]
+    fn explicit_options_win_over_top_level_aliases() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "temperature": 0.9,
+            "options": {"temperature": 0.1, "num_ctx": 8192}
+        }));
+        assert_eq!(p["options"]["temperature"], json!(0.1));
+        assert_eq!(p["options"]["num_ctx"], json!(8192));
+    }
+
+    #[test]
+    fn unknown_fields_are_forwarded_not_dropped() {
+        // 桩不认识 mirostat / num_ctx / llm_kv_cache 不要紧，Ollama 认识。
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "num_ctx": 8192,
+            "mirostat": 2,
+            "faux_field_for_a_fake_engine": {"a": 1}
+        }));
+        assert_eq!(p["options"]["num_ctx"], json!(8192));
+        assert_eq!(p["options"]["mirostat"], json!(2));
+        assert_eq!(
+            p["options"]["faux_field_for_a_fake_engine"],
+            json!({"a": 1})
+        );
+    }
+
+    #[test]
+    fn openai_only_fields_do_not_pollute_options() {
+        let p = ollama_payload(&json!({
+            "model": "qwen3:4b",
+            "messages": [],
+            "max_tokens": 32,
+            "reasoning_effort": "low",
+            "stream_options": {"include_usage": true},
+            "parallel_tool_calls": false,
+            "service_tier": "auto",
+            "user": "u-1",
+            "metadata": {"x": 1}
+        }));
+        let opts = p["options"].as_object().expect("options 应存在");
+        for k in [
+            "reasoning_effort",
+            "stream_options",
+            "parallel_tool_calls",
+            "service_tier",
+            "user",
+            "metadata",
+            "max_tokens",
+        ] {
+            assert!(
+                !opts.contains_key(k),
+                "{k} 是 OpenAI 一侧的字段，不该混进 options"
+            );
+        }
+        assert_eq!(opts["num_predict"], json!(32));
+    }
+
+    #[test]
+    fn stub_owned_fields_win() {
+        // model 去前缀映射、messages 原样、stream 由会话决定 —— 这三样桩说了算。
+        let p = ollama_payload(&json!({
+            "model": "satnet:qwen3:4b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }));
+        assert_eq!(p["model"], json!(map_model("satnet:qwen3:4b")));
+        assert_eq!(p["stream"], json!(true));
+        assert_eq!(p["messages"][0]["content"], json!("hi"));
     }
 }
