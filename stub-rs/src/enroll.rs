@@ -17,6 +17,8 @@
 //! 一台机器换一次：多台机器就是同一个 setup-key 换多把各自生成的 link_secret。
 
 use crate::config::Config;
+use crate::engine::Disclosure;
+use crate::frames::EngineModel;
 
 /// 中心那条登记路由。放在这里而不是散在调用点里：排查时要知道桩到底打到了哪个 URL。
 pub const ENROLL_PATH: &str = "/satnet/enroll";
@@ -85,12 +87,23 @@ async fn enroll_reply(cfg: &mut Config) -> anyhow::Result<EnrollReply> {
         "[stubd] 登记到中心：POST {base}{ENROLL_PATH}（setup-key 来源 {}）",
         cfg.setup_key_source
     );
-    let mut reply = send_enroll(&base, &enroll_body(cfg, &setup_key)).await?;
+    // 清单列一次就够：作废后换身份重发的是同一台机器、同一个引擎。
+    let claimed = claim_models(cfg).await;
+    if !claimed.is_empty() {
+        let names: Vec<&str> = claimed.iter().map(|m| m.platform_model.as_str()).collect();
+        eprintln!(
+            "[stubd] 登记带上本机模型清单：{} 个（{}）。\n  \
+             这份是自报：它让渠道当场有内容，不让这台机器变成「在线可拨」。",
+            claimed.len(),
+            names.join(", ")
+        );
+    }
+    let mut reply = send_enroll(&base, &enroll_body(cfg, &setup_key, &claimed)).await?;
     if reply.status == RETIRED {
         // 中心认得这台机器、只是那枚 link_secret 已作废 —— 这是登记这条路上唯一一种
         // **桩自己能修**的拒绝：换一把身份，用同一枚 setup-key 再建一次档案。
         replace_retired_identity(cfg).await?;
-        reply = send_enroll(&base, &enroll_body(cfg, &setup_key)).await?;
+        reply = send_enroll(&base, &enroll_body(cfg, &setup_key, &claimed)).await?;
         if reply.status != "created" {
             anyhow::bail!(
                 "换发新身份后仍然登记不上：status={} reason={} \n  \
@@ -313,7 +326,15 @@ fn already_enrolled_in(dir: &std::path::Path, link_secret: &str) -> bool {
 /// 登记请求带的不只是两枚凭据：中心那条路由本来就收 name/engine/device/vram…
 /// （与隧道 hello 同一批字段）。以前只发凭据，档案建出来是空壳——管理端要等这台机器
 /// 第一次拨通隧道才看得到它跑什么引擎、什么设备；登记当场就知道的东西没理由等。
-pub fn enroll_body(cfg: &Config, setup_key: &str) -> serde_json::Value {
+/// `models` 是装机这一刻本机引擎列得出的清单（自报）。带上它的理由很直白：
+/// 桩装好后管理端是「这台机器一个模型都没有」，要等桩拨通隧道、或卫星顺带上报才补齐
+/// （现场实测 3 分半起，中间还夹着名册轮次）。清单此刻就在本机，登记这一次是它离中心最近的一次。
+///
+/// 但它是**自报**：中心把它落成 claim 视图，让渠道当场有内容；这台机器是否「在线可拨」
+/// 仍然只由卫星的第一手观测决定。谎报清单骗不到流量，只会让自己的档案难看。
+/// 列不到就不带这个字段（不是带空数组）：空数组在中心那里是明确的「引擎里没有模型」，
+/// 会清空已登记的清单；列失败只是「这次说不了」。
+pub fn enroll_body(cfg: &Config, setup_key: &str, models: &[EngineModel]) -> serde_json::Value {
     let mut body = serde_json::json!({
         "setup_key": setup_key,
         "link_secret": cfg.link_secret.trim(),
@@ -340,7 +361,48 @@ pub fn enroll_body(cfg: &Config, setup_key: &str) -> serde_json::Value {
         }
     }
     body["stub_version"] = serde_json::json!(crate::version::release_tag());
+    // 与运行期的 `models` 帧同一份形状（同一个 EngineModel、同一套规范化/改名/过滤口径）：
+    // 两条路径落的是中心同一张表，带两份不同形状等于自己造出「登记的名字与能请求的名字对不上」。
+    if !models.is_empty() {
+        body["models"] = serde_json::json!(models);
+    }
     body
+}
+
+/// 登记前尽力列一次本机引擎的模型（命名口径与运行期上报同一份）。
+///
+/// **尽力而为，不参与登记成败**：引擎还没起来、401、超时，都不该让装机失败。那种时候
+/// 不带清单 = 「这次说不了」，中心维持已登记的档案，桩拨通隧道后照常上报。把登记卡在
+/// 一个还没启动的引擎上，换来的是「装不上」，比「暂时看不见」更糟。
+pub async fn claim_models(cfg: &Config) -> Vec<EngineModel> {
+    let Some(e0) = cfg.engines.first() else {
+        return Vec::new();
+    };
+    let disclosure = Disclosure {
+        cold_start_ms: e0.cold_start_ms,
+        sla_ttft_ms: e0.sla_ttft_ms,
+    };
+    let probe = async {
+        let engine = crate::engine_from_spec(e0, disclosure).await;
+        engine.models().await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(8), probe).await {
+        Ok(Ok(raw)) => crate::naming(cfg, e0).publish_report(raw).0,
+        Ok(Err(e)) => {
+            eprintln!(
+                "[stubd] 登记时列不到引擎模型（{e}）：这次登记不带清单，中心维持已登记的档案；\n  \
+                 桩拨通隧道后会照常上报，不需要重装。"
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            eprintln!(
+                "[stubd] 登记时列引擎模型超时（8s）：这次登记不带清单，中心维持已登记的档案；\n  \
+                 桩拨通隧道后会照常上报，不需要重装。"
+            );
+            Vec::new()
+        }
+    }
 }
 
 pub async fn send_enroll(
@@ -550,7 +612,7 @@ max_concurrency = 2
         let cli =
             super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
         let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
-        let body = enroll_body(&cfg, "sk-web-KEY");
+        let body = enroll_body(&cfg, "sk-web-KEY", &[]);
 
         assert_eq!(body["setup_key"], "sk-web-KEY");
         assert_eq!(body["link_secret"], "24326f6ef501f297057a5026442720e7");
@@ -589,7 +651,7 @@ max_concurrency = 2
         let cli =
             super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
         let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
-        let body = enroll_body(&cfg, "sk-web-KEY");
+        let body = enroll_body(&cfg, "sk-web-KEY", &[]);
         assert!(body.get("name").is_none(), "没配 name 就别报：{body}");
         assert_eq!(body["engine_base_url"], "http://127.0.0.1:11434");
         assert!(body.get("device").is_none(), "没配 device 就别报：{body}");
@@ -850,5 +912,76 @@ max_concurrency = 2
             with_key.contains("5 分钟"),
             "新身份要等卫星取名册，这个等待要说清：{with_key}"
         );
+    }
+
+    /// 装机那一次的请求形状：模型清单跟着登记出去。
+    ///
+    /// 现场坑：桩装好了，管理端「一个模型都没有」，要等这台机器拨通隧道、或卫星顺带上报
+    /// 才补齐（实测 3 分半起）。清单此刻就在本机引擎里，登记是它离中心最近的一次。
+    ///
+    /// 同时钉住一条边界：对外用的是**规范名**（platform_model），与运行期 `models` 帧同一
+    /// 口径 —— 登记报 `/root/models/x.gguf`、运行期报 `x`，中心就出现两份清单。
+    #[test]
+    fn enroll_body_carries_the_model_claim_with_wire_names() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-models-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+        let cli =
+            super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+
+        let claimed = vec![
+            EngineModel {
+                name: "qwen3:4b".to_string(),
+                platform_model: "qwen3:4b".to_string(),
+                context: 32768,
+                ..Default::default()
+            },
+            EngineModel {
+                name: "gpt-4o:latest".to_string(),
+                ..Default::default()
+            },
+        ];
+        let body = enroll_body(&cfg, "sk-web-KEY", &claimed);
+        let models = body["models"].as_array().expect("models 数组").clone();
+        assert_eq!(models.len(), 2, "清单没跟着登记出去：{body}");
+        assert_eq!(
+            models[0]["platform_model"].as_str().expect("对外名"),
+            "qwen3:4b",
+            "登记与运行期上报必须是同一套对外名"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 说不了就说不了：不带字段，别用空数组冒充「这台机器没有模型」。
+    #[test]
+    fn enroll_body_omits_the_models_field_when_there_is_nothing_to_claim() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-noclaim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时配置目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写临时配置");
+        let cli =
+            super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+
+        let body = enroll_body(&cfg, "sk-web-KEY", &[]);
+        assert!(
+            body.get("models").is_none(),
+            "列不到模型时不该带 models（中心把空清单当成明确的断供）：{body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1109,6 +1109,27 @@ mod tests {
     }
 }
 
+/// 按配置造一路引擎（`auto` 会先探一次协议）。
+///
+/// 装机登记要在**拨隧道之前**就报出模型清单，那里造的引擎必须与运行期这一个是同一口径
+/// （同一个 kind 判定、同一个 base 规范化、同一把 api_key）—— 两处各写一遍 match，
+/// 迟早出现「登记时报的清单」与「运行期上报的清单」来自两个世界。
+pub(crate) async fn engine_from_spec(e: &config::EngineSpec, disclosure: Disclosure) -> Engine {
+    match e.kind.as_str() {
+        "ollama" => Engine::Ollama(engine::ollama::Ollama {
+            base: e.base.clone(),
+            disclosure,
+            api_key: e.api_key.clone(),
+        }),
+        "openai" => Engine::OpenAI(engine::openai::OpenAI {
+            base: normalize_openai_base(&e.base),
+            disclosure,
+            api_key: e.api_key.clone(),
+        }),
+        _ => Engine::detect(&e.base, disclosure, &e.api_key).await,
+    }
+}
+
 /// provider 侧的目录策略（`--model-allow` / `--model-deny` / `--model-alias`）。
 ///
 /// 只有一份，所有上报入口共用：hello_ack 后的首次上报、`advertise_interval_secs`
@@ -1119,7 +1140,7 @@ mod tests {
 /// 收窄只减不加：allow 取交集（两边都允许才播），deny 取并集（任一边禁就不播）。
 /// 只按节点级那一份算的话，`[[engines]]` 里写的 `model_allow` 会静默失效 ——
 /// 「第三方那一路只播两个模型」写下去却没生效，是这类改造最容易出现的错。
-fn naming(cfg: &Config, e: &config::EngineSpec) -> modelname::Policy {
+pub(crate) fn naming(cfg: &Config, e: &config::EngineSpec) -> modelname::Policy {
     let allow = match (cfg.model_allow.as_slice(), e.model_allow.as_slice()) {
         ([], b) => b.to_vec(),
         (a, []) => a.to_vec(),
@@ -1978,19 +1999,7 @@ async fn main() -> Result<()> {
     // 引擎密钥：只用于「桩 → 引擎」这一跳（httpclient 里拼 Authorization）。
     // 探测也带上：引擎开了 --api-key 时，不带密钥的 /api/tags 返回 401，
     // auto 就会把 Ollama 误判成 OpenAI 引擎，中心侧渠道类型跟着配错。
-    let engine = match e0.kind.as_str() {
-        "ollama" => Engine::Ollama(engine::ollama::Ollama {
-            base: e0.base.clone(),
-            disclosure,
-            api_key: e0.api_key.clone(),
-        }),
-        "openai" => Engine::OpenAI(engine::openai::OpenAI {
-            base: normalize_openai_base(&e0.base),
-            disclosure,
-            api_key: e0.api_key.clone(),
-        }),
-        _ => Engine::detect(&e0.base, disclosure, &e0.api_key).await,
-    };
+    let engine = engine_from_spec(e0, disclosure).await;
     // 逐路检查：多引擎里最常出的事是一路本机（明文无所谓）一路第三方（明文=送 key）。
     // 只看排在最前那一路的话，第二路的明文会被漏过去。
     for e in &cfg.engines {
