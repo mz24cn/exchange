@@ -272,6 +272,145 @@ mod tests {
         sessions_with(engine, naming, Pool::default(), "test", 2)
     }
 
+    /// 一条隧道里的一路（测试用）。
+    fn pipe(engine: &Engine, sessions: &Arc<Sessions>) -> ChanPipe {
+        ChanPipe {
+            label: None,
+            engine: engine.clone(),
+            sessions: sessions.clone(),
+        }
+    }
+
+    fn pipe_named(label: &str, engine: &Engine, sessions: &Arc<Sessions>) -> ChanPipe {
+        ChanPipe {
+            label: Some(label.to_string()),
+            engine: engine.clone(),
+            sessions: sessions.clone(),
+        }
+    }
+
+    /// 带渠道标签的一份 Sessions（台账落在测试专用的另一个文件里，跟别的测试不打架）。
+    fn labeled_sessions(engine: &Engine, label: &str) -> Arc<Sessions> {
+        Arc::new(
+            Sessions::new(
+                engine.clone(),
+                Pool::default(),
+                2,
+                32 * 1024,
+                format!("/tmp/stubd-chan-{label}-ledger.jsonl"),
+                20_000,
+                modelname::Policy::default(),
+                "test",
+            )
+            .with_channel(Some(label.to_string())),
+        )
+    }
+
+    /// 两路渠道拼成**一帧**上报，各自带自己的 channel；容量按各路名额相加、scope 逗号拼。
+    /// 中心与卫星的「节点档案 ↔ 隧道」是一一对应的，帧级清单只能有一份 —— 渠道的区分点
+    /// 在条目上。这条测试钉的就是「上报的形状」与「卫星能按标签把单子送回来」这两件事。
+    #[tokio::test]
+    async fn two_channels_report_one_frame_each_row_tagged() {
+        let a = FakeEngine::start(&[(
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"alpha-model","context_length":2048}]}"#,
+        )])
+        .await;
+        let b =
+            FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"beta-model"}]}"#)]).await;
+        let ea = openai_engine(format!("{}/v1", a.base));
+        let eb = openai_engine(format!("{}/v1", b.base));
+        let sa = labeled_sessions(&ea, "local");
+        let sb = labeled_sessions(&eb, "vendor");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(
+            advertise(
+                &[
+                    pipe_named("local", &ea, &sa),
+                    pipe_named("vendor", &eb, &sb)
+                ],
+                &tx
+            )
+            .await
+        );
+
+        let frame = rx.recv().await.expect("应该有 models 帧");
+        assert_eq!(frame["t"], T_MODELS);
+        let ms = frame["models"].as_array().expect("数组").clone();
+        assert_eq!(ms.len(), 2, "两路各自的模型拼成一帧：{frame}");
+        assert_eq!(ms[0]["channel"], "local");
+        assert_eq!(ms[0]["name"], "alpha-model");
+        assert_eq!(ms[1]["channel"], "vendor");
+        assert_eq!(ms[1]["name"], "beta-model");
+
+        let cap = rx.recv().await.expect("容量帧");
+        assert_eq!(cap["t"], T_CAPACITY);
+        assert_eq!(cap["capacity"]["max_concurrency"], 4, "两路各 2 格名额相加");
+        assert_eq!(cap["capacity"]["active"], 0);
+        let scope = cap["capacity"]["scope_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(scope.contains(','), "两路各一个闸：{scope}");
+        assert_eq!(
+            sa.scope(),
+            scope.split(',').next().unwrap(),
+            "第一路 = 主渠道"
+        );
+    }
+
+    /// 一路引擎连不上：只丢那一路的条目，另一路照报 —— 整机不断供。
+    #[tokio::test]
+    async fn a_down_channel_only_drops_its_own_rows() {
+        let a =
+            FakeEngine::start(&[("/v1/models", 200, r#"{"data":[{"id":"alpha-model"}]}"#)]).await;
+        let ea = openai_engine(format!("{}/v1", a.base));
+        // 端口 1：连不上的那一路（跟 session.rs 里「不可达引擎」同一写法）
+        let eb = openai_engine("http://127.0.0.1:1/v1".to_string());
+        let sa = labeled_sessions(&ea, "local");
+        let sb = labeled_sessions(&eb, "vendor");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(
+            advertise(
+                &[
+                    pipe_named("local", &ea, &sa),
+                    pipe_named("vendor", &eb, &sb)
+                ],
+                &tx
+            )
+            .await,
+            "一路坏了不算这一轮没报"
+        );
+        let frame = rx.recv().await.expect("models 帧");
+        let ms = frame["models"].as_array().expect("数组").clone();
+        assert_eq!(ms.len(), 1, "坏的那一路这轮缺席：{frame}");
+        assert_eq!(ms[0]["channel"], "local");
+    }
+
+    /// 渠道对号：帧上带的标签决定走哪一路。**对不上号不能退回主渠道** ——
+    /// 那一单会结算到别的渠道档案上，钱和 SLA 都记错人。
+    #[test]
+    fn the_channel_on_the_frame_picks_the_engine_and_never_guesses() {
+        let mut by_label: HashMap<String, usize> = HashMap::new();
+        by_label.insert("local".to_string(), 0);
+        by_label.insert("vendor".to_string(), 1);
+
+        // 不带标签 = 老卫星/老中心，按主渠道走（今天的行为）
+        assert_eq!(pick_channel(&by_label, None), Some(0));
+        assert_eq!(pick_channel(&by_label, Some("")), Some(0));
+        assert_eq!(pick_channel(&by_label, Some("  ")), Some(0));
+        assert_eq!(pick_channel(&by_label, Some("-")), Some(0));
+        assert_eq!(pick_channel(&by_label, Some(" vendor ")), Some(1));
+        // 对不上号 = 由调用方回 503，不会挑一路顶上去
+        assert_eq!(pick_channel(&by_label, Some("nope")), None);
+        // 只有一路且不带标签（顶层老键写法）：没有可对的信息，照走
+        assert_eq!(pick_channel(&HashMap::new(), None), Some(0));
+        assert_eq!(pick_channel(&HashMap::new(), Some("vendor")), None);
+    }
+
     /// 同一个引擎、同一个池、不同 caller：这正是「本机直连口 + 卫星隧道共用一道闸」的骨架。
     fn sessions_with(
         engine: &Engine,
@@ -537,7 +676,7 @@ mod tests {
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
 
         let frame = rx.recv().await.expect("应该有 models 帧");
         assert_eq!(frame["t"], T_MODELS);
@@ -582,7 +721,7 @@ mod tests {
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
         let frame = rx.recv().await.expect("空清单也要发帧，中心才撤得掉路由");
         assert_eq!(frame["t"], T_MODELS);
         assert_eq!(frame["models"].as_array().expect("数组").len(), 0);
@@ -598,7 +737,14 @@ mod tests {
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(!advertise_models(&engine, &sessions, &tx).await);
+        assert!(
+            !advertise(&[pipe(&engine, &sessions)], &tx).await,
+            "列不出模型，这一轮就不该报清单"
+        );
+        // 但**容量帧照发**：列不出模型不等于没有容量。停下来不报容量，中心那边
+        // 只会看到这台机器「不说话了」，比看到一份过期清单更难判断该不该派单。
+        let cap = rx.recv().await.expect("容量帧照发");
+        assert_eq!(cap["t"], T_CAPACITY);
         assert!(
             rx.try_recv().is_err(),
             "列模型失败时不该发 models 帧（会把中心已登记的清单清掉）"
@@ -613,7 +759,7 @@ mod tests {
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
         let frame = rx.recv().await.expect("应该有 models 帧");
         assert_eq!(frame["models"].as_array().expect("数组").len(), 0);
     }
@@ -691,7 +837,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
         // 先正常上报一轮：冷启动预算与目录都按规范名登记（advertise_models 内部会 note_models）
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
 
         let body = serde_json::to_vec(&json!({
             "model": "UI-Venus-2-9B-Q6_K_L",
@@ -760,7 +906,7 @@ mod tests {
         let sessions = sessions_for(&engine, modelname::Policy::default());
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
         let frame = rx.recv().await.expect("models 帧");
         let names: Vec<&str> = frame["models"]
             .as_array()
@@ -829,7 +975,7 @@ mod tests {
         let sessions = sessions_for(&engine, naming);
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
 
-        assert!(advertise_models(&engine, &sessions, &tx).await);
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
         let frame = rx.recv().await.expect("models 帧");
         let models = frame["models"].as_array().expect("数组");
         assert_eq!(models.len(), 1, "{frame}");
@@ -1859,14 +2005,32 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    if cli.print_engines {
+    if cli.print_channels {
         // 离线摊开引擎列表：连不上中心时第一步要排的就是配置。这个开关不碰网络、不起引擎，
         // 配置完全起不来（没有可用引擎）时也能跑 —— 那正是需要它的时候。
         println!("{}", version::version_string());
         println!("config_loaded={}", cfg.config_path);
-        println!("engines={}", cfg.engines.len());
-        for e in &cfg.engines {
-            println!("  {}", e.describe());
+        println!("channels={}", cfg.channels.len());
+        // **一台桩一份身份**：link_secret 认的是这台机器/这条隧道，不是渠道。
+        // 多写一段不会多一个身份，只是这条身份下多一条渠道（渠道靠请求帧上的标签对上号）。
+        println!(
+            "identity=stub({} 路渠道, {} 枚 link_secret)",
+            cfg.channels.len(),
+            1
+        );
+        println!(
+            "channels_form={}",
+            if cfg.labeled() {
+                "[[channels]]：中心一条节点档案挂多条渠道，按请求帧上的 channel 选引擎"
+            } else {
+                "engine_base / [[engines]]：中心一条渠道"
+            }
+        );
+        for ch in &cfg.channels {
+            // 一行一条渠道：只报身份的**来源与落点**，永不报值（这份输出会被贴进工单）
+            println!("  {}", ch.describe());
+            println!("      ledger={}", cfg.ledger_path_for(ch));
+            let e = &ch.engine;
             if !e.model_allow.is_empty() || !e.model_deny.is_empty() {
                 println!("      allow={:?} deny={:?}", e.model_allow, e.model_deny);
             }
@@ -1880,10 +2044,11 @@ async fn main() -> Result<()> {
             cfg.model_allow, cfg.model_deny
         );
         println!("merged_alias={:?}", cfg.model_alias);
-        if cfg.engines.len() > 1 {
+        if cfg.channels.len() > 1 {
             eprintln!(
-                "[stubd] 提示：这一版只有排在最前那路（{}）接进隧道，其余是配好了等按模型分派。",
-                cfg.engines[0].id
+                "[stubd] 提示：这一版只有主渠道（{}）接进隧道；其余各路已分到身份但**不注册也不接**\n  \
+                 （在线却接不上会让中心把它挂进候选池挨 429）。按模型分派是下一版的事。",
+                cfg.channels[0].id
             );
         }
         return Ok(());
@@ -1981,36 +2146,36 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    // 超时、并发、披露值都按「排在最前那一路」读：没写的那一路已在配置层继承过节点级标量。
-    // cfg.engines 在正常启动路径上不会是空的 —— resolve 对「一个能用的引擎都没有」直接报错。
-    let e0 = cfg
-        .engines
-        .first()
-        .expect("Config::resolve 保证至少有一路可用引擎");
-    let disclosure = Disclosure {
-        cold_start_ms: e0.cold_start_ms,
-        sla_ttft_ms: e0.sla_ttft_ms,
-    };
+    // ---- 渠道运行期（[[channels]] 的每一路 = 一条引擎链路 + 一份命名策略 + 一个标签）----
+    // 超时、并发、披露值按「这一路」取：没写的那一路已在配置层继承过节点级标量。
+    // 至少有一路是 resolve 保证的（一个能用的 base 都没有就直接报错）。
+    let chans: Arc<Vec<ChanRuntime>> = Arc::new(build_chan_runtimes(&cfg).await);
     // 模型名字规范化只有一份实现（modelname）。接进来的四处：周期性 models 上报、
-    // 隧道里的 GET /v1/models 与 /api/tags、--self-check。少接一处就会出现
-    // 「中心登记的名字」和「消费者实际能请求的名字」不一致。
-    let naming = naming(&cfg, e0);
-
+    // 隧道里的 GET /v1/models 与 /api/tags、--self-check、本机直连口。少接一处就会出现
+    // 「中心登记的名字」和「消费者实际能请求的名字」不一致 —— 每一路各有一份 Policy，
+    // 因为 allow/deny/alias 是按路写的。
     // 引擎密钥：只用于「桩 → 引擎」这一跳（httpclient 里拼 Authorization）。
     // 探测也带上：引擎开了 --api-key 时，不带密钥的 /api/tags 返回 401，
     // auto 就会把 Ollama 误判成 OpenAI 引擎，中心侧渠道类型跟着配错。
-    let engine = engine_from_spec(e0, disclosure).await;
-    // 逐路检查：多引擎里最常出的事是一路本机（明文无所谓）一路第三方（明文=送 key）。
-    // 只看排在最前那一路的话，第二路的明文会被漏过去。
-    for e in &cfg.engines {
+    // 逐路检查：多路里最常出的事是一路本机（明文无所谓）一路第三方（明文=送 key）。
+    for e in cfg.channels.iter().map(|c| &c.engine) {
         if should_warn_plaintext_key(&e.api_key, &e.base) {
             // 只有「密钥 + 明文 http + 非本机」这三件凑齐才警告：https 出站有 TLS 罩着
             // （见 httpclient.rs），再警告就是误报，接第三方 API 的人会一直被冤。
             eprintln!(
-                "[stubd] 警告：引擎 {} 配了 api-key，但地址 {} 既不在 loopback 也不是 https —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。要么把地址写成 https://，要么在引擎那台机器上放一个反代由它做 TLS。",
+                "[stubd] 警告：渠道 {} 配了 api-key，但地址 {} 既不在 loopback 也不是 https —— 桩到引擎这一段是明文 http，密钥会在网络上明文出现。要么把地址写成 https://，要么在引擎那台机器上放一个反代由它做 TLS。",
                 e.id, e.base
             );
         }
+    }
+    if chans.len() > 1 {
+        eprintln!(
+            "[stubd] 渠道：{} 路接进每一条隧道（{}）。一条卫星连接上按请求帧里的 channel 分派；\n  \
+             中心看到的是一台机器（一条节点档案）挂 {} 条渠道，名额与连接条数都不按渠道翻倍。",
+            chans.len(),
+            chans.iter().map(|c| c.label.clone().unwrap_or_else(|| "-".into())).collect::<Vec<_>>().join(" / "),
+            chans.len()
+        );
     }
     // 引擎与渠道类型必须一致：Ollama 引擎 → 中心用内置 Ollama 类型（原生 /api/chat），
     // 只有真的会讲 OpenAI 语义的引擎才配 OpenAI 类型。
@@ -2023,7 +2188,7 @@ async fn main() -> Result<()> {
             format!("set(source={})", cfg.setup_key_source)
         },
         cfg.node_id,
-        engine.name(),
+        chans[0].engine.name(),
         cfg.engine_base,
         config::mask_secret(&cfg.api_key),
         cfg.center_url,
@@ -2058,44 +2223,80 @@ async fn main() -> Result<()> {
     }
 
     if cli.self_check {
-        // 自检先把解析出的各路引擎摊开再探：多引擎配置最常见的疑问是「这路到底配没配上、
-        // 名单里有没有它」，只看排在最前那一路的探活结果答不了。
+        // 自检先把解析出的各路渠道摊开再探：多路配置最常见的疑问是「这一路到底配没配上、
+        // 名单里有没有它」，只看主渠道那一路的探活结果答不了。
         println!(
-            "[stubd] 配置里的引擎：{} 路（本轮探活只探排在最前那一路）",
-            cfg.engines.len()
+            "[stubd] 配置里的渠道：{} 路（一段 = 一路引擎；身份仍是顶层那一枚 link_secret）",
+            cfg.channels.len()
         );
-        for e in &cfg.engines {
-            println!("  {}", e.describe());
-        }
-        match engine.models().await {
-            Ok(raw) => {
-                let engine_len = raw.len();
-                let (ms, notes) = naming.publish(raw);
-                for n in notes {
-                    println!("[stubd] 模型命名：{n}");
-                }
+        for ch in &cfg.channels {
+            println!("  {}", ch.describe());
+            println!("      ledger={}", cfg.ledger_path_for(ch));
+            if !ch.engine.model_allow.is_empty() || !ch.engine.model_deny.is_empty() {
                 println!(
-                    "[stubd] 引擎可用：引擎列出 {engine_len} 个条目，上报 {} 个（名字已规范化，与线上上报同一份逻辑）：",
-                    ms.len()
+                    "      allow={:?} deny={:?}",
+                    ch.engine.model_allow, ch.engine.model_deny
                 );
-                for m in ms {
+            }
+        }
+        // 逐路探活。**只有主渠道**（真正接进隧道那一路）探不上才算自检失败：其余各路这一版
+        // 还没接进隧道，探不通是「配了但还没上」，不是「线上坏了」——把它们当失败退出，
+        // 升级后的装机脚本会以为这次装坏了。
+        let mut primary_err: Option<String> = None;
+        for ch in &cfg.channels {
+            let eng = engine_from_spec(
+                &ch.engine,
+                Disclosure {
+                    cold_start_ms: ch.engine.cold_start_ms,
+                    sla_ttft_ms: ch.engine.sla_ttft_ms,
+                },
+            )
+            .await;
+            // 局部变量 `naming` 已经把这个名字占住了（主渠道那份 Policy），这里显式指函数
+            let pol = crate::naming(&cfg, &ch.engine);
+            match eng.models().await {
+                Ok(raw) => {
+                    let engine_len = raw.len();
+                    let (ms, notes) = pol.publish(raw);
+                    for n in notes {
+                        println!("[stubd] 模型命名（渠道 {}）：{n}", ch.id);
+                    }
                     println!(
-                        "  - 上报名={} 引擎名={} (ctx={} quant={} vram={}MB state={} cold_start_ms={} sla_ttft_ms={} in={:?})",
-                        m.platform_model,
-                        m.name,
-                        m.context,
-                        m.quant,
-                        m.vram_mb,
-                        m.state,
-                        m.cold_start_ms,
-                        m.sla_ttft_ms,
-                        m.input_modalities
+                        "[stubd] 渠道 {} 引擎可用：引擎列出 {engine_len} 个条目，上报 {} 个（名字已规范化，与线上上报同一份逻辑）：",
+                        ch.id,
+                        ms.len()
+                    );
+                    for m in ms {
+                        println!(
+                            "  - 上报名={} 引擎名={} (ctx={} quant={} vram={}MB state={} cold_start_ms={} sla_ttft_ms={} in={:?})",
+                            m.platform_model,
+                            m.name,
+                            m.context,
+                            m.quant,
+                            m.vram_mb,
+                            m.state,
+                            m.cold_start_ms,
+                            m.sla_ttft_ms,
+                            m.input_modalities
+                        );
+                    }
+                }
+                Err(e) if ch.primary => {
+                    println!("[stubd] 渠道 {}（主渠道）引擎不可用：{e}", ch.id);
+                    primary_err = Some(format!("主渠道引擎不可用: {e}"));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[stubd] 警告：渠道 {} 引擎不可用：{e} —— 这一路已接进隧道，但列不出模型，\n  \
+                         中心会把这一路的清单留空（不影响其它路）；按配错处理（地址/密钥/引擎没起）。",
+                        ch.id
                     );
                 }
-                Ok(())
             }
-            Err(e) => Err(anyhow!("引擎不可用: {e}")),
-        }?;
+        }
+        if let Some(e) = primary_err {
+            return Err(anyhow::anyhow!(e));
+        }
         return Ok(());
     }
 
@@ -2143,9 +2344,8 @@ async fn main() -> Result<()> {
     // 自己机器上的便利与兜底。原因（端口被占/证书过期/密钥不匹配）会原样打出来。
     let local = localapi::start(
         Arc::new(cfg.clone()),
-        engine.clone(),
+        chans.clone(),
         pool.clone(),
-        naming.clone(),
         consumer.clone(),
     )
     .await;
@@ -2182,8 +2382,7 @@ async fn main() -> Result<()> {
             let pin = t.spki_sha256.clone();
             live.insert(label.clone(), Instant::now());
             let cfg = cfg.clone();
-            let engine = engine.clone();
-            let naming = naming.clone();
+            let chans = chans.clone();
             let pool = pool.clone();
             let dir = dir_slot.clone();
             let force = dir_force_tx.clone();
@@ -2194,8 +2393,7 @@ async fn main() -> Result<()> {
             tokio::spawn(async move {
                 let err = run_tunnel(
                     &cfg,
-                    &engine,
-                    &naming,
+                    &chans,
                     pool,
                     &label,
                     &url,
@@ -2359,6 +2557,64 @@ fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
     step
 }
 
+/// 一路渠道在运行期的样子：引擎实例、这一路的命名策略、帧上带的渠道标签。
+///
+/// 标签只在 `[[channels]]` 写法下存在（`cfg.labeled()`）。顶层老键合成的那一路**不带标签**：
+/// 线上绝大多数机器就一条上游，中心也只有一条渠道档案，帧上多一个键毫无收益。
+pub(crate) struct ChanRuntime {
+    pub(crate) spec: config::ChannelSpec,
+    pub(crate) engine: Engine,
+    pub(crate) naming: modelname::Policy,
+    pub(crate) label: Option<String>,
+}
+
+/// 把配置里的每一路配成运行期三件套。**串行**构造：数量是个位数，而本地引擎的
+/// 子进程按可执行路径共享（同一个 llama-server 不会被起两次），并行没有意义。
+pub(crate) async fn build_chan_runtimes(cfg: &Config) -> Vec<ChanRuntime> {
+    let mut out = Vec::with_capacity(cfg.channels.len());
+    for ch in &cfg.channels {
+        let engine = engine_from_spec(
+            &ch.engine,
+            Disclosure {
+                cold_start_ms: ch.engine.cold_start_ms,
+                sla_ttft_ms: ch.engine.sla_ttft_ms,
+            },
+        )
+        .await;
+        out.push(ChanRuntime {
+            spec: ch.clone(),
+            naming: naming(cfg, &ch.engine),
+            engine,
+            label: if cfg.labeled() {
+                Some(ch.id.clone())
+            } else {
+                None
+            },
+        });
+    }
+    out
+}
+
+/// 一条隧道里的一路：Sessions（各自的 sid→取消表、各自的台账）+ 列模型用的引擎句柄。
+pub(crate) struct ChanPipe {
+    pub(crate) label: Option<String>,
+    pub(crate) engine: Engine,
+    pub(crate) sessions: Arc<Sessions>,
+}
+
+/// 请求帧上的 `channel` → 这一路的下标。
+///
+/// * 帧上**没有** channel：老卫星/中心没带标签 → 走主渠道（第一路）。今天的行为。
+/// * 有标签且对上号：走那一路。
+/// * 有标签但对不上号：`None` → 由调用方回 503 `channel_unavailable`。
+///   **不能**退到主渠道：那样这一单会结算到别的渠道档案上，钱和 SLA 都记错人。
+fn pick_channel(by_label: &HashMap<String, usize>, want: Option<&str>) -> Option<usize> {
+    match want.map(str::trim).filter(|v| !v.is_empty() && *v != "-") {
+        None => Some(0),
+        Some(w) => by_label.get(w).copied(),
+    }
+}
+
 /// 一条隧道结束的事实：`ok=true` 表示对端礼貌关闭（含排空跑完），否则是故障。
 struct TunnelEnd {
     label: String,
@@ -2373,8 +2629,8 @@ struct TunnelEnd {
 /// 引擎级名额由本机统一裁决，A 上的在途会当场占掉 B 也想用的那一格。
 async fn run_tunnel(
     cfg: &Config,
-    engine: &Engine,
-    naming: &modelname::Policy,
+    // 这台桩配的全部渠道（顺序 = 声明顺序，第一路 = 主渠道）。
+    run: &[ChanRuntime],
     pool: Pool,
     label: &str,
     url: &str,
@@ -2384,18 +2640,36 @@ async fn run_tunnel(
     force: &mpsc::UnboundedSender<()>,
     drain_tx: &mpsc::UnboundedSender<String>,
 ) -> Result<()> {
+    // 一条卫星连接上挂**全部**渠道：每路一份 Sessions（各自的 sid→取消表、各自的台账文件），
+    // 请求帧按 `channel` 分到对应那一份。闸仍是引擎级那一份 Pool（本机直连口 + 每条隧道
+    // 同抢一个闸，互不叠加），`sat_max_connections` 数的也还是卫星连接条数 —— 都没变。
     // 闸与超时按「这一路」取：第三方网关常按并发/RPM 限流，本机显卡不该跟它共用一个闸。
-    let e0 = cfg.engines.first();
-    let sessions = Arc::new(Sessions::new(
-        engine.clone(),
-        pool,
-        e0.map(|e| e.max_concurrency).unwrap_or(cfg.max_concurrency),
-        cfg.body_chunk_bytes,
-        cfg.ledger_path.clone(),
-        e0.map(|e| e.timeout_ms).unwrap_or(cfg.engine_timeout_ms),
-        naming.clone(),
-        &format!("tunnel:{label}"),
-    ));
+    let mut pipes: Vec<ChanPipe> = Vec::with_capacity(run.len());
+    let mut by_label: HashMap<String, usize> = HashMap::new();
+    for (i, c) in run.iter().enumerate() {
+        let e = &c.spec.engine;
+        let sessions: Arc<Sessions> = Sessions::new(
+            c.engine.clone(),
+            pool.clone(),
+            e.max_concurrency,
+            cfg.body_chunk_bytes,
+            cfg.ledger_path_for(&c.spec),
+            e.timeout_ms,
+            c.naming.clone(),
+            &format!("tunnel:{label}"),
+        )
+        .with_channel(c.label.clone())
+        .into();
+        if let Some(l) = c.label.as_ref().filter(|v| !v.trim().is_empty()) {
+            by_label.insert(l.clone(), i);
+        }
+        pipes.push(ChanPipe {
+            label: c.label.clone(),
+            engine: c.engine.clone(),
+            sessions,
+        });
+    }
+    let sessions = pipes[0].sessions.clone();
     let mut req = url
         .into_client_request()
         .map_err(|e| anyhow!("bad tunnel url {url}: {e}"))?;
@@ -2444,7 +2718,7 @@ async fn run_tunnel(
         "node_id": cfg.node_id,
         "name": cfg.name,
         "stub_version": version::release_tag(),
-        "engine": engine.name(),
+        "engine": pipes[0].engine.name(),
         "engine_base_url": cfg.engine_base,
         // 报的是**闸实际允许的值**（引擎级池里这一路的有效上限），不是配置字面值：
         // 卫星按它做过滤，桩按同一份账准入，两边说的是同一个数才不会超卖。
@@ -2539,7 +2813,7 @@ async fn run_tunnel(
                                     if peer_epoch > dir.epoch() {
                                         let _ = force.send(());
                                     }
-                                    advertise(engine, &sessions, &out_tx).await;
+                                    advertise(&pipes, &out_tx).await;
                                 }
                                 T_PING => {
                                     let _ = out_tx.send(json!({"t": T_PONG, "seq": f.seq.unwrap_or(0)}));
@@ -2555,13 +2829,41 @@ async fn run_tunnel(
                                         }));
                                         continue;
                                     }
-                                    sessions.start(out_tx.clone(), f)
+                                    // 渠道对号：帧上的 channel 决定走哪一路。这一行就是
+                                    // 「单桩多渠道多引擎」落地的那一处 —— 不是按模型名猜引擎。
+                                    match pick_channel(&by_label, f.channel.as_deref()) {
+                                        Some(i) => pipes[i].sessions.start(out_tx.clone(), f),
+                                        None => {
+                                            let have = pipes
+                                                .iter()
+                                                .filter_map(|p| p.label.as_deref())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let _ = out_tx.send(json!({
+                                                "t": T_ERR,
+                                                "sid": f.sid.clone().unwrap_or_default(),
+                                                "err_code": "channel_unavailable",
+                                                "message": format!(
+                                                    "这一桩接的渠道是 [{have}]，没有 channel={}；\n  \
+                                                     不会换一路去顶：那一单会结算到别的渠道档案上。",
+                                                    f.channel.as_deref().unwrap_or("")
+                                                )
+                                            }));
+                                        }
+                                    }
                                 }
-                                T_CANCEL => sessions.cancel(
-                                    &out_tx,
-                                    f.sid.as_deref().unwrap_or(""),
-                                    f.reason.as_deref().unwrap_or("cancelled"),
-                                ),
+                                T_CANCEL => {
+                                    // sid 落在哪一路只有各路自己知道；逐个转一圈，认不出的一路
+                                    // 回一条 resp_end（重复的 end 对端是幂等处理的）。
+                                    let sid = f.sid.as_deref().unwrap_or("");
+                                    for p in pipes.iter() {
+                                        p.sessions.cancel(
+                                            &out_tx,
+                                            sid,
+                                            f.reason.as_deref().unwrap_or("cancelled"),
+                                        );
+                                    }
+                                }
                                 T_ERR => eprintln!(
                                     "[stubd] {label} 错误 sid={}: {} {}",
                                     f.sid.as_deref().unwrap_or(""),
@@ -2610,12 +2912,17 @@ async fn run_tunnel(
                         return Err(anyhow!("中心长时间无响应，主动断开重连"));
                     }
                     if let Some((at, grace)) = drain {
-                        match drain_step(Instant::now(), at, sessions.active(), drain_extra) {
+                        match drain_step(
+                            Instant::now(),
+                            at,
+                            pipes.iter().map(|p| p.sessions.active()).sum(),
+                            drain_extra,
+                        ) {
                             DrainStep::Hold { round } => {
                                 drain_extra = round;
                                 eprintln!(
                                     "[stubd] 排空中：{label} 还有 {} 个在途请求，再给一轮 grace（{round}/{}）",
-                                    sessions.active(),
+                                    pipes.iter().map(|p| p.sessions.active()).sum::<usize>(),
                                     DRAIN_EXTRA_ROUNDS
                                 );
                                 drain = Some((Instant::now() + grace, grace));
@@ -2632,7 +2939,7 @@ async fn run_tunnel(
                     // 排空中的隧道不再复述 capacity：让对端尽早把这台的权重降下去，
                     // 也避免「本机还有空位」的错觉把新单派到一条即将关闭的隧道上。
                     if drain.is_none() {
-                        advertise(engine, &sessions, &out_tx).await;
+                        advertise(&pipes, &out_tx).await;
                     }
                 }
             }
@@ -2642,69 +2949,100 @@ async fn run_tunnel(
 
     // 隧道没了：这条连接上仍在途的请求**没有接收方**，继续跑只会白占引擎名额。
     // 名额必须当场回到引擎级池里，否则「恢复后可接单」会变成「永远 busy」。
-    sessions.close_all("tunnel_closed");
+    for p in pipes.iter() {
+        p.sessions.close_all("tunnel_closed");
+    }
     writer.abort();
     result
 }
 
 /// 上报入口：`hello_ack` 之后立刻一次，之后每 `advertise_interval_secs` 一次。
-/// 模型清单与容量分开，是为了让「这一轮到底有没有报模型」可被单独断言
-/// （见 tests::reports_the_canonical_name…）。
+/// 模型清单与容量分开两帧，是为了让「这一轮到底有没有报模型」可被单独断言
+/// （见 tests::reports_the_canonical_name…、tests::keeps_the_center_list…）。
 ///
-/// `capacity.active` / `max_concurrency` 取自**引擎级池**：桩连多台卫星时，每台看到的
-/// 都是同一份整机在途（含本机直连口那一笔），不是「这条连接自己数到的」。
-async fn advertise(engine: &Engine, sessions: &Arc<Sessions>, tx: &mpsc::UnboundedSender<Value>) {
-    advertise_models(engine, sessions, tx).await;
-    let c = sessions.capacity();
-    let _ = tx.send(json!({
-        "t": T_CAPACITY,
-        "capacity": {
-            "max_concurrency": c.max,
-            "active": c.active,
-            "state": c.state(),
-            "scope_id": c.scope
-        }
-    }));
-}
-
-/// 列模型 → 规范化/改名/过滤（与 `GET /v1/models`、`--self-check` 同一份逻辑）→ `models` 帧。
-/// 返回这一轮是否真的发了清单帧。
+/// **每路渠道各自列模型、各自做名字规范化/过滤，拼成一帧 `models`**，每条条目带自己的
+/// `channel` 标签。为什么是一帧而不是每路一帧：中心与卫星的「节点档案 ↔ 隧道」是一一对应
+/// 的，`models` 帧后到覆盖前到，两帧等于第二帧把第一帧的清单抹掉。渠道的区分点在**条目**上，
+/// 不在帧上 —— 这正是「一条节点档案挂多条渠道记录」的形状。
+///
+/// `capacity` 按各路名额相加，`scope_id` 用逗号拼起来（卫星按逗号拆开、隧道断开时逐个释放）。
+/// 取的是**引擎级池**的快照：桩连多台卫星时每台看到的都是同一份整机在途（含本机直连口
+/// 那一笔），不是「这条连接自己数到的」。
 ///
 /// 帧里 `name` 与 `platform_model` **都是对外规范名**：中心把 `name` 写进 `channel.Models`
 /// 与定价 key，原样外发 `/root/models/x.gguf` 等于要求消费者照抄本机路径。改过名的条目带
-/// `native_id` = sha256(引擎原串)，中心只拿它对上一轮登记的原串作匹配来接旧选择。
+/// `native_id` = sha256(引擎原串)，中心只拿它对上一轮登记的原串作匹配来接旧选择，不参与路由。
 ///
-/// 「这一轮到底拿没拿到引擎的清单」只有一种情况可以不发帧：**列模型失败**
-/// （连不上引擎、401、超时）。那种时候中心维持已登记的清单比当场断供安全 ——
-/// 引擎重启几十秒，不该把整台机器的供应清掉。
+/// 「这一轮不发 models 帧」只有一种情况：**所有**渠道都列不出模型（连不上、401、超时）。
+/// 那种时候中心维持已登记的清单比当场把整机断供安全 —— 引擎重启几十秒，不该把整台机器的
+/// 供应清掉。某一路坏了只丢那一路（它的条目这轮缺席，其它照报）。
+/// 其余情况一律发帧，包括空数组和「列出了条目但一个名字都取不出来」：后者意味着这些模型对
+/// 中心根本无法按名字寻址，继续留着旧清单就是照着不存在的名字往下路由，用户拿到的是失败请求。
+/// 中心收到空清单会把上报清单与渠道模型表一起清空（`satnet/nodes.go::clearReportedModels`），
+/// 模型回来时再照旧恢复。
 ///
-/// 其余情况一律发帧，包括空数组和「列出了条目但一个名字都取不出来」：
-/// 后者意味着这些模型对中心根本无法按名字寻址（请求里连名字都给不出），继续留着旧清单
-/// 就是照着不存在的名字往下路由，用户拿到的是失败请求。中心收到空清单会把上报清单与
-/// 渠道模型表一起清空（`satnet/nodes.go::clearReportedModels`），模型回来时再照旧恢复。
-async fn advertise_models(
-    engine: &Engine,
-    sessions: &Arc<Sessions>,
-    tx: &mpsc::UnboundedSender<Value>,
-) -> bool {
-    let raw = match engine.models().await {
-        Ok(ms) => ms,
-        Err(e) => {
-            eprintln!("[stubd] 列模型失败: {e}（这一轮不发 models 帧，中心维持已登记的清单）");
-            return false;
+/// 返回这一轮是否真的发了清单帧（容量帧**总是**发：列不出模型不等于没有容量）。
+async fn advertise(pipes: &[ChanPipe], tx: &mpsc::UnboundedSender<Value>) -> bool {
+    let mut merged: Vec<EngineModel> = Vec::new();
+    let mut listed = 0usize;
+    let mut failed = 0usize;
+    for p in pipes {
+        match p.engine.models().await {
+            Ok(raw) => {
+                listed += raw.len();
+                let mut ms = p.sessions.publish_report(raw);
+                // 渠道标签：只有 `[[channels]]` 写法才带。中心靠它在同一条节点档案下把模型
+                // 分到各自渠道；卫星准入后把这一路的标签原样附在请求帧上送回来。
+                if let Some(c) = p.sessions.channel_label() {
+                    for m in ms.iter_mut() {
+                        m.channel = c.to_string();
+                    }
+                }
+                p.sessions.note_models(&ms);
+                merged.extend(ms);
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!(
+                    "[stubd] 列模型失败（渠道 {}）：{e}（这一轮这一路不上报，中心维持已登记的清单）",
+                    p.label.as_deref().unwrap_or("-")
+                );
+            }
         }
-    };
-    let engine_len = raw.len();
-    let ms = sessions.publish_report(raw);
-    if ms.is_empty() && engine_len > 0 {
-        eprintln!(
-            "[stubd] 上报空模型清单：引擎列出 {engine_len} 个条目，但取不出任何可用名字（原因见上面的「模型命名」）。\
-             中心会把这台机器的模型清单清空、不再往不存在的模型上路由；要让这台机器可路由，\
-             请在引擎侧给模型一个稳定名字（llama-server -m 用文件名、vLLM 加 --served-model-name），\
-             或用 --model-alias 引擎名=平台名 显式改名。"
-        );
     }
-    sessions.note_models(&ms);
-    let _ = tx.send(json!({"t": T_MODELS, "engine": engine.name(), "models": ms}));
-    true
+    let sent = failed < pipes.len();
+    if sent {
+        if merged.is_empty() && listed > 0 {
+            eprintln!(
+                "[stubd] 上报空模型清单：引擎列出 {listed} 个条目，但取不出任何可用名字（原因见上面的「模型命名」）。\
+                 中心会把这台机器的模型清单清空、不再往不存在的模型上路由；要让这台机器可路由，\
+                 请在引擎侧给模型一个稳定名字（llama-server -m 用文件名、vLLM 加 --served-model-name），\
+                 或用 --model-alias 引擎名=平台名 显式改名。"
+            );
+        }
+        let _ = tx.send(json!({
+            "t": T_MODELS,
+            // 帧级 engine = 主渠道那一路（中心据此定渠道类型）。一路 Ollama 一路 OpenAI 兼容
+            // 混在一条隧道里时，中心那边仍按主渠道类型记账，见设计文档「混引擎的边界」。
+            "engine": pipes[0].engine.name(),
+            "models": merged
+        }));
+    }
+    let caps: Vec<enginepool::Capacity> = pipes.iter().map(|p| p.sessions.capacity()).collect();
+    let max: usize = caps.iter().map(|c| c.max).sum();
+    let active: usize = caps.iter().map(|c| c.active).sum();
+    let _ = tx.send(json!({
+        "t": T_CAPACITY,
+        "capacity": {
+            "max_concurrency": max,
+            "active": active,
+            "state": if max == 0 || active >= max { "busy" } else { "idle" },
+            "scope_id": caps
+                .iter()
+                .map(|c| c.scope.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    }));
+    sent
 }

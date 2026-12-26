@@ -2,7 +2,9 @@
 
 > 日期：2026-12-13 / 更新：2026-12-16
 > **状态：主要决策已定（§13）。刀 A（引擎侧 https）与刀 B（`[[engines]]` 配置解析 + 诊断）已实现并测过，
-> 随桩 `0.1.10` 发版；C–E 未动。**
+> 随桩 `0.1.10` 发版；C–E 未动。
+> 2026-12-26 追加 §14：`[[engines]]` 改名成 `[[channels]]`、**一段一份身份**（渠道化第一刀，桩 `0.1.26`）。
+> §14 的第二刀（把每一路真的接进隧道）与 C 是同一件事，仍未动。**
 > 位置：本文写的是桩（`stub-rs`）的行为，2026-12-16 起放在本仓库 `design/` 下，和代码同仓同一次提交对齐。
 > `design/` 里的文档**不带编号**——编号只有在「一个目录里排顺序」时才有意义，跨仓库引编号必然引到不存在的文件。
 > 文中「07 文档 §16 / §13」指 `new-api/docs/07-satnet-center-deploy.md`（中心侧部署与各版上线记录，
@@ -408,3 +410,115 @@ stub-external-model-naming）连同 `stub-rs/README` 已经不在工作区，**g
 现在取**真正执行那一路**的值。在此之前，节点级写 4、第一路写 1 时，帧会对外说 4、桩实际只放 1——
 中心按 4 排队，多进来的三路吃 `429 satnet_busy` 再被中心重试一遍。这一版只接最前那一路，
 所以帧说的就是最前那一路的实际数字；等 C 把每一路都接上，帧里才需要真正的 `per_engine`（§7 新增列）。
+
+---
+
+## 14. 2026-12-26（第二次修正）：`[[engines]]` → `[[channels]]`，**渠道是标签不是身份**
+
+### 14.0 先把概念钉死：`link_secret` 只代表桩 / 隧道，不代表渠道
+
+provider 纠正的原话：「之前 `link_secret` 代表的是桩、隧道还是渠道？**不能再代表渠道了**，只能代表
+桩或隧道。因此卫星下发的推理请求，需要加一个额外的渠道字段。卫星侧应该有渠道信息，把渠道信息
+附着到请求上推到桩上即可。」
+
+代码侧本来就是对的，是这节的第一版把它讲歪了。中心那边**一直**是「一台节点挂 N 条渠道」：
+
+| 证据 | 含义 |
+|---|---|
+| `model/provider_node.go`：`ChannelId int gorm:"index"` 一列，节点档案没有「渠道数组」也没有「每渠道身份」 | 节点 → 渠道是 1:N |
+| `model/channel.go`（1403 行）：`channels` 各自 `status` / `type` / `auto_ban` / `group` / `weight` / `model_mapping` / `setting` / `tag` | 每条渠道各自开关、各自行为 |
+| `model/provider_payout.go`：`ChannelId` + 每渠道 `ratio_bp`；`satset/settlement_rows.go`：`channel_id` 每行 | 钱按渠道结，不按隧道结 |
+| `model/channel.go` `GetProviderNodeByChannelId` / `satnet/hub.go` `nodeForChannel` | 渠道 → 节点是反查出来的映射，不是外键 |
+
+所以「一台桩对应多个中心渠道」不是新需求，是把现状接上。**上一版这节写的**「一段渠道带一份身份」
+（per-channel `link_secret` + 生成 key 文件 + 各自档案/ledger）已经回退：那等于用 `link_secret`
+表达渠道，把一台机器拆成 N 个账号，在线态、SLA、`sat_max_connections` 全都要按身份复制一遍，
+还和上面那张表冲突。
+
+### 14.1 现在的模型：身份在桩，区分在标签
+
+```
+一台桩  =  一枚 link_secret  =  一条隧道  =  中心一条节点档案
+                                        └─ N 条渠道：各自模型表、供应开关、SLA、结算行
+```
+
+渠道靠**标签**区分，标签在协议里流两个方向：
+
+| 方向 | 字段 | 状态 |
+|---|---|---|
+| 桩 → 卫星 → 中心 | `models[].channel`（上报每个模型属于哪条渠道） | **早就是硬通货**：中心 supply gate 就按它准入 |
+| 中心 → 卫星 → 桩 | `req.channel`（这一单是按哪条渠道准入的） | **本刀新增**，空 = 不带（老桩） |
+
+桩侧只认标签，不持中心 `channel_id`（那个整数桩这边没有，也不该有）。标签对不上就回
+503 `channel_unavailable`，**绝不换一路顶**：换引擎这一单会成功，但钱和 SLA 记到另一条渠道档案上 ——
+错账比一次 503 难查得多，而且 provider 侧对不上账没人能发现。
+
+四条约束仍然成立：`sat_max_connections` 仍是物理隧道数；并发不碰（多条渠道共用本桩
+`max_concurrency` 与 enginepool 的整机配额）；价格 / 抽成仍在中心按模型定；本机直连仍走卫星选渠道。
+
+### 14.2 已落地（桩 `0.1.26` + 卫星 `satnet-rs`）
+
+**桩侧配置**（`src/config.rs`）
+
+| 改动 | 说明 |
+|---|---|
+| `[[engines]]` 推荐改名 `[[channels]]` | 两者等价，同时写拒绝启动（两段各配一半说不清哪份生效） |
+| `id` = 渠道标签 | 进 `models[].channel`、进 `req.channel` 对号；改名 = 中心当成新渠道，供应要重开 |
+| `name` = 给人看的展示名 | 只进日志 / `--print-engines`；不再是身份的一部分 |
+| `link_secret` **只在顶层** | 段内写 `link_secret` / `secret_file` 直接 fatal；写在 `[[engines]]` 里给一句改名提示 |
+| 账本按渠道分文件 | `ledger.jsonl` + `ledger.<id>.jsonl`；provider 自己那本账每条渠道各记各的 |
+
+**协议**（`satnet-rs/crates/satnet-stun/src/frames.rs`、桩 `src/frames.rs`）
+
+```rust
+pub struct EngineModel { pub channel: String, ... }   // 桩上报；空 = 单路桩/老桩，不序列化
+pub struct ReqOut    { pub channel: Option<String>, ... }  // 卫星下发；None = 整字段缺席
+```
+
+**桩执行门**（`src/session.rs`）：`Sessions::channel` 在 `satnet.rs` 构造时填成本路标签；
+`run()` 开头对号，位置在**拿并发额度之前**（挑错引擎的单连额度都不该占）。
+
+**卫星**（`satnet-core/src/registry.rs`、`satnetd/src/consumer.rs`）：`Candidate.channel`
+从桩上报的 `models[].channel` 来；`pick_supply` 顺带把标签交给调用方，构造 `ReqOut` 时附上。
+准入本来就是渠道维度的（`admit(model, channel, node)`），这里只是把已经用过的标签带到请求上。
+
+**中心不改**：1:N 已成立，渠道准入已按 `models[].channel`；`req.channel` 是桩↔卫星之间的事，
+中心不产生也不裁决这个值（它的值来自桩自己的上报）。
+
+### 14.3 兼容矩阵（升级顺序因此完全自由）
+
+| 桩 | 卫星 | 行为 |
+|---|---|---|
+| 新桩（多路） | 老卫星 | `req` 不带 `channel` → 跑排在最前那一路，与 0.1.25 一致 |
+| 老桩（0.1.25，本来就有 `channel` 字段但没填） | 新卫星 | 上报不带标签 → 卫星没有标签 → `req` 不带 → 一切照旧 |
+| 新桩（多路） | 新卫星 | 中心按渠道准入 → 卫星带标签 → 桩对号；派到未接线渠道的单明确回 503，不静默换路 |
+| 老配置写 `[[engines]]` | 任意 | 与 0.1.25 逐字节一致；账本仍一个文件，不建 `channels/` 目录 |
+
+### 14.4 测试
+
+- 桩：`cargo test` **206** 全绿。新增 `channels_share_the_stub_identity_and_split_ledgers`
+  （多路共用本桩身份、账本分文件、`link_secret` 只在顶层）、
+  `link_secret_inside_a_channel_section_is_fatal`、
+  `a_channel_label_that_does_not_match_stops_instead_of_guessing`（门在拿并发额度、打引擎之前拦住：
+  底座故意指向 `127.0.0.1:1`，碰了错误码就变引擎侧的）。
+- 桩运行期脚本：`engines-config.sh` 41 条（老写法行为逐条钉死）、`channels-config.sh` 48 条
+  （改名等价、`--print-engines` 列渠道、账本分文件、`link_secret` 进段里 fatal、混写 fatal）、
+  `install-identity.sh` 341 通过 / 2 跳过。
+- 卫星：`cargo test` 全绿（`satnetd` lib 102、`consumer` 28、`settlement` 22、`tunnel` 16、
+  `credentials` 19、`roster_channel` 7、`cred_channel` / `dir_channel` 6、`node_report` 6、
+  `lease` 9、`tls_rotation` 3、`key_relay` 2、`satnet-core` / `satnet-trust` 若干）。
+  新增帧级断言：老桩 `models` 无 `channel` → 解析成空且**不序列化**该字段；
+  `req` 的 `channel: None` → 整个字段缺席；`Some("vendor")` → 序列化出 `"channel":"vendor"`。
+  新增集成测试 `the_channel_the_stub_reported_comes_back_on_the_request`：桩上报
+  `models[].channel="local"`，必须原样出现在到桩的 req 帧上。
+
+### 14.5 还没做
+
+1. **桩按标签把每一路各自接进隧道**：这一版只有排在最前那一路被执行；其余各路已解析、
+   已逐路自检、已按标签上报模型，但接到它们的单会明确 503。`enginepool` 已按 scope 分池，
+   接多路不会破这台机器的整机配额。
+2. **中心侧是否核对 `req.channel` 与准入渠道**（不一致按 `channel_mismatch` 拒结算）：
+   卫星带的是它准入时用的值，桩核对的是自己上报的值，三方谁都不产生新信息 —— 要不要
+   把这层核对做成结算硬条件，等中心侧 supply 改动落地后再定。
+3. **本机直连入口按标签选路**：现在固定排在最前那一路（§1.3 B3 的 `Sessions::via` 已为此留好签名）。
+4. **`enrollment` 的 `claim_models` 逐路上报**：现在只探排在最前那一路。

@@ -38,6 +38,11 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineModel {
     pub name: String,
+    /// 这一条模型是从哪一路上游列出来的 = 桩侧渠道标签。
+    /// 只有 `[[channels]]` 写法才带：中心要靠它在**同一条节点档案**下把模型分到各自渠道，
+    /// 卫星再把它原样附在请求帧上送回来（见 `Frame::channel`）。老中心/老卫星忽略这个字段。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub platform_model: String,
     /// 引擎原串的确定性摘要（对**确切原串**作 sha256，小写 hex）。0.1.9 起上报帧里
@@ -121,6 +126,13 @@ pub struct Frame {
     pub deadline_at: Option<i64>,
     #[serde(default)]
     pub request_id: Option<String>,
+    /// **渠道标签**（satnet/1 增字段，2026-12-26）。`link_secret` 认的是**桩**，
+    /// 一台桩可以在中心挂多条渠道；卫星把「这一单是按哪条渠道准入的」原样带下来，
+    /// 桩照它挑引擎。缺省 = 老卫星 = 这台桩只有一路（或不区分）。
+    /// 值来自桩自己上报的 `models[].channel`，中心只是把它送回来：桩报的标签与
+    /// 收回的标签不一致时中心按 `channel_mismatch` 拒结算，桩不能自己挑渠道。
+    #[serde(default)]
+    pub channel: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
 

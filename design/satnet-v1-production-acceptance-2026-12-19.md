@@ -670,7 +670,7 @@ satnet-rs main              70cfe4a  7 files, +1195 −15    （上一提交 936
 
 ### 本轮为让 PG 实锤成立所做的本地环境动作（如实记，不改代码）
 
-- 本机 PG16 上把测试角色 `satnet_test` 的口令重设成一个本地值（这台机器上没有生产库，生产在 172.28.233.51）。
+- 本机 PG16 上把测试角色 `satnet_test` 的口令重设成一个本地值（这台机器上没有生产库，生产在中心机 `x.ei.ac.cn`）。
 - 新建四个**由测试角色 own** 的隔离库：`satver_refund_test`、`satver_def_test`、`satver_lease_test`、
   `satver_smoke_test`（库名含 `test`、只连 127.0.0.1、只清冒烟自己的表）。
   原因：PG 15+ 起 `information_schema` 只把对象暴露给 owner，GORM 的 `AutoMigrate` 因此看不见已存在的表——

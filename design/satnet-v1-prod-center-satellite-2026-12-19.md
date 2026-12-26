@@ -38,10 +38,16 @@ usage: prompt 59 / completion 10
 | 身份 | `sat_id = sat-cn-main`，`kid = sat-cn-main-2026a`，pub `fN4UnHZy165mXpPRwpxi10IkTg/HLEq5mxGF0SYgaYM=` |
 | 对外 | `0.0.0.0:19191` HTTPS/WSS（消费入口 + 供给隧道同端口） |
 | 内部 | `127.0.0.1:19192` `/healthz` `/metrics` `/v1/models`（仅环回） |
-| 证书 | 私有 CA（10 年）+ 叶子（2 年，至 2028-12-18），SAN `DNS:x.ei.ac.cn, IP:172.28.233.51, IP:127.0.0.1`，SPKI pin `22CSGP9xCxlvCDXhxUsvpngLfDZrbDENAXZMn9X6jM8=` |
+| 证书 | 私有 CA（10 年）+ 叶子（2 年，至 2028-12-18），SAN `DNS:x.ei.ac.cn, IP:<旧机内网地址·已停用>, IP:127.0.0.1`，SPKI pin `22CSGP9xCxlvCDXhxUsvpngLfDZrbDENAXZMn9X6jM8=` |
 | 落盘 | `store_dir=/var/lib/satnetd/store`（ledger.jsonl + settlement/{outbox,ack}） |
 | 上行 | `[center].enabled=true url=ws://127.0.0.1:3000/satnet/settle proto=satset/2` |
 | 目录 | 中心已签发：kid `satdir-cn-2026a`，pub `bUB9zKLm5kbCsMeaR3_tHOsJqAjFlrqnbBtqV-oOOwU`，ttl 900s，epoch 1，条目 `wss://x.ei.ac.cn:19191` 带 pin |
+
+> ⚠️ 2026-12-26 复核：叶子里那条旧机 IP SAN 是**签发时抄进来的旧值**，至今没有任何客户端按它连过——
+> 桩和中心都用域名拨（卫星侧不看 SNI；反过来 `https://<公网IP>:19191` 会在桩/浏览器那侧卡主机名验证，
+> SAN 里没有那个公网 IP，实测 `curl: (60) no alternative certificate subject name matches`）。
+> 下次 `--rotate-leaf` 时 `--san` 只写 `DNS:x.ei.ac.cn`（真要按 IP 直连才补当时生效的地址），
+> **不要照抄 `/etc/satnetd/tls/trust.txt` 里那行旧命令**。不动 `leaf.key` ⇒ SPKI pin 不变 ⇒ 目录不用重发。
 
 中心选项（当前 7 条，全是非资金项）：
 
@@ -110,7 +116,7 @@ satnet.settle_price_version=prices-2026-12
 
 中心已迁到新机：`ssh x.ei.ac.cn` 免密登录（主机 `iZ2ze7mhjzhpuldvp43qprZ`，
 `eth0 172.25.14.70`，`wg0 172.28.216.90/16`，公网解析 `x.ei.ac.cn → 60.205.216.90`）。
-`172.28.233.51` 起作废。迁移带过来的东西经当场核对：镜像 `satnet-24`、`options` 里 7 条
+旧机那个内网地址起作废（见下）。迁移带过来的东西经当场核对：镜像 `satnet-24`、`options` 里 7 条
 satnet 选项一字不差、`satellite_registrations/satellite_endpoints` 各 1 行（epoch/权重/tier 未变）、
 `/etc/satnetd/{config.toml,env,tls/*,sat-cn-main-2026a.pem}` 齐全、`/usr/local/bin/satnetd`
 sha256 仍是 `a732f2eb…`、结算 bearer 三处（容器 env / `/etc/satnetd/env` 的 `SATNET_CENTER_TOKEN` /
@@ -143,7 +149,7 @@ ack_seq=0`）；satset 水位（中心 `settlement_rows` 仍 2 行、latest 是 
 
 运维上必须处理的两件事：
 
-1. 旧机 `172.28.233.51` 上 `satnetd` 当时仍是 enabled + active（重启会自动起）。它和新机是同一个
+1. 旧机（上面那个已停用内网地址）上 `satnetd` 当时仍是 enabled + active（重启会自动起）。它和新机是同一个
    `sat_id=sat-cn-main` / `kid=sat-cn-main-2026a` / 同一把签名私钥 + 同一个结算 bearer，且旧机备份
    目录里还留着含 `SATNET_SETTLEMENT_TOKEN` 的 `.env`。旧机要下线/禁用，并轮换结算 token。
 2. satmeter 回归（§1.1）在新机上同样成立：`satnet.meter_enforce_at_gateway=false` 也迁过来了，

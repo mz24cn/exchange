@@ -225,10 +225,11 @@ pub struct Cli {
     /// 打印版本、解析出的配置/状态目录与节点身份来源后退出（安装/升级自检用）
     #[arg(long)]
     pub print_paths: bool,
-    /// 打印解析出来的引擎列表与撞名裁决后退出：离线执行，不连中心、不读显存、不起引擎。
+    /// 打印解析出来的渠道列表与撞名裁决后退出：离线执行，不连中心、不读显存、不起引擎。
     /// 配置起不来的时候它也能跑——「桩连不上中心」八成是配置问题，这个开关就是给那时用的。
-    #[arg(long)]
-    pub print_engines: bool,
+    /// `--print-engines` 是旧名，仍接受但会先说一声它已改名。
+    #[arg(long = "print-channels", alias = "print-engines")]
+    pub print_channels: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -290,13 +291,15 @@ pub struct FileConfig {
     pub relay_token_env: Option<String>,
     pub relay_fallback: Option<String>,
     pub relay_timeout_ms: Option<u64>,
-    /// 多引擎：`[[engines]]` 表数组，一段一路。空 = 走上面那套单引擎老键，
-    /// 行为与 0.1.9 一字不差（兼容主干：线上机器不改配置就该看不出差别）。
+    /// 多渠道：`[[channels]]` 表数组，一段 = 一个渠道 = 一路上游。
+    /// 「一个桩出几个渠道」的正解就是写它。**旧的 `[[engines]]` 已经删掉**：写到它就停下，
+    /// 把那几段**原样改名**成 `[[channels]]`（字段一模一样）即可。
+    /// 身份仍只有本桩那一枚 `link_secret`：渠道靠 `id` 标签在请求帧上区分，不靠身份。
     #[serde(default)]
-    pub engines: Vec<EngineFile>,
+    pub channels: Vec<ChannelFile>,
 }
 
-/// `[[engines]]` 里的一段：一路引擎 = 一个 base + 自己的密钥/超时/闸/名单/披露。
+/// `[[channels]]` 段里的引擎部分：一路引擎 = 一个 base + 自己的密钥/超时/闸/名单/披露。
 /// 全是 Option：没写的继承节点级（见 resolve 里的合并），只有密钥与硬件两项除外。
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EngineFile {
@@ -329,6 +332,26 @@ pub struct EngineFile {
     /// 用户会拿到一句 `invalid type: map, expected a string`——而「别名写成表」恰恰最自然。
     #[serde(default)]
     pub model_alias: Option<AliasField>,
+}
+
+/// `[[channels]]` 里的一段：**一段 = 一路上游 = 一个中心渠道**。
+///
+/// **这一段不带身份。** `link_secret` 认的是**桩**（这台机器 / 这条隧道），不是渠道：
+/// 一台桩一份身份、N 路上游，中心那边是**一条节点档案挂 N 条渠道**；卫星把渠道标签附在
+/// 请求帧上推下来，桩按标签挑引擎。想要两份身份就起两个桩进程（两份 config、两个数据目录）
+/// —— 那才是「两台机器」的形状，而不是给渠道发密钥。
+///
+/// 引擎字段与 `[[channels]]` 段同格（`flatten` 直接复用）；`id` 省略时按声明序补 `e1`/`e2`…，
+/// 这个 id 就是渠道标签，中心会原样带回请求帧，**同一台桩上别写重**。`name` 只是中心侧展示名。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ChannelFile {
+    /// 这一路的引擎（kind/base/api_key/timeout_ms/max_concurrency/名单/披露，全同格）
+    #[serde(flatten)]
+    pub engine: EngineFile,
+    /// 这一路上报给中心的名字（拿它建渠道展示名）。省略 = `<桩名>#<渠道 id>`；
+    /// 桩本身没起名就留空，让中心编号。
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// `model_alias` 的两种形状：`untagged` 按哪个匹配得上自动选，所以 `"a=b"` 与
@@ -428,6 +451,122 @@ impl EngineSpec {
     }
 }
 
+/// 解析完、继承完的一个渠道。`Config::channels` 按配置文件里的声明顺序排，第一项 =
+/// 主渠道：它用顶层 `name`、本机直连入口也归它 —— 只有一段时（今天绝大多数装法），
+/// 行为与 0.1.25 一字不差。
+///
+/// **这里没有身份字段**：`link_secret` 认的是桩（这台机器 / 这条隧道），一台桩一份。
+/// 中心那边是一条节点档案挂 N 条渠道，渠道靠 `id` 这个标签在请求帧上对上号。
+#[derive(Clone, Debug)]
+pub struct ChannelSpec {
+    /// 渠道标签：日志、台账文件名，以及（卫星带上渠道后）请求帧里那个 `channel` 字段
+    pub id: String,
+    /// 上报给中心的名字（中心拿它建渠道展示名）。空 = 让中心编号。
+    pub name: String,
+    /// 这一路的上游。一渠道一上游：并发闸按 scope（kind+base）记账，天然各管各的。
+    pub engine: EngineSpec,
+    /// true = 主渠道（顶层名字、本机直连入口、hello/engine_base 兼容字段都归它）
+    pub primary: bool,
+}
+
+impl Config {
+    /// 这一路的桩侧台账落在哪（规矩见 `channel_ledger_path`）。
+    pub fn ledger_path_for(&self, ch: &ChannelSpec) -> String {
+        channel_ledger_path(&self.ledger_path, &ch.id, ch.primary)
+    }
+
+    /// 这台桩是不是「按渠道写」的配置（`[[channels]]` 段）。它决定上报帧带不带 `channel`
+    /// 标签：带标签 = 卫星会把这一单的渠道原样送回请求帧，桩按标签挑引擎；
+    /// 不带 = 顶层老键那一路，线上绝大多数机器就该看不出差别。
+    pub fn labeled(&self) -> bool {
+        self.labeled
+    }
+}
+
+impl ChannelSpec {
+    /// 给人看的一行。
+    pub fn describe(&self) -> String {
+        format!(
+            "channel={}{} name={} engine[{}]",
+            self.id,
+            if self.primary {
+                " [主渠道]"
+            } else {
+                "          "
+            },
+            if self.name.is_empty() {
+                "<由中心编号>"
+            } else {
+                self.name.as_str()
+            },
+            self.engine.describe(),
+        )
+    }
+}
+
+/// `[[channels]]` 一段里的**非引擎**字段（引擎字段已摊平进引擎清单）。
+/// 与引擎行同序保存：流水线丢掉某一段时两边下标必须一起丢，否则展示名会串到别的路上。
+#[derive(Debug, Clone, Default)]
+struct ChanHint {
+    pub name: Option<String>,
+}
+
+/// 把解析好的引擎清单配成渠道列表：**一段一路，身份仍在顶层**。
+///
+/// * `[[channels]]` 段写的每一路都带渠道标签（上报帧里的 `channel`）；顶层老键合成的那一路
+///   不带标签 = 线上绝大多数机器的现状。
+/// * 主渠道（第一段）沿用顶层 `name`：中心那条档案的名字不变，改名升级不换档案。
+/// * 其余段没写 name 时拼 `<桩名>#<渠道 id>`，中心自动渠道名 = 前缀 + 这个名字，
+///   一眼看得出是同机另一路。
+fn build_channels(engines: &[EngineSpec], hints: &[ChanHint], node_name: &str) -> Vec<ChannelSpec> {
+    let mut out: Vec<ChannelSpec> = Vec::new();
+    for (idx, e) in engines.iter().enumerate() {
+        let primary = idx == 0;
+        let hint = hints.get(idx).cloned().unwrap_or_default();
+        let cname = match hint
+            .name
+            .as_deref()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(v) => v,
+            None if primary => node_name.to_string(),
+            None if node_name.trim().is_empty() => String::new(),
+            None => format!("{}#{}", node_name.trim(), e.id),
+        };
+        out.push(ChannelSpec {
+            id: e.id.clone(),
+            name: cname,
+            engine: e.clone(),
+            primary,
+        });
+    }
+    out
+}
+
+/// 一个渠道的 ledger（桩侧自记的请求流水）落盘位置。**按渠道分文件**：
+///
+/// * 主渠道沿用 `ledger_path` 原值 —— 升级前后同一个文件，历史流水接得上。
+/// * 其余渠道各写一份：`Sessions::ledger` 是 append 写的，两路往同一个文件里追加会出现
+///   交错行，事后想看「这一笔当时为什么慢」就对不上号了。只有一路时不产生新文件。
+pub fn channel_ledger_path(base: &str, id: &str, primary: bool) -> String {
+    if primary || base.trim().is_empty() {
+        return base.to_string();
+    }
+    let p = std::path::Path::new(base);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ledger".to_string());
+    let ext = p.extension().map(|s| s.to_string_lossy().to_string());
+    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = match ext {
+        Some(e) if !e.is_empty() => format!("{stem}.{id}.{e}"),
+        _ => format!("{stem}.{id}"),
+    };
+    dir.join(name).to_string_lossy().to_string()
+}
+
 /// 引擎 id 只用 [a-z0-9_-]：它要进日志、进报错，还可能拼进对外模型名前缀，
 /// 别让它带空格/斜杠/引号。非法字符换成 '-' 而不是报错——id 写歪不该让整个桩起不来。
 fn sanitize_engine_id(raw: &str, idx: usize, used: &mut Vec<String>) -> String {
@@ -449,7 +588,9 @@ fn sanitize_engine_id(raw: &str, idx: usize, used: &mut Vec<String>) -> String {
     } else {
         cleaned
     };
-    if raw.trim() != id {
+    if !raw.trim().is_empty() && raw.trim() != id {
+        // 自动补的 id（没写 id 的那些段）不参与「改了什么」的警告：那是我们起的名字，
+        // 不是 provider 写的。[[channels]] 里省 id 是合法写法，不该每段都刷一行。
         eprintln!(
             "[stubd] 警告：引擎 id {:?} 不能直接用，按规则改成 {id}（只认字母数字、_ 和 -）",
             raw
@@ -555,9 +696,12 @@ pub struct Config {
     pub api_key: String,
     /// api_key 的来源（cli/env/config file/unset），供 --print-paths 诊断
     pub api_key_source: &'static str,
-    /// 全部引擎，按配置文件里的声明顺序（= 撞名裁决的先后）。第一项与下面三个老键同值，
-    /// 所以 hello 帧与所有读 cfg.engine_base/api_key 的老代码一行都不用改。
-    pub engines: Vec<EngineSpec>,
+    /// 全部渠道，按配置文件里的声明顺序排（= 撞名裁决的先后）；`channels[i].engine` 就是那一路
+    /// 的上游。第一项 = 主渠道，与上面三个老键同值，所以 hello 帧与所有读 cfg.engine_base/
+    /// api_key 的代码一行都不用改。
+    pub channels: Vec<ChannelSpec>,
+    /// 上报带不带渠道标签（true = 配置是 `[[channels]]` 写的）。见 [`Config::labeled`]。
+    pub labeled: bool,
     pub max_concurrency: usize,
     pub body_chunk_bytes: usize,
     pub ledger_path: String,
@@ -1017,10 +1161,9 @@ const KNOWN_KEYS: &[&str] = &[
     "account",
     "node_id",
     "name",
-    "engines",
     "engine",
     "engine_base",
-    "engines",
+    "channels",
     "api_key",
     "max_concurrency",
     "body_chunk_bytes",
@@ -1059,7 +1202,8 @@ const KNOWN_KEYS: &[&str] = &[
 /// 拼错的配置键过去会静默失效（实测把 link_token 写进去没人报错，
 /// 然后花半天查「为什么中心拒绝握手」）。发布给外部 provider 后这类
 /// 摩擦成本最高，所以这里把不认识的键挑出来给调用方点名。
-/// `[[engines]]` 里认识的键。列表里的每一路是一个子表，顶层拼写检查看不到，
+/// `[[channels]]` 段里认识的键（渠道段 = 引擎段 + 一个展示名）。
+/// 列表里的每一路是一个子表，顶层拼写检查看不到，
 /// 所以单独查一遍：`api_keyn = "..."` 这种手抖过去会静默失效，密钥根本没带上，
 /// 现场只看到上游 401，谁也不会想到是配置里多打了一个字母。
 const ENGINE_KEYS: &[&str] = &[
@@ -1078,7 +1222,59 @@ const ENGINE_KEYS: &[&str] = &[
     "model_allow",
     "model_deny",
     "model_alias",
+    // 展示名（只有渠道段带；身份字段不在这里，见 IDENTITY_KEYS）
+    "name",
+    // 已退役的身份字段：写在这里会被点名（见 IDENTITY_KEYS），不能静默收下
+    "link_secret",
+    "secret_file",
 ];
+
+/// **身份字段**：只能出现在节点级。出现在 `[[engines]]` / `[[channels]]` 段里 = 直接停。
+const IDENTITY_KEYS: &[&str] = &["link_secret", "secret_file"];
+
+/// 渠道段里写身份 = 把一台桩当几台用。中心按 `link_secret` 认**桩**（一条节点档案），
+/// 渠道只是这条节点下面的一路上游，靠请求帧上的渠道标签对上号。在段里写 `link_secret`
+/// 换不来第二条档案，只换来一个「以为有两条」的运维 —— 所以停，不静默忽略。
+/// 真要两条档案：起两个桩进程（两份 config、两个数据目录），那才是两台机器的形状。
+fn identity_keys_in_sections(text: &str, is_toml: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if is_toml {
+        let t: toml::value::Table = match toml::from_str(text) {
+            Ok(t) => t,
+            Err(_) => return out,
+        };
+        for table in ["channels"] {
+            let Some(toml::Value::Array(rows)) = t.get(table) else {
+                continue;
+            };
+            for (i, row) in rows.iter().enumerate() {
+                let toml::Value::Table(row) = row else {
+                    continue;
+                };
+                for k in row.keys() {
+                    if IDENTITY_KEYS.contains(&k.as_str()) {
+                        out.push(format!("{table}[{i}].{k}"));
+                    }
+                }
+            }
+        }
+    } else if let Ok(t) = serde_json::from_str::<serde_json::Value>(text) {
+        for table in ["channels"] {
+            let Some(rows) = t.get(table).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for (i, row) in rows.iter().enumerate() {
+                let Some(row) = row.as_object() else { continue };
+                for k in row.keys() {
+                    if IDENTITY_KEYS.contains(&k.as_str()) {
+                        out.push(format!("{table}[{i}].{k}"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 fn unknown_keys(text: &str, is_toml: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -1092,15 +1288,19 @@ fn unknown_keys(text: &str, is_toml: bool) -> Vec<String> {
                 out.push(k.clone());
             }
         }
-        // 子表里的键：只查 engines 那一张（别的键下面不该再有表）
-        if let Some(toml::Value::Array(rows)) = t.get("engines") {
+        // 子表里的键：查 channels 这张（别的键下面不该再有表）
+        for (table, rows) in [("channels", t.get("channels"))] {
+            let Some(toml::Value::Array(rows)) = rows else {
+                continue;
+            };
             for (i, row) in rows.iter().enumerate() {
-                if let toml::Value::Table(row) = row {
-                    for k in row.keys() {
-                        if !ENGINE_KEYS.contains(&k.as_str()) {
-                            // 带上第几路：多引擎配置里「哪一路写错了」比「写了个不认识的键」有用
-                            out.push(format!("engines[{i}].{k}"));
-                        }
+                let toml::Value::Table(row) = row else {
+                    continue;
+                };
+                for k in row.keys() {
+                    if !ENGINE_KEYS.contains(&k.as_str()) {
+                        // 带上第几路：多路配置里「哪一路写错了」比「写了个不认识的键」有用
+                        out.push(format!("{table}[{i}].{k}"));
                     }
                 }
             }
@@ -1228,19 +1428,38 @@ fn config_access_error(path: &str, e: &std::io::Error) -> anyhow::Error {
     )
 }
 
-/// `[engines]`（单表）和 `[[engines]]`（表数组）在 TOML 里是**两个类型**：写成一个方括号时
+/// `[channels]`（单表）和 `[[channels]]`（表数组）在 TOML 里是**两个类型**：写成一个方括号时
 /// serde 只会说「invalid type: map, expected a sequence」，这句话本身不告诉人该改哪儿。
-/// 只在真写了 `[engines]` 时补那一句——别的类型错误不该跟着乱指引擎。
-fn engines_shape_hint(text: &str) -> &'static str {
+/// 只在真写了 `[channels]` 时补那一句——别的类型错误不该跟着乱指渠道。
+fn channels_shape_hint(text: &str) -> &'static str {
     let single_table = text.lines().any(|l| {
         let t = l.trim_start();
-        t.starts_with("[engines]") || t.starts_with("[engines.")
+        t.starts_with("[channels]") || t.starts_with("[channels.")
     });
     if single_table {
-        "\n  提示：引擎列表写成表数组 [[engines]]（一段两个方括号）。\n  \
-         单个 [engines] 表只能装一路，且它不是列表——桩在解析这一步就停，不会退回老键。"
+        "\n  提示：渠道列表写成表数组 [[channels]]（一段两个方括号）。\n  \
+         单个 [channels] 表只能装一路，且它不是列表——桩在解析这一步就停，不会退回老键。"
     } else {
         ""
+    }
+}
+
+/// `[[engines]]` 这个段名**已经删掉**（它表达的正是现在 `[[channels]]` 表达的东西，只是当年
+/// 还以为每段各自带身份）。写了它就直接停，并把改名方法写清楚：字段一模一样，顶层那枚
+/// `link_secret` 一行都不用动 —— 中心的档案、历史结算、逐模型供应选择都不变。
+/// 这里不能"兼容收下"：一旦收下，同一份文件里 `[[engines]]` 与 `[[channels]]` 谁生效就没答案了。
+fn retired_engines_sections(text: &str, is_toml: bool) -> bool {
+    if is_toml {
+        text.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("[[engines]]") || t.starts_with("[engines]") || t.starts_with("[engines.")
+        }) || text
+            .lines()
+            .any(|l| l.trim_start().starts_with("engines") && l.contains('='))
+    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        v.get("engines").is_some()
+    } else {
+        false
     }
 }
 
@@ -1277,17 +1496,42 @@ impl Config {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
             // 两种格式都支持：.toml（生产，人手写）与 .json（harness，程序生成）
             let is_toml = path.ends_with(".toml") || !text.trim_start().starts_with('{');
+            if retired_engines_sections(&text, is_toml) {
+                return Err(anyhow!(
+                    "{path} 里写了 [[engines]] —— 这个段名已经删掉了，现在的名字是 [[channels]]。\n  \
+                     改法：把那几段整段改名成 [[channels]]，字段一模一样，一路都不用删；\n  \
+                     改名前后 link_secret 不变、台账主文件不变、中心那条节点档案不变\n  \
+                     （身份仍只有顶层那一枚 link_secret，中心那边 = 一条节点档案挂多条渠道记录）。\n  \
+                     只有一路上游且不想动配置，就把那几段删掉、\n  \
+                     用顶层 engine / engine_base / api_key（等价于一段不带标签的渠道）。"
+                ));
+            }
             for k in unknown_keys(&text, is_toml) {
                 eprintln!(
                     "[stubd] 警告：{path} 里的键 `{k}` 不被识别，已忽略（拼写？可用键见随包 config.example.toml）"
                 );
+            }
+            let misplaced = identity_keys_in_sections(&text, is_toml);
+            if !misplaced.is_empty() {
+                return Err(anyhow!(
+                    "渠道不带身份：{} 写在引擎/渠道段里了。\n  \
+                     link_secret 认的是**桩**（这台机器 / 这条隧道），一台桩一份；\n  \
+                     渠道是这条节点档案下面的一路上游，靠帧上的渠道标签对上号。\n  \
+                     要两条中心档案就起**两个桩进程**（两份 config、两个数据目录），\n  \
+                     把 {} 这一行删掉、留在节点级。",
+                    misplaced.join(", "),
+                    misplaced
+                        .first()
+                        .map(|s| s.split('.').next().unwrap_or("?").to_string())
+                        .unwrap_or_default()
+                ));
             }
             file = if is_toml {
                 toml::from_str::<FileConfig>(&text).map_err(|e| {
                     anyhow!(
                         "解析配置文件 {path} 失败: {}{}",
                         e,
-                        engines_shape_hint(&text)
+                        channels_shape_hint(&text)
                     )
                 })?
             } else {
@@ -1456,10 +1700,16 @@ impl Config {
             .unwrap_or_default(),
         );
 
-        // ---- 引擎列表（[[engines]]）------------------------------------------------
-        // 空列表 = 单引擎老路径，行为与 0.1.9 一致。老键与列表并存**不报错**（能跑就让它跑）：
-        // 老键合成一路排在最前。排最前不是随便选的 —— hello 帧顶层的 engine/engine_base 取的是
-        // 第一项，老中心看到的渠道类型因此不会因为「多加了列表」而变。
+        // ---- 渠道列表（[[channels]]）------------------------------------------------
+        // 顶层老键（engine / engine_base / api_key）合成一段排在最前 = **主渠道**：线上绝大多数
+        // 机器只有这一路，上报不带渠道标签，行为与升级前一字不差。排最前不是随便选的 ——
+        // hello 帧顶层的 engine/engine_base 取的是第一项，中心看到的渠道类型因此不会因为
+        // 「多写了几段渠道」而变。
+        // `[[engines]]` 这个旧名**已经删掉**：写到它就直接停（那条专门的报错在 unknown-key 检查里）。
+        let chan_rows: Vec<ChannelFile> = std::mem::take(&mut file.channels);
+        let rows_from_channels = !chan_rows.is_empty();
+        // 展示名提示与 engine_files **同序**：base 不合法那一段在下面会被丢掉，两边必须一起丢。
+        let mut chan_hints: Vec<ChanHint> = Vec::new();
         let mut engine_files: Vec<(EngineFile, &'static str)> = Vec::new();
         // 「写过老键」要看得比「CLI 传过没有」细：只填了 link_secret 的配置既没老键也没列表，
         // 这时合成一路空 base 的引擎只会先白警告一句「base="" 不是合法 URL」，再报那条真正
@@ -1472,19 +1722,20 @@ impl Config {
         let legacy_kind = pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine);
         // base 与 kind 才算「配了一路引擎」；只写了 api_key 而没有 base，那把密钥没有去处
         let legacy_present = legacy_base.is_some() || legacy_kind.is_some();
-        if !api_key_raw.trim().is_empty() && !legacy_present && !file.engines.is_empty() {
+        if !api_key_raw.trim().is_empty() && !legacy_present && rows_from_channels {
             eprintln!(
-                "[stubd] 警告：配了节点级 api_key，但没有 engine_base，只有 [[engines]] —— 引擎级密钥**不继承**节点级那把（会把本机 key 发给第三方），这一行不起作用。要给哪一路就在那一路里写 api_key / api_key_env。"
+                "[stubd] 警告：配了节点级 api_key，但没有 engine_base，只有 [[channels]] —— 引擎级密钥**不继承**节点级那把（会把本机 key 发给第三方），这一行不起作用。要给哪一路就在那一路里写 api_key / api_key_env。"
             );
         }
         // 合成条件只看「老键真写了值」，不看有没有列表：只有老键 = 今天；老键 + 列表 =
         // 老键那一路排最前（并存另有一条警告）。两边都没写值的空配置**不合成**，
         // 免得先白警告一句 base="" 再报那条真正该看懂的致命错。
         if legacy_present {
-            if !file.engines.is_empty() {
+            if rows_from_channels {
                 eprintln!(
-                    "[stubd] 警告：engine/engine_base 与 [[engines]] 并存 —— 老键合成一路（id=default）排在最前，\n  \
-                     其余按列表顺序。只想走列表就把老键那两行删掉；两边都留着多半是忘了删。"
+                    "[stubd] 警告：engine/engine_base 与 [[channels]] 并存 —— 老键合成一路（id=default）排在最前，\n  \
+                     并**不带渠道标签**；其余各段按声明顺序、各自带标签。只想走列表就把老键那两行删掉，\n  \
+                     否则老键那一路永远是「不带标签的单」被派到的那一路。"
                 );
             }
             engine_files.push((
@@ -1498,13 +1749,19 @@ impl Config {
                 },
                 api_key_source,
             ));
+            // 老键合成出来的这一行就是**主渠道**：身份沿用顶层那枚 link_secret、名字沿用顶层
+            // name。老配置一个字不改也照跑，中心看到的还是同一条档案、同一批历史结算。
+            chan_hints.push(ChanHint::default());
         }
-        for ef in file.engines.into_iter() {
+        for cf in chan_rows.into_iter() {
+            let ef = cf.engine;
             // 这一路的密钥来源先记个标签：写死在文件里、指向环境变量、还是没有。
             // 注意**不看节点级 api_key**（下面 normalize 那一步同理），否则本机 llama-server 的
             // --api-key 会被当 Bearer 发给列表里那些第三方 host。
             let key_source = if ef.api_key.as_deref().is_some() {
-                "config file [[engines]]"
+                // 标签按**写法**报：写的是 [[channels]] 就说 [[channels]]。排查时
+                // 「这一路的 key 从哪一段来的」必须对得上文件里真正写的那一段。
+                "config file [[channels]]"
             } else if ef.api_key_env.as_deref().is_some() {
                 // 变量到底设没设上，要到解析密钥那一步才知道；这里先记下写法
                 "api_key_env"
@@ -1512,9 +1769,13 @@ impl Config {
                 "unset"
             };
             engine_files.push((ef, key_source));
+            chan_hints.push(ChanHint { name: cf.name });
         }
 
         let mut engines: Vec<EngineSpec> = Vec::new();
+        // 与 engines 同序的身份提示：base 不合法那一段在下面 continue 掉了，它的身份提示
+        // 也必须跟着掉 —— 否则第二段的密钥会配到第一段引擎上。
+        let mut kept_hints: Vec<ChanHint> = Vec::new();
         let mut used_ids: Vec<String> = Vec::new();
         for (idx, (ef, key_source)) in engine_files.iter().enumerate() {
             let base = ef.base.clone().unwrap_or_default().trim().to_string();
@@ -1604,6 +1865,7 @@ impl Config {
                 model_alias: alias_pairs(&ef.model_alias),
                 from_legacy_keys: ef.id.as_deref() == Some("default") && idx == 0,
             });
+            kept_hints.push(chan_hints.get(idx).cloned().unwrap_or_default());
         }
         // 同一个 base 写多段是**合法**的：一台网关挂两把 key、或两套不同的名单。只提醒一句，
         // 免得看日志的人以为重复 = 配错了；真正会受影响的是对外撞名时谁赢（按声明顺序）。
@@ -1629,21 +1891,30 @@ impl Config {
         }
         // 「一个能用的引擎都没有」是四种致命错误之一。但 --print-* 是诊断开关，
         // 配置写坏时恰恰要靠它看清哪里坏了，所以那两种模式下只警告、不拦。
-        let diagnostics = cli.print_paths || cli.print_engines || cli.print_dir;
+        let diagnostics = cli.print_paths || cli.print_channels || cli.print_dir;
         if engines.is_empty() && !diagnostics {
             return Err(anyhow!(
-                "一个能用的引擎都没有：engine_base 或 [[engines]] 至少要有一路写得能用（http/https + 主机名）。\n  \
-                 上面每一条被忽略的引擎都单独点过名，照那条改就行。"
+                "一个能用的渠道都没有：engine_base 或 [[channels]] 至少要有一路写得能用\n  \
+                 （http/https + 主机名）。上面每一条被忽略的渠道都单独点过名，照那条改就行。"
             ));
         }
-        // 诊断模式（--print-engines）自己会把每一路摊开，那句比这条详细，不重复念
+        // 诊断模式（--print-channels）自己会把每一路摊开，那句比这条详细，不重复念
         if engines.len() > 1 && !diagnostics {
+            let ids: Vec<&str> = engines.iter().map(|e| e.id.as_str()).collect();
             eprintln!(
-                "[stubd] 提示：配了 {} 路引擎，这一版只会用排在最前那一路（{}）；按模型分派到各路是下一版的事。",
+                "[stubd] 提示：配了 {} 路渠道（{}）。每一路各自接进隧道、各自一本台账、各自一套名单；\n  \
+                 上报按路带 channel 标签，卫星把这一单的渠道原样送回请求帧，桩按标签挑引擎。\n  \
+                 身份仍只有本桩那一枚 link_secret：中心那边是一条节点档案挂多条渠道记录。",
                 engines.len(),
-                engines[0].id
+                ids.join(", ")
             );
         }
+        // 渠道身份：一段一路。主渠道沿用顶层那枚（改名升级不换身份，中心档案与历史账不动）。
+        // 顶层 name = 主渠道在中心那条档案的名字。原先在字面量里现取，这里提前取一次：
+        // 其余渠道没写 name 时要拿它拼 `<name>#<id>`，中心自动渠道名 = 前缀 + 这个名字。
+        let node_name =
+            pick(cli.name.as_deref(), "STUB_NAME", file.name.clone()).unwrap_or_default();
+        let channels = build_channels(&engines, &kept_hints, &node_name);
         // hello / capacity 帧里的 max_concurrency、cold_start_ms、sla_ttft_ms 必须等于**真正执行的那道闸**：
         // 中心按帧里的数字排队，桩按自己的闸放行，两边不一致时多塞进来的请求只会变成 429 重试。
         // 这一版只把排在最前那一路接进隧道，所以帧里报的就是那一路的实际值
@@ -1926,11 +2197,12 @@ impl Config {
             // 没名字的档案在新中心按 node_id 显示；已登记的档案之后补一次 --name 就会被补上
             // （中心只给「还没有名字」的档案补名，不改已有名字），不用重装、不换 link_secret。
             // （以前默认 local-gpu，会让中心里一排机器都叫 local-gpu，分不清是谁的哪台）。
-            name: pick(cli.name.as_deref(), "STUB_NAME", file.name).unwrap_or_default(),
+            name: node_name,
             engine: legacy.kind,
             api_key: legacy.api_key,
             api_key_source: legacy.api_key_source,
-            engines,
+            channels,
+            labeled: rows_from_channels,
             // 老键三个值 = 排在最前那一路（没配列表时它就是唯一那一路），
             // 所以 hello 帧与所有读 cfg.engine_base 的老代码一行都不用改。
             engine_base: legacy.base,
@@ -1999,8 +2271,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::{
-        base_dirs_from, merge_aliases, parse_alias_list, replace_link_secret_text, Config,
-        EngineSpec,
+        base_dirs_from, channel_ledger_path, identity_keys_in_sections, merge_aliases,
+        parse_alias_list, replace_link_secret_text, Config, EngineSpec,
     };
     use std::collections::HashMap;
 
@@ -2246,19 +2518,19 @@ mod tests {
         let fc: super::FileConfig = toml::from_str(
             r#"
             engine_base = "http://127.0.0.1:8080/v1"
-            [[engines]]
+            [[channels]]
             id = "local"
             base = "http://127.0.0.1:8080/v1"
-            [[engines]]
+            [[channels]]
             id = "vendor"
             base = "https://api.vendor.example/v1"
             "#,
         )
-        .expect("[[engines]] 表数组必须能解析");
-        assert_eq!(fc.engines.len(), 2);
-        assert_eq!(fc.engines[0].id.as_deref(), Some("local"));
+        .expect("[[channels]] 表数组必须能解析");
+        assert_eq!(fc.channels.len(), 2);
+        assert_eq!(fc.channels[0].engine.id.as_deref(), Some("local"));
         assert_eq!(
-            fc.engines[1].base.as_deref(),
+            fc.channels[1].engine.base.as_deref(),
             Some("https://api.vendor.example/v1"),
             "https 引擎是接第三方 API 的硬前缀，解析层不能把它挑掉"
         );
@@ -2269,18 +2541,18 @@ mod tests {
     fn same_base_twice_with_two_keys_is_legal() {
         let fc: super::FileConfig = toml::from_str(
             r#"
-            [[engines]]
+            [[channels]]
             id = "team-a"
             base = "https://api.vendor.example/v1"
             api_key = "sk-a"
-            [[engines]]
+            [[channels]]
             id = "team-b"
             base = "https://api.vendor.example/v1"
             api_key = "sk-b"
             "#,
         )
         .expect("重复 base 必须能解析");
-        assert_eq!(fc.engines.len(), 2);
+        assert_eq!(fc.channels.len(), 2);
     }
 
     /// 引擎级密钥**不继承**节点级 api_key：节点级那把多半是本地 llama-server 的 --api-key，
@@ -2290,14 +2562,14 @@ mod tests {
         let fc: super::FileConfig = toml::from_str(
             r#"
             api_key = "sk-local-llama"
-            [[engines]]
+            [[channels]]
             id = "vendor"
             base = "https://api.vendor.example/v1"
             "#,
         )
         .expect("解析");
         assert!(
-            fc.engines[0].api_key.is_none(),
+            fc.channels[0].engine.api_key.is_none(),
             "列表里没写密钥就必须是 None"
         );
     }
@@ -2307,15 +2579,18 @@ mod tests {
     fn api_key_env_is_a_name_not_a_value() {
         let fc: super::FileConfig = toml::from_str(
             r#"
-            [[engines]]
+            [[channels]]
             id = "vendor"
             base = "https://api.vendor.example/v1"
             api_key_env = "VENDOR_KEY"
             "#,
         )
         .expect("api_key_env 必须能解析");
-        assert_eq!(fc.engines[0].api_key_env.as_deref(), Some("VENDOR_KEY"));
-        assert!(fc.engines[0].api_key.is_none());
+        assert_eq!(
+            fc.channels[0].engine.api_key_env.as_deref(),
+            Some("VENDOR_KEY")
+        );
+        assert!(fc.channels[0].engine.api_key.is_none());
     }
 
     /// 示例配置是用户照着抄的那份：表数组形态、https 一路、api_key_env 都要在里面，
@@ -2326,14 +2601,14 @@ mod tests {
         let text = std::fs::read_to_string(path).expect("示例配置必须随仓库存在");
         let fc: super::FileConfig = toml::from_str(&text).expect("示例配置必须能解析");
         assert!(
-            fc.engines.is_empty(),
-            "示例默认仍走老键单引擎：[[engines]] 只做注释里的样子，免得新手一上来就配两套"
+            fc.channels.is_empty(),
+            "示例默认仍走老键单引擎：[[channels]] 只做注释里的样子，免得新手一上来就配两套"
         );
-        let commented = text.contains("[[engines]]") && text.contains("https://");
-        assert!(commented, "示例里要能看到 [[engines]] 与 https 引擎的写法");
+        let commented = text.contains("[[channels]]") && text.contains("https://");
+        assert!(commented, "示例里要能看到 [[channels]] 与 https 引擎的写法");
     }
 
-    // ================= 引擎列表（[[engines]]）=================
+    // ================= 引擎列表（[[channels]]）=================
     // 这一组测试钉的是设计里那几条「不照做就会出错」的规则：声明顺序 = 撞名裁决顺序、
     // 引擎级密钥不继承节点级、坏一路只丢一路、硬件标注只给第一路。
 
@@ -2369,7 +2644,7 @@ mod tests {
             "order",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  kind = \"openai\"
                  base = \"https://api.vendor.example/v1\"
@@ -2378,7 +2653,7 @@ mod tests {
                  max_concurrency = 1
                  prefix = \"vendor\"
                  model_allow = \"gpt-4o-mini, gpt-4o \"
-                 [[engines]]
+                 [[channels]]
                  id = \"local\"
                  base = \"http://127.0.0.1:8080/v1\"
                  device = \"GTX 1080 8GB\"
@@ -2387,23 +2662,32 @@ mod tests {
             &[],
         )
         .expect("两路引擎应能解析");
-        assert_eq!(cfg.engines.len(), 2);
+        assert_eq!(cfg.channels.len(), 2);
         // 顺序就是文件里的声明顺序，不是「谁先应答」
-        assert_eq!(cfg.engines[0].id, "vendor");
-        assert_eq!(cfg.engines[1].id, "local");
-        assert_eq!(cfg.engines[0].kind, "openai");
-        assert_eq!(cfg.engines[0].api_key, "sk-vendor");
-        assert_eq!(cfg.engines[0].api_key_source, "config file [[engines]]");
+        assert_eq!(cfg.channels[0].engine.id, "vendor");
+        assert_eq!(cfg.channels[1].engine.id, "local");
+        assert_eq!(cfg.channels[0].engine.kind, "openai");
+        assert_eq!(cfg.channels[0].engine.api_key, "sk-vendor");
         assert_eq!(
-            cfg.engines[0].timeout_ms, 30000,
+            cfg.channels[0].engine.api_key_source,
+            "config file [[channels]]"
+        );
+        assert_eq!(
+            cfg.channels[0].engine.timeout_ms, 30000,
             "引擎级 timeout 覆盖节点级"
         );
-        assert_eq!(cfg.engines[0].max_concurrency, 1, "这一路自己的闸");
-        assert_eq!(cfg.engines[0].prefix, "vendor/", "prefix 自动补尾斜杠");
-        assert_eq!(cfg.engines[0].model_allow, vec!["gpt-4o-mini", "gpt-4o"]);
+        assert_eq!(cfg.channels[0].engine.max_concurrency, 1, "这一路自己的闸");
+        assert_eq!(
+            cfg.channels[0].engine.prefix, "vendor/",
+            "prefix 自动补尾斜杠"
+        );
+        assert_eq!(
+            cfg.channels[0].engine.model_allow,
+            vec!["gpt-4o-mini", "gpt-4o"]
+        );
         // 没写标量的那一路用内置缺省（90s）；而 cfg 上那两个标量跟着「真正执行的那一路」走，
         // 因为 hello/capacity 帧得说出实际生效的闸（见 node_level_scalars_follow_the_engine_in_use）
-        assert_eq!(cfg.engines[1].timeout_ms, 90_000);
+        assert_eq!(cfg.channels[1].engine.timeout_ms, 90_000);
         assert_eq!(
             cfg.engine_timeout_ms, 30_000,
             "帧里的超时 = 正在执行那一路的超时"
@@ -2413,7 +2697,7 @@ mod tests {
             "帧里的并发上限 = 正在执行那一路的闸"
         );
         // describe() 给人看，永远不带密钥值：这行会被贴进工单
-        let d = cfg.engines[0].describe();
+        let d = cfg.channels[0].engine.describe();
         assert!(d.contains("key=set") && !d.contains("sk-vendor"), "{d}");
     }
 
@@ -2427,19 +2711,19 @@ mod tests {
                 "{SECRET}
                  device = \"GTX 1080 8GB\"
                  vram_mb = 8192
-                 [[engines]]
+                 [[channels]]
                  id = \"a\"
                  base = \"http://127.0.0.1:8080/v1\"
-                 [[engines]]
+                 [[channels]]
                  id = \"b\"
                  base = \"https://api.vendor.example/v1\""
             ),
             &[],
         )
         .expect("解析");
-        assert_eq!(cfg.engines[0].vram_mb, 8192);
-        assert_eq!(cfg.engines[1].vram_mb, 0, "第二路不该带上本机显存");
-        assert!(cfg.engines[1].device.is_empty());
+        assert_eq!(cfg.channels[0].engine.vram_mb, 8192);
+        assert_eq!(cfg.channels[1].engine.vram_mb, 0, "第二路不该带上本机显存");
+        assert!(cfg.channels[1].engine.device.is_empty());
     }
 
     /// 引擎级密钥不继承节点级那把 —— 节点级的多半是本地 llama-server 的 --api-key，
@@ -2452,7 +2736,7 @@ mod tests {
                 "{SECRET}
                  api_key = \"sk-local-llama\"
                  engine_base = \"http://127.0.0.1:8080/v1\"
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  base = \"https://api.vendor.example/v1\""
             ),
@@ -2460,13 +2744,14 @@ mod tests {
         )
         .expect("解析");
         // 老键合成一路排在最前，带着节点级那把
-        assert_eq!(cfg.engines[0].id, "default");
-        assert!(cfg.engines[0].from_legacy_keys);
-        assert_eq!(cfg.engines[0].api_key, "sk-local-llama");
+        assert_eq!(cfg.channels[0].engine.id, "default");
+        assert!(cfg.channels[0].engine.from_legacy_keys);
+        assert_eq!(cfg.channels[0].engine.api_key, "sk-local-llama");
         // 列表里那一路没写密钥 = 没有密钥，不是「跟着节点级走」
         let vendor = cfg
-            .engines
+            .channels
             .iter()
+            .map(|c| &c.engine)
             .find(|e| e.id == "vendor")
             .expect("vendor 在");
         assert_eq!(vendor.api_key, "", "引擎级 api_key 不得继承节点级");
@@ -2483,7 +2768,7 @@ mod tests {
             "envkey",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  base = \"https://api.vendor.example/v1\"
                  api_key_env = \"{var}\""
@@ -2491,8 +2776,8 @@ mod tests {
             &[],
         )
         .expect("解析");
-        assert_eq!(cfg.engines[0].api_key, "sk-from-env");
-        assert_eq!(cfg.engines[0].api_key_source, "api_key_env");
+        assert_eq!(cfg.channels[0].engine.api_key, "sk-from-env");
+        assert_eq!(cfg.channels[0].engine.api_key_source, "api_key_env");
         std::env::remove_var(var);
 
         // 变量没设上时这一路不带密钥，但**不能**退回去用节点级那把
@@ -2501,7 +2786,7 @@ mod tests {
             &format!(
                 "{SECRET}
                  api_key = \"sk-local-llama\"
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  base = \"https://api.vendor.example/v1\"
                  api_key_env = \"{var}\""
@@ -2510,8 +2795,9 @@ mod tests {
         )
         .expect("解析");
         let vendor = cfg2
-            .engines
+            .channels
             .iter()
+            .map(|c| &c.engine)
             .find(|e| e.id == "vendor")
             .expect("vendor 在");
         assert_eq!(vendor.api_key, "");
@@ -2527,7 +2813,7 @@ mod tests {
             "describe-env",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  base = \"https://api.vendor.example/v1\"
                  api_key_env = \"{var}\""
@@ -2536,7 +2822,7 @@ mod tests {
         )
         .expect("解析");
         std::env::remove_var(var);
-        let d = cfg.engines[0].describe();
+        let d = cfg.channels[0].engine.describe();
         assert!(d.contains(&format!("set(env={var})")), "得点名变量：{d}");
         assert!(!d.contains("sk-must-not-be-printed"), "密钥漏进输出了：{d}");
     }
@@ -2553,25 +2839,221 @@ mod tests {
                  max_concurrency = 4
                  engine_timeout_ms = 90000
                  device = \"GTX 1080 8GB\"
-                 [[engines]]
+                 [[channels]]
                  id = \"vendor\"
                  base = \"https://api.vendor.example/v1\"
                  max_concurrency = 1
                  timeout_ms = 180000
                  device = \"租的 API\"
-                 [[engines]]
+                 [[channels]]
                  id = \"local\"
                  base = \"http://127.0.0.1:8080/v1\""
             ),
             &[],
         )
         .expect("解析");
-        assert_eq!(cfg.engines[0].id, "vendor");
+        assert_eq!(cfg.channels[0].engine.id, "vendor");
         assert_eq!(cfg.max_concurrency, 1, "帧里的并发上限得等于真正执行的闸");
         assert_eq!(cfg.engine_timeout_ms, 180000);
         assert_eq!(cfg.device, "租的 API");
     }
 
+    // ================= 渠道（[[channels]]：一段 = 一路引擎 = 一份身份）=================
+    // 这一组钉的是「改名升级不换身份」和「两段绝不共用一枚身份」——两条都直接决定
+    // 中心那侧看到的是一条档案还是几条档案、账接不接得上。
+
+    fn dir_of(path: &str) -> std::path::PathBuf {
+        std::path::Path::new(path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default()
+    }
+
+    /// 与 `resolve_toml` 同逻辑，但**不删临时目录**：非主渠道没写 link_secret 时会在
+    /// 配置旁边生成一枚身份文件，那些断言要在文件还在的时候做。
+    fn resolve_channels_keep_dir(tag: &str, body: &str) -> (Config, std::path::PathBuf) {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!(
+            "stubd-channels-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let file = dir.join("config.toml");
+        std::fs::write(&file, body).expect("写临时配置");
+        let cli = super::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::Config::resolve(&cli).expect("解析");
+        (cfg, dir)
+    }
+
+    /// `[[engines]]` 这个段名**已删除**（它写的就是 `[[channels]]` 现在写的东西）。撞见它不猜、
+    /// 也不"兼容收下"：一份文件里两种段名并存时，谁生效没有答案。点名 + 给出改名方法。
+    #[test]
+    fn the_retired_engines_section_says_rename_it() {
+        // 写成表数组
+        let err = resolve_toml(
+            "retired-array",
+            &format!(
+                "{SECRET}\n[[engines]]\nbase = \"http://127.0.0.1:8080/v1\"\n[[engines]]\nbase = \"http://127.0.0.1:8081/v1\"\n"
+            ),
+            &[],
+        )
+        .expect_err("[[engines]] 已经删掉，必须拒绝启动而不是兼容收下");
+        let msg = err.to_string();
+        assert!(msg.contains("[[engines]]"), "{msg}");
+        assert!(msg.contains("现在的名字是 [[channels]]"), "{msg}");
+        assert!(msg.contains("原样改成"), "{msg}");
+        assert!(msg.contains("link_secret"), "{msg}");
+        // 写成一个方括号（单表）同样点名，不能掉进 serde 的「invalid type」里
+        let err = resolve_toml(
+            "retired-table",
+            &format!("{SECRET}\n[engines]\nbase = \"http://127.0.0.1:8080/v1\"\n"),
+            &[],
+        )
+        .expect_err("[engines] 单表也必须点名");
+        assert!(
+            err.to_string().contains("现在的名字是 [[channels]]"),
+            "{err}"
+        );
+    }
+
+    /// 单表写法（`[channels]`）的那句提示要精确：serde 只会说「invalid type: map, expected a
+    /// sequence」，不告诉人该改哪儿。
+    #[test]
+    fn a_channels_section_written_as_a_table_says_so() {
+        let err = resolve_toml(
+            "shape",
+            &format!("{SECRET}\n[channels]\nbase = \"http://127.0.0.1:8080/v1\"\n"),
+            &[],
+        )
+        .expect_err("单表写法应该报错");
+        let msg = err.to_string();
+        assert!(msg.contains("表数组 [[channels]]"), "{msg}");
+    }
+
+    /// **一台桩一份身份**：`[[channels]]` 多写一段不会多一个身份。
+    /// `ChannelSpec` 里根本没有 `link_secret` 字段 —— 编译期就断掉「给渠道发密钥」这条路。
+    /// 这一段钉的是改名升级与台账：主渠道沿用顶层 name（中心档案名不变），
+    /// 台账按渠道分文件（append 写，两路追同一文件会交错行）。
+    #[test]
+    fn channels_share_the_stub_identity_and_split_ledgers() {
+        let (cfg, dir) = resolve_channels_keep_dir(
+            "two",
+            &format!(
+                "{SECRET}name = \"box-a\"\n[[channels]]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\"\n[[channels]]\nid = \"vendor\"\nbase = \"https://api.vendor.example/v1\"\n"
+            ),
+        );
+        assert_eq!(cfg.channels.len(), 2);
+        let (a, b) = (&cfg.channels[0], &cfg.channels[1]);
+        assert!(a.primary && !b.primary, "第一段是主渠道");
+        assert_eq!(a.name, "box-a", "主渠道沿用顶层 name（中心档案名不变）");
+        assert_eq!(b.name, "box-a#vendor", "非主段名字可猜出是同机另一路");
+        assert!(cfg.labeled(), "[[channels]] 写的配置带渠道标签");
+        // 台账：主渠道沿用原文件，非主段各自一份
+        let base = cfg.ledger_path.clone();
+        assert_eq!(cfg.ledger_path_for(a), base, "主渠道台账不换文件");
+        let other = cfg.ledger_path_for(b);
+        assert_ne!(other, base);
+        assert!(other.contains("vendor"), "{other}");
+        // 一台桩只有一枚身份：不生成 channels/ 目录，也不该多出一枚密钥
+        assert!(
+            !dir_of(cfg.config_path.as_str()).join("channels").exists(),
+            "渠道不带身份，不该生成身份文件"
+        );
+        assert_ne!(
+            channel_ledger_path(&base, "vendor", false),
+            base,
+            "非主渠道必然分文件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 在 `[[channels]]` 里写 `link_secret` = 把一台桩当两台用。中心按 link_secret 认**桩**
+    /// （节点档案），渠道只是这条节点下面的一路上游；这一行不会换来第二条档案，只会换来
+    /// 一个「以为有两条」的运维。**直接停**：静默忽略是最坏的处理。
+    #[test]
+    fn link_secret_inside_a_channel_section_is_fatal() {
+        for key in ["link_secret", "secret_file"] {
+            let err = resolve_toml(
+                "identity-in-channel",
+                &format!(
+                    "{SECRET}name = \"box-a\"\n[[channels]]\nid = \"a\"\nbase = \"http://127.0.0.1:8080/v1\"\n[[channels]]\nid = \"b\"\nbase = \"http://127.0.0.1:8081/v1\"\n{key} = \"0123456789abcdef0123\"\n"
+                ),
+                &[],
+            )
+            .expect_err("渠道段里写身份应该拒绝启动");
+            let msg = err.to_string();
+            assert!(msg.contains("渠道不带身份"), "{key}: {msg}");
+            assert!(msg.contains(key), "{key}: {msg}");
+            assert!(msg.contains("两个桩进程"), "{key}: {msg}");
+        }
+    }
+
+    /// 声明顺序 = 撞名裁决顺序，且每一路都是这个桩的一条渠道（身份仍是顶层那枚）。
+    #[test]
+    fn channel_rows_keep_declaration_order_and_one_identity() {
+        let (cfg, dir) = resolve_channels_keep_dir(
+            "legacy",
+            &format!(
+                "{SECRET}name = \"box-a\"\n[[channels]]\nid = \"vendor\"\nbase = \"https://api.vendor.example/v1\"\n[[channels]]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\"\n"
+            ),
+        );
+        assert_eq!(cfg.channels.len(), 2);
+        assert_eq!(
+            cfg.channels[0].id, "vendor",
+            "声明顺序 = 主渠道优先 = 撞名裁决顺序"
+        );
+        assert!(cfg.channels[0].primary && !cfg.channels[1].primary);
+        assert_eq!(
+            cfg.channels[1].name, "box-a#local",
+            "名字只是日志用，身份仍是同一枚"
+        );
+        assert!(cfg.labeled(), "[[channels]] 写的配置带渠道标签");
+        assert_ne!(
+            cfg.ledger_path_for(&cfg.channels[1]),
+            cfg.ledger_path.clone(),
+            "非主渠道的台账必然另起一份"
+        );
+        // 老配置升级后**不能**在配置旁边凭空多出一个身份文件：那等于替 provider 建了一台
+        // 他从没要求过的节点。
+        assert!(
+            !dir_of(cfg.config_path.as_str()).join("channels").exists(),
+            "旧写法不该生成 channels/ 目录"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 身份字段写在 `[[channels]]` 里会被 serde 静默丢掉 —— 「以为单独建档，其实没有」。
+    /// `[[channels]]` 段里写身份同样致命。中心按 link_secret 认桩，
+    /// 写在这里换不来「这一路单独建档」，只会多出一个以为有两路的运维。
+    #[test]
+    fn identity_keys_in_sections_are_fatal() {
+        let text = format!(
+            "{SECRET}[[channels]]\nbase = \"http://127.0.0.1:8080/v1\"\nlink_secret = \"0123456789abcdef0123\"\n"
+        );
+        let hit = identity_keys_in_sections(&text, true)
+            .into_iter()
+            .find(|k| k.starts_with("channels[0].link_secret"))
+            .expect("该点名 channels 段里的身份字段");
+        assert!(hit.contains("link_secret"), "{hit}");
+        let err = resolve_toml("identity-in-section", &text, &[])
+            .expect_err("渠道段里写身份应该拒绝启动");
+        let msg = err.to_string();
+        assert!(msg.contains("渠道不带身份"), "{msg}");
+        assert!(msg.contains("两个桩进程"), "{msg}");
+    }
+
+    /// 节点级 link_secret 是合法写法，不能被上面那条误伤。
+    #[test]
+    fn node_level_identity_is_not_flagged() {
+        let text = format!("{SECRET}[[channels]]\nbase = \"http://127.0.0.1:8080/v1\"\n");
+        assert!(identity_keys_in_sections(&text, true).is_empty());
+    }
     /// 「一个能用的引擎都没有」是致命错误；但 --print-engines 是诊断开关，
     /// 配置写坏时恰恰要靠它看清坏在哪，所以那种模式下放行。
     #[test]
@@ -2579,11 +3061,11 @@ mod tests {
         let body = format!("{SECRET}");
         let err = resolve_toml("none", &body, &[]).expect_err("没有引擎就该拒绝启动");
         let msg = err.to_string();
-        assert!(msg.contains("一个能用的引擎都没有"), "{msg}");
+        assert!(msg.contains("一个能用的渠道都没有"), "{msg}");
         assert!(msg.contains("engine_base"), "{msg}");
         let cfg = resolve_toml("none-diag", &body, &["--print-engines"])
             .expect("--print-engines 必须能在坏配置上跑");
-        assert!(cfg.engines.is_empty());
+        assert!(cfg.channels.is_empty());
     }
 
     /// 一路写坏不该拖死整台桩：坏的那一路点名丢弃，其余照跑（多路里塞了个手抖的 URL 很常见）。
@@ -2593,20 +3075,20 @@ mod tests {
             "bad",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  id = \"typo\"
                  base = \"not-a-url\"
-                 [[engines]]
+                 [[channels]]
                  id = \"ftp\"
                  base = \"ftp://127.0.0.1:21\"
-                 [[engines]]
+                 [[channels]]
                  id = \"good\"
                  base = \"http://127.0.0.1:8080/v1\""
             ),
             &[],
         )
         .expect("至少留一路可用的");
-        let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
+        let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["good"], "两路非法的都应被丢掉，且各自点过名");
     }
 
@@ -2618,19 +3100,19 @@ mod tests {
             "ids",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  id = \"My Local GPU!\"
                  base = \"http://127.0.0.1:8080/v1\"
-                 [[engines]]
+                 [[channels]]
                  id = \"My Local GPU!\"
                  base = \"http://127.0.0.1:8081/v1\"
-                 [[engines]]
+                 [[channels]]
                  base = \"http://127.0.0.1:8082/v1\""
             ),
             &[],
         )
         .expect("解析");
-        let ids: Vec<&str> = cfg.engines.iter().map(|e| e.id.as_str()).collect();
+        let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["my-local-gpu", "my-local-gpu-2", "e3"], "{ids:?}");
     }
 
@@ -2643,7 +3125,7 @@ mod tests {
             "alias_table",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  base = \"http://127.0.0.1:8080/v1\"
                  model_alias = {{ \"gpt-4o-mini\" = \"vendor-4o-mini\", \"llama3:8b\" = \"l3\" }}"
             ),
@@ -2651,7 +3133,7 @@ mod tests {
         )
         .expect("表形状的别名应能解析");
         assert_eq!(
-            via_table.engines[0].model_alias,
+            via_table.channels[0].engine.model_alias,
             vec![
                 ("gpt-4o-mini".to_string(), "vendor-4o-mini".to_string()),
                 ("llama3:8b".to_string(), "l3".to_string())
@@ -2661,7 +3143,7 @@ mod tests {
             "alias_str",
             &format!(
                 "{SECRET}
-                 [[engines]]
+                 [[channels]]
                  base = \"http://127.0.0.1:8080/v1\"
                  model_alias = \"gpt-4o-mini=vendor-4o-mini, llama3:8b=l3\""
             ),
@@ -2669,8 +3151,8 @@ mod tests {
         )
         .expect("字符串形状的别名应能解析");
         assert_eq!(
-            via_string.engines[0].model_alias,
-            via_table.engines[0].model_alias
+            via_string.channels[0].engine.model_alias,
+            via_table.channels[0].engine.model_alias
         );
 
         // 引擎级别名压过节点级同名条目（两种形状一样）
@@ -2679,7 +3161,7 @@ mod tests {
             &format!(
                 "{SECRET}
                  model_alias = \"gpt-4o-mini=cheap-node-level\"
-                 [[engines]]
+                 [[channels]]
                  base = \"http://127.0.0.1:8080/v1\"
                  model_alias = {{ \"gpt-4o-mini\" = \"vendor-4o-mini\" }}"
             ),
@@ -2709,33 +3191,26 @@ mod tests {
         );
     }
 
-    /// `[[engines]]` 是认识的键，不能被拼写检查念成拼错（否则每次启动都白警告一句）。
+    /// `[[channels]]` 是认识的键，不能被拼写检查念成拼错（否则每次启动都白警告一句）。
     /// `[engines]`（一个方括号）是最常见的手误：TOML 语法本身没毛病，serde 只丢来一句
     /// 「invalid type: map, expected a sequence」，看不出该改成什么。桩得自己补写法。
     #[test]
-    fn single_engine_table_tells_the_array_form() {
-        let err = resolve_toml(
-            "single-table",
-            &format!("{SECRET}\n[engines]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\""),
-            &[],
-        )
-        .expect_err("[engines] 单表不是列表，必须在解析这一步停");
-        let msg = err.to_string();
-        assert!(msg.contains("[[engines]]"), "得把正确写法摆出来：{msg}");
-    }
-
-    #[test]
-    fn engines_table_is_a_known_key() {
-        assert!(super::unknown_keys("[engines]\nbase = \"http://x\"\n", true).is_empty());
+    fn channels_table_is_a_known_key() {
+        assert!(super::unknown_keys("[[channels]]\nbase = \"http://x\"\n", true).is_empty());
         // 子表里的键也查：api_key 多打一个字母，过去是静默失效（密钥没带上、上游 401）
         assert_eq!(
             super::unknown_keys(
-                "[[engines]]\nbase = \"http://x\"\napi_keyn = \"k\"\n[[engines]]\nbase = \"http://y\"\nprefx = \"p/\"\n",
+                "[[channels]]\nbase = \"http://x\"\napi_keyn = \"k\"\n[[channels]]\nbase = \"http://y\"\nprefx = \"p/\"\n",
                 true
             ),
-            vec!["engines[0].api_keyn".to_string(), "engines[1].prefx".to_string()]
+            vec!["channels[0].api_keyn".to_string(), "channels[1].prefx".to_string()]
         );
-        assert!(super::unknown_keys("engines = []\n", true).is_empty());
+        // 旧段名不再被认识：它不会静默生效（真跑起来会撞上那条改名点名的报错），
+        // 拼写检查这边也一并把它列成不认识的键。
+        assert_eq!(
+            super::unknown_keys("[[engines]]\nbase = \"http://x\"\n", true),
+            vec!["engines".to_string()]
+        );
         assert_eq!(
             super::unknown_keys("[enginez]\nbase = \"http://x\"\n", true),
             vec!["enginez".to_string()]

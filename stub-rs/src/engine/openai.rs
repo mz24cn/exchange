@@ -87,6 +87,7 @@ impl OpenAI {
                 };
                 let loaded = state == "loaded" || state == "running";
                 out.push(EngineModel {
+                    channel: String::new(),
                     name: id.clone(),
                     platform_model: id.clone(),
                     // 原生 ID 由 modelname::report_wire_names 在出线上报前填：

@@ -343,7 +343,7 @@ pub fn enroll_body(cfg: &Config, setup_key: &str, models: &[EngineModel]) -> ser
     if !cfg.name.trim().is_empty() {
         body["name"] = serde_json::json!(cfg.name.trim());
     }
-    if let Some(e) = cfg.engines.first() {
+    if let Some(e) = cfg.channels.first().map(|c| &c.engine) {
         if !e.kind.trim().is_empty() && e.kind != "auto" {
             body["engine"] = serde_json::json!(e.kind.trim());
         }
@@ -375,34 +375,54 @@ pub fn enroll_body(cfg: &Config, setup_key: &str, models: &[EngineModel]) -> ser
 /// 不带清单 = 「这次说不了」，中心维持已登记的档案，桩拨通隧道后照常上报。把登记卡在
 /// 一个还没启动的引擎上，换来的是「装不上」，比「暂时看不见」更糟。
 pub async fn claim_models(cfg: &Config) -> Vec<EngineModel> {
-    let Some(e0) = cfg.engines.first() else {
-        return Vec::new();
-    };
-    let disclosure = Disclosure {
-        cold_start_ms: e0.cold_start_ms,
-        sla_ttft_ms: e0.sla_ttft_ms,
-    };
-    let probe = async {
-        let engine = crate::engine_from_spec(e0, disclosure).await;
-        engine.models().await
-    };
-    match tokio::time::timeout(std::time::Duration::from_secs(8), probe).await {
-        Ok(Ok(raw)) => crate::naming(cfg, e0).publish_report(raw).0,
-        Ok(Err(e)) => {
-            eprintln!(
-                "[stubd] 登记时列不到引擎模型（{e}）：这次登记不带清单，中心维持已登记的档案；\n  \
-                 桩拨通隧道后会照常上报，不需要重装。"
-            );
-            Vec::new()
-        }
-        Err(_) => {
-            eprintln!(
-                "[stubd] 登记时列引擎模型超时（8s）：这次登记不带清单，中心维持已登记的档案；\n  \
-                 桩拨通隧道后会照常上报，不需要重装。"
-            );
-            Vec::new()
+    // 每一路渠道各自探一次，条目带上自己的渠道标签（`[[channels]]` 写法才带）。
+    // 中心把这份清单落到**同一条节点档案**下，靠 channel 分到各自渠道。
+    let mut out: Vec<EngineModel> = Vec::new();
+    let mut failed = 0usize;
+    for ch in &cfg.channels {
+        let disclosure = Disclosure {
+            cold_start_ms: ch.engine.cold_start_ms,
+            sla_ttft_ms: ch.engine.sla_ttft_ms,
+        };
+        let probe = async {
+            let engine = crate::engine_from_spec(&ch.engine, disclosure).await;
+            engine.models().await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(8), probe).await {
+            Ok(Ok(raw)) => {
+                let mut ms = crate::naming(cfg, &ch.engine).publish_report(raw).0;
+                if cfg.labeled() {
+                    for m in ms.iter_mut() {
+                        m.channel = ch.id.clone();
+                    }
+                }
+                out.extend(ms);
+            }
+            Ok(Err(e)) => {
+                failed += 1;
+                eprintln!(
+                    "[stubd] 登记时列不到渠道 {} 的模型（{e}）：这一路这次不带清单，中心维持已登记的档案；\n  \
+                     桩拨通隧道后会照常上报，不需要重装。",
+                    ch.id
+                );
+            }
+            Err(_) => {
+                failed += 1;
+                eprintln!(
+                    "[stubd] 登记时列渠道 {} 的模型超时（8s）：这一路这次不带清单，中心维持已登记的档案；\n  \
+                     桩拨通隧道后会照常上报，不需要重装。",
+                    ch.id
+                );
+            }
         }
     }
+    if failed > 0 && out.is_empty() && failed == cfg.channels.len() {
+        eprintln!(
+            "[stubd] 登记时一路引擎都列不到：这次登记不带清单，中心维持已登记的档案；\n  \
+             桩拨通隧道后会照常上报，不需要重装。"
+        );
+    }
+    out
 }
 
 pub async fn send_enroll(
@@ -598,7 +618,7 @@ mod tests {
             r#"link_secret = "24326f6ef501f297057a5026442720e7"
 name = "thinkbook-16p"
 
-[[engines]]
+[[channels]]
 kind = "openai"
 base = "http://127.0.0.1:8080/v1"
 api_key = "sk-SECRET-NEVER-LEAVES-HOME"
@@ -635,6 +655,63 @@ max_concurrency = 2
     }
 
     /// 没声明的字段留空而不是编一个：中心只会少看到几列，不会看到假事实。
+    /// 注册帧的 `models[]` 与运行期的 `models` 帧同一份形制：每条带自己的渠道标签，
+    /// 中心把这份清单落到**同一条节点档案**下按标签分渠道。帧级 engine/engine_base 仍是
+    /// 主渠道那一路（中心据此定渠道类型）。
+    #[test]
+    fn enroll_body_reports_channels_of_one_stub() {
+        use crate::frames::EngineModel;
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("stubd-enroll-chan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let file = dir.join("config.toml");
+        std::fs::write(
+            &file,
+            r#"
+link_secret = "24326f6ef501f297057a5026442720e7"
+name = "box-a"
+[[channels]]
+id = "local"
+kind = "openai"
+base = "http://127.0.0.1:8080/v1"
+[[channels]]
+id = "vendor"
+kind = "openai"
+base = "https://api.vendor.example/v1"
+"#,
+        )
+        .expect("写临时配置");
+        let cli =
+            super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        assert!(cfg.labeled(), "[[channels]] 写法带渠道标签");
+        let models = vec![
+            EngineModel {
+                name: "alpha".into(),
+                platform_model: "alpha".into(),
+                channel: "local".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "beta".into(),
+                platform_model: "beta".into(),
+                channel: "vendor".into(),
+                ..Default::default()
+            },
+        ];
+        let body = enroll_body(&cfg, "sk-web-KEY", &models);
+        // 一条桩一份身份：注册帧里**没有**渠道级的 link_secret，只有一条节点档案
+        assert_eq!(body["link_secret"], "24326f6ef501f297057a5026442720e7");
+        assert_eq!(
+            body["engine_base_url"], "http://127.0.0.1:8080/v1",
+            "帧级 = 主渠道"
+        );
+        assert_eq!(body["models"][0]["channel"], "local");
+        assert_eq!(body["models"][1]["channel"], "vendor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn enroll_body_omits_undeclared_facts() {
         use clap::Parser;

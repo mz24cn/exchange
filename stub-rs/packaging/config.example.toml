@@ -85,8 +85,8 @@ engine_base = "http://127.0.0.1:11434"
 
 # ---- 多路引擎（一台桩接几个引擎）---------------------------------------
 # 一台桩可以接几路引擎：本机显卡 + 本机另一个端口 + 第三方 API 并存。
-# 这一版（0.1.10）只把**排在最前那一路**接进隧道，其余是配好了等按模型分派；
-# 但配置形态现在就能用，先把几路写对，升级当天不用再改文件。
+# **每一路各自接进隧道**：卫星按模型把单送回来时带着渠道标签，桩按标签交给对应引擎，
+# 台账也按渠道分文件（ledger.jsonl / ledger.vendor.jsonl）—— 事后能回答「这一笔走的是哪一路」。
 #
 # 三条规则，别的都不用记：
 #   1) 列表里的顺序就是「对外名字撞了谁赢」的顺序（先声明的赢）。必须稳定，
@@ -97,13 +97,13 @@ engine_base = "http://127.0.0.1:11434"
 #   3) 引擎级 api_key **不继承**节点级 api_key。节点级那把多半是本地 llama-server 的
 #      --api-key，继承了就会被当 Bearer 发给第三方域名。接第三方就在这一路里单独给。
 #
-# [[engines]]
+# [[channels]]
 # id = "local"                        # 只用于日志与报错点名；省了按顺序给 e1/e2…
 # kind = "openai"                     # auto | ollama | openai
 # base = "http://127.0.0.1:8080/v1"   # 本机引擎明文 http 就够
 # max_concurrency = 4                 # 这一路自己的闸
 #
-# [[engines]]
+# [[channels]]
 # id = "vendor"
 # kind = "openai"
 # base = "https://api.vendor.example/v1"   # 第三方必须 https：明文发 key 等于把 key 送出去
@@ -118,9 +118,48 @@ engine_base = "http://127.0.0.1:11434"
 #                                          # （与节点级那个标量同格式）。同一个原名，引擎级压过节点级。
 #
 # 同一个网关挂两路不同 key 是合法用法（配额分开），base 写两遍不算错。
-# 老的 engine / engine_base / api_key 与 [[engines]] 并存时不报错：老键合成一路（id=default）
-# 排在最前，其余按列表顺序，但会警告一句 —— 两边都留着多半是忘了删。
-# 配完用 `stubd --print-engines` 离线看一眼解析成了哪几路（不连中心、不起引擎）。
+# 顶层 engine / engine_base / api_key 与 [[channels]] 并存时不报错：顶层那路合成 id=default
+# 排在最前（**不带标签**，由卫星按模型分派），其余按列表顺序；但会警告一句 —— 两边都留着多半是忘了删。
+# 配完用 `stubd --print-channels` 离线看一眼解析成了哪几路（不连中心、不起引擎；
+# 旧开关名 --print-engines 仍认，工单和旧文档里到处是它）。
+
+# ---- [[channels]]：一段一路引擎（推荐写法）----------------------------------------------
+# 旧的段名 [[engines]] **已经删掉**：配置文件里撞见它，桩会停下并教改名（整段改名成
+# [[channels]]，字段一模一样，身份、台账主文件、中心档案都不动）。一段 = 一个上游后端 =
+# 中心的一条渠道档案：中心的统计、结算、逐模型供应开关、SLA 都挂在「渠道」上。
+# 中心那边的统计、结算、逐模型供应开关、SLA 都挂在「渠道」上 —— 一段一路 = 中心一条档案。
+#
+# **身份仍是桩**：一台桩一枚 link_secret、一条隧道。link_secret 认的是「这台机器 / 这个
+# provider 账号」，**不是**渠道。所以渠道不靠身份区分，靠请求上带的标签：
+#   · 桩上报模型时给每个模型带上所属渠道的 id（models[].channel）；
+#   · 卫星按渠道准入（中心那边每条渠道有各自的供应开关），下发推理请求时原样带回来（req.channel）；
+#   · 桩按标签挑路径，对不上就回 503 channel_unavailable —— **不会换一路顶上去**：换了引擎
+#     这一单的钱和 SLA 会记到另一条渠道档案上，那是错账，比一次 503 难查得多。
+# 所以多条渠道共用本桩的 link_secret，共用 max_concurrency，共用这台机器的整机配额。
+#
+#   id = "local"          # 渠道标签：稳定、别乱改。改名 = 中心那边当成新渠道，供应要重开。
+#   name = "本机 vLLM"    # 可选，纯给人看（日志 / --print-channels）；留空 = 用 id
+#
+# [[channels]]
+# id = "local"
+# kind = "openai"
+# base = "http://127.0.0.1:8080/v1"
+#
+# [[channels]]
+# id = "vendor"
+# kind = "openai"
+# base = "https://api.vendor.example/v1"
+# api_key_env = "VENDOR_KEY"
+# model_allow = ["qwen3:4b"]            # 只把这一个模型交给这一路
+# sla_ttft_ms = 15000                   # 这一路慢，SLA 就按这一路报
+#
+# 账本按渠道分文件（ledger.jsonl / ledger.<id>.jsonl）：provider 自己要对的那本账，
+# 每条渠道各记各的，对不上时能看出是哪一路的账错。
+#
+# **这一版每一路各自接进隧道**：卫星按模型把单送回来时带 req.channel，桩按标签交给对应
+# 引擎；标签对不上明确回 503 channel_unavailable，不会换一路顶 —— 换引擎这一单的钱和
+# SLA 就记到另一条渠道档案上，那是错账不是故障。排障先 `stubd --print-channels` 看清
+# 解析成了哪几路、`stubd --self-check` 逐路探活。
 
 # 同时处理几个请求。给小了排队，给大了显存挤爆/超时。建议 = 你能并发的路数。
 max_concurrency = 2

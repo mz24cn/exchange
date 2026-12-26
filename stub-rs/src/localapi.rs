@@ -39,12 +39,11 @@
 //! 桩连**卫星**那条 TLS（wss）是另一条信任路径：内嵌 CA + 目录里的 `spki_sha256` pin，
 //! 两边不共用信任根，也都没有「跳过验证」开关（见 `httpclient.rs` / `satdir.rs`）。
 use crate::config::Config;
-use crate::engine::Engine;
 use crate::enginepool::Pool;
 use crate::frames::{Frame, T_REQ};
-use crate::modelname::Policy;
 use crate::relay::Relay;
 use crate::session::Sessions;
+use crate::ChanRuntime;
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -517,6 +516,19 @@ fn listen_host(listen: &str) -> &str {
 /// 只有两种"配错了"是硬错误，不是降级：
 /// * 只有一半（多半是拼错路径）——静默降级成明文会把「我以为上了 TLS」这件事藏起来；
 /// * 明文却绑非环回——同网段谁都能花这台机器的引擎，令牌还会明文过网。
+/// 本机口的渠道选择也接受查询参数 `?channel=`（curl 手测时比加 header 省事）。
+fn query_channel(path: &str) -> Option<&str> {
+    let (_, q) = path.split_once('?')?;
+    q.split('&').find_map(|kv| kv.strip_prefix("channel="))
+}
+
+/// 本机直连口上的一路渠道：一份 Sessions（source=local）+ 给人看的引擎名 + 渠道标签。
+struct LocalChan {
+    label: Option<String>,
+    engine_name: String,
+    sessions: Arc<Sessions>,
+}
+
 fn https_mode(cert_exists: bool, key_exists: bool, loopback: bool) -> Result<bool, &'static str> {
     if cert_exists != key_exists {
         return Err("证书只有一半：要么两个都指对，要么两个都别配");
@@ -534,9 +546,8 @@ fn https_mode(cert_exists: bool, key_exists: bool, loopback: bool) -> Result<boo
 /// 证书过期、密钥不匹配）——调用方照常跑卫星隧道，但必须把原因原样打出来。
 pub async fn start(
     cfg: Arc<Config>,
-    engine: Engine,
+    chans: Arc<Vec<ChanRuntime>>,
     pool: Pool,
-    naming: Policy,
     relay: Option<Arc<Relay>>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if !cfg.local_enabled {
@@ -614,22 +625,44 @@ pub async fn start(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| cfg.local_listen.clone());
 
-    // 一条引擎 = 一个 Sessions（source=local）+ 共享的引擎级闸。
-    // 注意 `pool` 是从 main 传进来的同一个池：本机直连口和卫星隧道共用一份名额。
-    let sessions = Arc::new(Sessions::new(
-        engine.clone(),
-        pool,
-        engine_max_concurrency(&cfg),
-        cfg.body_chunk_bytes,
-        cfg.ledger_path.clone(),
-        engine_timeout_ms(&cfg),
-        naming,
-        "local",
-    ));
+    // 一路渠道 = 一份 Sessions（source=local）+ 共享的引擎级闸。
+    // 注意 `pool` 是从 main 传进来的同一个池：本机直连口和卫星隧道共用一份名额，
+    // 每条渠道各自一把闸（闸按引擎 scope 记账），互不叠加。
+    // 台账按渠道分文件（`ledger_path_for`）：append 写，两路追同一个文件会交错成对不上号。
+    let locals: Arc<Vec<LocalChan>> = Arc::new(
+        chans
+            .iter()
+            .map(|c| LocalChan {
+                label: c.label.clone(),
+                engine_name: c.engine.name().to_string(),
+                sessions: Arc::new(
+                    Sessions::new(
+                        c.engine.clone(),
+                        pool.clone(),
+                        c.spec.engine.max_concurrency.max(1),
+                        cfg.body_chunk_bytes,
+                        cfg.ledger_path_for(&c.spec),
+                        c.spec.engine.timeout_ms,
+                        c.naming.clone(),
+                        "local",
+                    )
+                    .with_channel(c.label.clone()),
+                ),
+            })
+            .collect(),
+    );
+    if locals.len() > 1 {
+        eprintln!(
+            "[stubd] 本机直连口默认走**主渠道**（{}）；要指定哪一路，请求头带 `X-Satnet-Channel: <id>`\n  \
+             —— 可用的渠道：{}。不在桩侧按模型猜渠道：选路是卫星/中心的事，桩只认标签。",
+            locals[0].label.as_deref().unwrap_or("default"),
+            locals.iter().map(|l| l.label.clone().unwrap_or_else(|| "-".into())).collect::<Vec<_>>().join(", ")
+        );
+    }
 
     let token = cfg.local_token.clone();
     let token_env = cfg.local_token_env.clone();
-    let engine_name = engine.name().to_string();
+    let engine_name = locals[0].engine_name.clone();
 
     let scheme = if tls_on { "https" } else { "http" };
     eprintln!(
@@ -640,7 +673,11 @@ pub async fn start(
         } else {
             token_env.as_str()
         },
-        sessions.scope(),
+        locals
+            .iter()
+            .map(|l| l.sessions.scope().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
         if tls_on {
             format!(
                 "证书 {cert_note} sha256={}…",
@@ -691,7 +728,7 @@ pub async fn start(
                 Some(a) => Some(a.read().await.clone()),
                 None => None,
             };
-            let sessions = sessions.clone();
+            let locals = locals.clone();
             let relay = relay_for_api.clone();
             let token = token.clone();
             let engine_name = engine_name.clone();
@@ -729,7 +766,7 @@ pub async fn start(
                         }
                     }
                 };
-                handle_conn(io, sessions, relay, token, engine_name, sid).await;
+                handle_conn(io, locals, relay, token, engine_name, sid).await;
             });
         }
     });
@@ -791,7 +828,7 @@ impl tokio::io::AsyncWrite for Sess {
 /// 一条连接：读一个请求 → 走 Sessions（同一道闸、同一份台账）→ 回 HTTP。
 async fn handle_conn<S>(
     mut io: S,
-    sessions: Arc<Sessions>,
+    locals: Arc<Vec<LocalChan>>,
     relay: Option<Arc<Relay>>,
     token: String,
     engine_name: String,
@@ -828,20 +865,28 @@ async fn handle_conn<S>(
         return;
     }
     if head.method == "GET" && (head.path == "/healthz" || head.path == "/") {
-        let c = sessions.capacity();
+        let caps: Vec<crate::enginepool::Capacity> =
+            locals.iter().map(|l| l.sessions.capacity()).collect();
+        let us = |v: u64| v as usize;
         let _ = write_plain(
             &mut io,
             200,
             &json!({
                 "ok": true,
                 "engine": engine_name,
-                "scope": c.scope,
-                "max_concurrency": c.max,
-                "active": c.active,
-                "admitted": c.admitted,
-                "rejected": c.rejected,
-                "peak": c.peak,
-                "holders": c.holders,
+                // 一台桩多条渠道：容量是按路相加的，scope 逐路列出（逗号分隔，与上报帧一致）
+                "scope": caps.iter().map(|c| c.scope.clone()).collect::<Vec<_>>().join(","),
+                "channels": locals.iter().map(|l| json!({
+                    "channel": l.label.clone().unwrap_or_default(),
+                    "engine": l.engine_name.clone(),
+                    "scope": l.sessions.scope().to_string(),
+                })).collect::<Vec<_>>(),
+                "max_concurrency": caps.iter().map(|c| c.max).sum::<usize>(),
+                "active": caps.iter().map(|c| c.active).sum::<usize>(),
+                "admitted": us(caps.iter().map(|c| c.admitted).sum()),
+                "rejected": us(caps.iter().map(|c| c.rejected).sum()),
+                "peak": caps.iter().map(|c| c.peak).sum::<usize>(),
+                "holders": caps.iter().flat_map(|c| c.holders.clone()).collect::<Vec<_>>(),
                 // 消费中继那一段：只有聚合计数与候选列表，永远没有凭据本身。
                 "relay": relay.as_ref().map(|r| r.status()).unwrap_or(json!(null)),
             })
@@ -872,11 +917,43 @@ async fn handle_conn<S>(
             .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
             .unwrap_or(false);
 
+    // 渠道选择（本机口）：**只认显式标签**，不按模型名猜渠道。选路是卫星/中心的事；
+    // 桩自己按模型名挑引擎，等于把「这一单结算到哪条渠道」变成桩的临时决定。
+    let want = head
+        .header("x-satnet-channel")
+        .or_else(|| query_channel(&head.path))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v != "-");
+    let idx = match want.as_deref() {
+        None => 0,
+        Some(w) => match locals.iter().position(|l| l.label.as_deref() == Some(w)) {
+            Some(i) => i,
+            None => {
+                let have: Vec<&str> = locals.iter().filter_map(|l| l.label.as_deref()).collect();
+                let _ = write_plain(
+                    &mut io,
+                    503,
+                    &json!({"error":{"message":format!(
+                        "这一桩的渠道是 {have:?}，没有 channel={w}（本机口按显式标签走那一路，不会换一路去顶）"),
+                        "type":"stub_error","code":"channel_unavailable"}})
+                        .to_string(),
+                    "application/json",
+                )
+                .await;
+                return;
+            }
+        },
+    };
+    let sessions = locals[idx].sessions.clone();
+    let engine_name = locals[idx].engine_name.clone();
+
     let mut hdrs = BTreeMap::new();
     if let Some(v) = head.header("x-satnet-timeout-ms") {
         hdrs.insert("x-satnet-timeout-ms".to_string(), v.to_string());
     }
     let frame = Frame {
+        // 带标签出去（`[[channels]]` 写法）：桩内按标签选引擎，台账/结算都落在这一路。
+        channel: locals[idx].label.clone(),
         t: T_REQ.to_string(),
         sid: Some(sid.clone()),
         method: Some(head.method.clone()),
@@ -1148,21 +1225,6 @@ fn port_taken_error(listen: &str, holder: &str) -> String {
          ① 给桩换端口：--local-listen 127.0.0.1:19192（或 config 的 local_listen）；\n  \
          ② 或给 satnetd 换 listen，并同步更新中心目录里该卫星的 endpoint。"
     )
-}
-
-fn engine_max_concurrency(cfg: &Config) -> usize {
-    cfg.engines
-        .first()
-        .map(|e| e.max_concurrency)
-        .unwrap_or(cfg.max_concurrency)
-        .max(1)
-}
-
-fn engine_timeout_ms(cfg: &Config) -> u64 {
-    cfg.engines
-        .first()
-        .map(|e| e.timeout_ms)
-        .unwrap_or(cfg.engine_timeout_ms)
 }
 
 #[cfg(test)]

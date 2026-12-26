@@ -54,6 +54,7 @@ impl Ollama {
                 let loaded = running.iter().any(|r| r.starts_with(&name));
                 out.push(EngineModel {
                     vram_mb: size / (1024 * 1024),
+                    channel: String::new(),
                     name: name.clone(),
                     platform_model: name.clone(),
                     context,

@@ -16,6 +16,10 @@ use tokio::task::AbortHandle;
 
 pub struct Sessions {
     engine: Engine,
+    /// 这条隧道跑的是**哪一路**（桩侧渠道标签）。None = 这台桩不区分渠道（老写法）。
+    /// 卫星带上 `channel` 后就靠它对号：标签不符**直接报错，绝不用别的引擎顶**——
+    /// 顶上去这一单的钱会记到别的渠道上，那是错钱不是故障。
+    channel: Option<String>,
     /// **引擎级**并发闸（进程内共享，按 scope 记账）：本地直连与所有卫星隧道
     /// 共用同一份名额。见 `enginepool` 模块头的说明。
     pool: Pool,
@@ -118,6 +122,7 @@ impl Sessions {
         let effective = pool.configure(&scope, max);
         Sessions {
             engine,
+            channel: None,
             pool,
             scope,
             source: source.to_string(),
@@ -181,6 +186,18 @@ impl Sessions {
     /// 中心回传的写法可能有四种：规范名（面板上那个）、引擎原生名（老渠道或手填的）、
     /// 带 `ollama/`/`openai/` 前缀的历史写法，以及别名后的平台名。逐个试一遍：
     /// 查不到就退化成「没有冷启动预算」，闲时卸载的模型会被 engine_timeout_ms 提前掐死。
+    /// 告诉这条隧道它服务哪一路（`[[channels]]` 写法才有）。链式调用，不改既有构造签名，
+    /// 本机直连入口（localapi）不设 = 它不参与渠道对号。
+    pub fn with_channel(mut self, id: Option<String>) -> Self {
+        self.channel = id.filter(|v| !v.trim().is_empty());
+        self
+    }
+
+    /// 这一路是谁（上报帧里的 `channel` 就用它，卫星原样送回来时对得上号）。
+    pub fn channel_label(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
     fn cold_ms_for(&self, model: &str) -> u64 {
         let guard = match self.cold_ms.lock() {
             Ok(m) => m,
@@ -278,6 +295,37 @@ impl Sessions {
     }
 
     async fn run(self: Arc<Self>, sid: String, tx: mpsc::UnboundedSender<Value>, f: Frame) {
+        // 渠道对号（放在拿并发额度**之前**）：挑错引擎的单子连额度都不该占。
+        //   · 帧上没带 channel      = 老卫星，按这一路照跑；
+        //   · 本机只有一路（None）  = 没有可对的信息，照跑；
+        //   · 标签不符             = 停。宁可回错也不换引擎：换了引擎，这一单结算就落到
+        //     别的渠道档案上，钱和 SLA 都记错人，那比一次 503 难查得多。
+        if let Some(want) = f
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "-")
+        {
+            if let Some(mine) = self.channel.as_deref() {
+                if mine != want {
+                    self.send_err(
+                        &tx,
+                        &sid,
+                        503,
+                        "channel_unavailable",
+                        &format!(
+                            "这一路接的是 channel={mine}，但这单被派到 channel={want} \u{2014}\u{2014} \
+                             桩按标签选引擎：这一单要在 {want} 那条档案上结算，\n  \
+                             拿 {mine} 去顶就是把钱和 SLA 记到另一条档案上，所以停。\n  \
+                             核对：`stubd --print-channels` 看本机接了哪几路，\n  \
+                             再到中心确认这个模型挂在 {want} 档案下、那一路在桩上确实开着。\n  \
+                             桩只认标签：对不上就停，不猜、不换。"
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
         let _guard = ActiveGuard {
             map: Arc::clone(&self.active),
             sid: sid.clone(),
@@ -471,6 +519,7 @@ impl Sessions {
                         &tx,
                         json!({
                             "t": T_RESP_END, "sid": sid, "seq": seq,
+                            "channel": self.channel.clone(),
                             "status": head_status,
                             "duration_ms": o.duration_ms,
                             "ttft_ms": o.ttft_ms,
@@ -673,7 +722,8 @@ impl Sessions {
             tx,
             json!({"t": T_RESP_END, "sid": sid, "seq": 2, "status": status,
                    "err_code": code, "message": msg, "usage_source": "none",
-                   "finish_reason": "error", "engine": self.engine.name()}),
+                   "finish_reason": "error", "engine": self.engine.name(),
+                   "channel": self.channel.clone()}),
         );
     }
 
@@ -682,6 +732,7 @@ impl Sessions {
             "sid": sid,
             "model": model,
             "engine": o.engine,
+            "channel": self.channel,
             "usage": o.usage,
             "usage_source": o.usage_source,
             "finish_reason": o.finish_reason,
@@ -719,6 +770,94 @@ mod tests {
 
     fn sessions(naming: Policy) -> Sessions {
         sessions_with_pool(Pool::new(), naming)
+    }
+
+    /// **渠道标签对不上就停，绝不换个引擎顶。**
+    ///
+    /// 一台桩、一枚 `link_secret`、N 路引擎时，「用哪一路」只能由卫星定：中心那边一台节点挂
+    /// N 条渠道，各自有模型表、供应开关、SLA、结算行。卫星把桩上报的标签（`models[].channel`）
+    /// 原样附回 req 帧，桩只认自己上报时给的那个名字（桩不持中心 channel_id）。
+    ///
+    /// 为什么是停而不是换：换引擎这一单照样成功，但中心会把钱和 SLA 记到**另一条渠道档案**上 ——
+    /// 错账比一次 503 难查得多，而且 provider 侧对不上账根本没人能发现。所以标签不符就明着回
+    /// 503 `channel_unavailable`，让卫星去换节点。
+    ///
+    /// 底座故意指向 127.0.0.1:1（不可达）：门拦住了就不会碰它；碰了错误码就是引擎侧的
+    /// `engine_unreachable` 之类，断言会失败 —— 这条测试同时证明「停」发生在拿并发额度、
+    /// 打引擎之前。
+    #[tokio::test]
+    async fn a_channel_label_that_does_not_match_stops_instead_of_guessing() {
+        let s = Arc::new(sessions(Policy::default()).with_channel(Some("local".to_string())));
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        let mut f = Frame {
+            sid: Some("s1".into()),
+            channel: Some("vendor".into()),
+            method: Some("POST".into()),
+            path: Some("/v1/chat/completions".into()),
+            b64: Some(B64.encode(br#"{"model":"m","messages":[]}"#)),
+            ..Default::default()
+        };
+        s.start(tx, f.clone());
+
+        let mut code = String::new();
+        while let Some(v) = rx.recv().await {
+            if v["t"] == T_RESP_END {
+                code = v["err_code"].as_str().unwrap_or_default().to_string();
+                break;
+            }
+        }
+        assert_eq!(
+            code, "channel_unavailable",
+            "这一路接的是 channel=local，单却被派到 channel=vendor —— 必须停下来让卫星换节点，\
+             不能拿 local 去顶 vendor：{code}"
+        );
+
+        // 标签对上：放行（下面会打不可达底座，错误码变成引擎侧的）
+        f.channel = Some("local".into());
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Value>();
+        s.start(tx2, f.clone());
+        let mut code = String::new();
+        while let Some(v) = rx2.recv().await {
+            if v["t"] == T_RESP_END {
+                code = v["err_code"].as_str().unwrap_or_default().to_string();
+                break;
+            }
+        }
+        assert_ne!(
+            code, "channel_unavailable",
+            "标签对上就不该被门拦下：{code}"
+        );
+
+        // 帧上不带标签 = 老卫星：这一路照跑，不按标签挑引擎
+        f.channel = None;
+        let (tx3, mut rx3) = mpsc::unbounded_channel::<Value>();
+        s.start(tx3, f.clone());
+        while let Some(v) = rx3.recv().await {
+            if v["t"] == T_RESP_END {
+                assert_ne!(
+                    v["err_code"].as_str().unwrap_or_default(),
+                    "channel_unavailable",
+                    "老卫星不带 channel，桩必须按原来那样跑这一路"
+                );
+                break;
+            }
+        }
+
+        // 中心用 '-' 占位补形状：等价于没带标签，不能因此拦下
+        f.channel = Some("-".into());
+        let (tx4, mut rx4) = mpsc::unbounded_channel::<Value>();
+        s.start(tx4, f.clone());
+        while let Some(v) = rx4.recv().await {
+            if v["t"] == T_RESP_END {
+                assert_ne!(
+                    v["err_code"].as_str().unwrap_or_default(),
+                    "channel_unavailable",
+                    "'-' 是中心补的占位符，桩必须当它不存在"
+                );
+                break;
+            }
+        }
     }
 
     fn sessions_with_pool(pool: Pool, naming: Policy) -> Sessions {
