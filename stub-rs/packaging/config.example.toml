@@ -150,7 +150,11 @@ engine_base = "http://127.0.0.1:11434"
 # kind = "openai"
 # base = "https://api.vendor.example/v1"
 # api_key_env = "VENDOR_KEY"
-# model_allow = ["qwen3:4b"]            # 只把这一个模型交给这一路
+# model_allow = "qwen3:4b"              # 只把这一个模型交给这一路。清单是**逗号分隔的字符串**，
+#                                       # 不是 TOML 数组：写成 ["qwen3:4b"] 会报
+#                                       # `invalid type: sequence, expected a string`，
+#                                       # 而且行号指到 [[channels]] 那行，看着像整段写坏了
+# model_deny = "all-minilm,nomic-embed" # 反着一筛，两个可以同时写（先 allow 后 deny）
 # sla_ttft_ms = 15000                   # 这一路慢，SLA 就按这一路报
 #
 # 账本按渠道分文件（ledger.jsonl / ledger.<id>.jsonl）：provider 自己要对的那本账，
