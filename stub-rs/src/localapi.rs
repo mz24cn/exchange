@@ -59,8 +59,10 @@ use tokio_rustls::TlsAcceptor;
 
 /// 请求头上限：够放一条长 prompt 的分块请求头，也不给无界内存留口子。
 const MAX_HEAD_BYTES: usize = 64 * 1024;
-/// 请求体上限，与 hello 里申报的 `max_body_bytes` 一致。
-const MAX_BODY_BYTES: i64 = 4 * 1024 * 1024;
+/// 请求体上限，与 hello 里申报的 `max_body_bytes` 一致（卫星按申报值过滤，两边同一个数）。
+/// 2026-12-27：4 MiB → 32 MiB，与卫星 `[consumer] max_request_bytes`、隧道 `max_body_bytes`
+/// 同高。再往上要先看 stun：请求体在 `req` 帧里不分片，且 tungstenite 消息默认上限 64 MiB。
+const MAX_BODY_BYTES: i64 = 32 * 1024 * 1024;
 /// TLS 握手上限：本机入口不该被一个不握手的连接占住任务。
 const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 

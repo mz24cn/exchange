@@ -42,8 +42,8 @@
 | 项 | 冻结向量文件 | 中心实际默认 | v1 采用 |
 |---|---|---|---|
 | `max_frame_bytes`（ingress） | 4194304 | 4 MiB（`SATNET_MAX_FRAME_BYTES`） | 4 MiB |
-| 出站帧上限 | 未列 | 1 MiB（`SATNET_MAX_EGRESS_FRAME_BYTES`） | 1 MiB |
-| `max_body_bytes` | 2097152（2 MiB） | **4 MiB**（`SATNET_MAX_BODY_BYTES`） | 4 MiB（桩 hello 也自报 4 MiB） |
+| 出站帧上限 | 未列 | **48 MiB**（`SATNET_MAX_EGRESS_FRAME_BYTES`） | 48 MiB（2026-12-27，见下） |
+| `max_body_bytes` | 2097152（2 MiB） | **32 MiB**（`SATNET_MAX_BODY_BYTES`） | 32 MiB（2026-12-27；桩 hello 也自报 32 MiB） |
 | `resp_body` 分片 | 32768 | 32 KiB，且配到 `>64 KiB` 回落 32 KiB | 32 KiB |
 | `ping_interval` | 20s | **15s**（<2s 回落 15s） | 15s |
 | `idle_timeout` | 45s | 45s | 45s |
@@ -55,6 +55,27 @@
 
 结论：**限额以中心代码为准**；向量文件里更严的那几个值（2 MiB body、20s ping）只作历史基线。
 satnet-rs 的 `Limits::center_parity()` 就是中心那一列，测试钉住它——改任一值都要显式改测试。
+
+#### 2.1.1 2026-12-27：请求体口径统一抬到 32 MiB
+
+三处**必须同源**，任何一处单独抬都是假抬：中心 `SATNET_MAX_BODY_BYTES`、
+`satnet-stun::Limits::center_parity().max_body_bytes`、卫星 `[consumer] max_request_bytes`；
+桩侧另有两处（`hello` 申报的 `max_body_bytes`、`localapi` 的 `MAX_BODY_BYTES`），
+隧道里生效的是 **min(卫星, 桩申报)** —— 老桩（≤0.1.27）申报 4 MiB，
+所以只换卫星二进制的结果是「消费口放行、隧道拒（413 body_too_large）」，别以为抬完了。
+
+出站帧为什么是 48 MiB 而不是 32 MiB：**请求体不分片**，`req` 帧带 `b64`
+（分片只有响应方向的 `resp_body`）。32 MiB 的体 → base64 ≈ 43 MiB → 帧 ≈ 44 MiB。
+入站仍留 4 MiB：桩→卫星方向只有 `resp_head`/`resp_body` 分片（单片 ≤64 KiB）。
+再往上（体 > 约 48 MiB）会顶到 tungstenite 的消息天花板（桩 0.1.28 显式写 48 MiB 帧 /
+64 MiB 消息），那时要改的是协议（给请求体也分片），不是数字。
+
+抬之前现网是什么样：`sat_meter_evidence` 1815 行里 333 行 > 768 KiB；**口径内（可结算）
+的文本请求最大只有 394,519 字节**，超过 768 KiB 的几乎全是 `meter_unsupported_content`
+（多模态，平均 1,042,232 字节）。也就是说那几天 80% 以上的 413 出自消费口一个从未与
+可结算流量相遇的默认值。现在这四个数字在 `satnetd /status` 里当场念出
+（`size_max_request_bytes` / `size_max_body_bytes` / `size_max_egress_frame_bytes` /
+`size_max_frame_bytes`），不用反推；`satnetd selfcheck` 也会在「消费口比隧道宽」时点名。
 
 ### 2.2 帧名/字段的历史漂移（同样以实现为准）
 

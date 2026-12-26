@@ -1792,7 +1792,17 @@ async fn ws_dial(
             ))
         }
     };
-    tokio_tungstenite::client_async_with_config(req, stream, None)
+    // 读限写明白，别靠默认值。默认是「单帧 16 MiB / 整条消息 64 MiB」，而 32 MiB 的请求体
+    // 在隧道里是**一帧 base64**（≈44 MiB，请求体不分片）：卫星（tungstenite）写侧会自动按
+    // 16 MiB 切片，中心（gorilla）不切片、整条帧甩过来。所以帧上限给到 48 MiB（两种来源都
+    // 装得下），消息上限点明就是 64 MiB —— 体超过约 48 MiB 就不是调数字能解决的了，
+    // 得给请求体也做分片。
+    let ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(64 << 20),
+        max_frame_size: Some(48 << 20),
+        ..Default::default()
+    };
+    tokio_tungstenite::client_async_with_config(req, stream, Some(ws_cfg))
         .await
         .map_err(|e| dial_error(e, url))
 }
@@ -2723,7 +2733,7 @@ async fn run_tunnel(
         // 报的是**闸实际允许的值**（引擎级池里这一路的有效上限），不是配置字面值：
         // 卫星按它做过滤，桩按同一份账准入，两边说的是同一个数才不会超卖。
         "max_concurrency": sessions.max_concurrency,
-        "max_body_bytes": 4_i64 * 1024 * 1024,
+        "max_body_bytes": 32_i64 * 1024 * 1024,
         "group": cfg.group,
         "weight": cfg.weight,
         "priority": cfg.priority,
