@@ -2907,8 +2907,11 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("[[engines]]"), "{msg}");
         assert!(msg.contains("现在的名字是 [[channels]]"), "{msg}");
-        assert!(msg.contains("原样改成"), "{msg}");
-        assert!(msg.contains("link_secret"), "{msg}");
+        // 这两串与 packaging/tests/channels-config.sh 里 grep 的是**同一句措辞**（脚本查
+        // 「整段改名」「改名前后 link_secret 不变」）：桩升级时操作员读的就是屏幕上这一行，
+        // 单测与装机脚本各查一套措辞，改文案时只会红一边，另一边继续发错的话。
+        assert!(msg.contains("整段改名成"), "{msg}");
+        assert!(msg.contains("改名前后 link_secret 不变"), "{msg}");
         // 写成一个方括号（单表）同样点名，不能掉进 serde 的「invalid type」里
         let err = resolve_toml(
             "retired-table",
