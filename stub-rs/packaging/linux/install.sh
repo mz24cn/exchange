@@ -395,8 +395,10 @@ if [ -n "$CFG_ACCOUNT" ] && [ -n "$ACCOUNT" ] && [ "$ACCOUNT" != "$CFG_ACCOUNT" 
       printf '[err] %s 里已有 account=%s，这次传的却是 --account %s。\n' "$CFG" "$CFG_ACCOUNT" "$ACCOUNT" >&2
       printf '      换账号但保留旧 link_secret 不算「重新归属」：中心按 token 的归属认收益，会直接拒掉。\n' >&2
       printf '      --account 早已废弃，它改不了归属：归属只由 --setup-key（中心 API 密钥）决定。\n' >&2
-      printf '      要把这台机器挪到别的账号：先在中心把这个节点删掉，再用新账号的密钥重跑：\n' >&2
-      printf '          sudo ./install.sh --system --setup-key <新账号的 sk-…>\n' >&2
+      printf '      要把这台机器挪到别的账号：先在中心把这个节点删掉，再用新账号的密钥**加一把新\n' >&2
+      printf '      link_secret**重跑 —— 删节点不换身份，同一枚 secret 接回来还是原账号那份档案，\n' >&2
+      printf '      新账号的密钥撞上会被直接拒：\n' >&2
+      printf '          sudo ./install.sh --system --setup-key <新账号的 sk-…> --secret <新的 64 位十六进制>\n' >&2
       printf '      想保留原账号就别带 --account（配置文件里那条会自动复用）。本次没装、没改任何文件。\n' >&2
     }
     exit 2
