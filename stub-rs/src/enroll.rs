@@ -210,15 +210,16 @@ pub fn looks_like_identity_rejection(why: &str) -> bool {
 /// 光重跑安装器并不能自愈——必须再给一次凭据。这句话就是要省掉「删配置文件试一下」这一轮。
 pub fn identity_rejected_hint(has_setup_key: bool) -> String {
     if has_setup_key {
-        "本机这枚 link_secret 中心侧已不认（多半是在 web 上把节点删除或挪走了）。\n  \
-         配置里有 setup-key，桩会向中心复查一次：判作废就就地换发新身份重新建档。\n  \
-         新身份要等卫星下一次取名册（最长约 5 分钟）才准入，这条隧道会自己连上。"
+        "本机这枚 link_secret 中心侧当前不认（多半是这个节点档案在 web 上被删除过）。\n  \
+         配置里有 setup-key，桩会向中心复查一次：同一枚 link_secret 接回**原来那个档案**，\n  \
+         渠道按本机现在的 [[channels]] 重建。\n  \
+         接回后要等卫星下一次取名册（最长约 5 分钟）才准入，这条隧道会自己连上。"
             .to_string()
     } else {
-        "本机这枚 link_secret 中心侧已不认（多半是在 web 上把节点删除或挪走了）。\n  \
+        "本机这枚 link_secret 中心侧当前不认（多半是这个节点档案在 web 上被删除过）。\n  \
          凭据登记完即从配置里删掉，本机现在没有凭据可自愈——重跑一次安装器并再给凭据：\n  \
-         sudo ./install.sh --setup-key '<你在 web 上的 API key>'（桩会就地换发新身份并重新建档，\n  \
-         逐模型的供给选择要在新档案上重点一次）。"
+         sudo ./install.sh --setup-key '<你在 web 上的 API key>'（同一枚 link_secret 接回原来那个档案，\n  \
+         渠道按本机现在的 [[channels]] 重建，逐模型的供给选择重新点一次）。"
             .to_string()
     }
 }
