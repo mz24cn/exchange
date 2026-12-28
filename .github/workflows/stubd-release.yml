@@ -11,6 +11,12 @@ name: stubd 出包
 #   为什么要补发：实测 run 67/69，tag 触发的 macos job 在队列里 15 分钟没被调度、
 #   被 GitHub cancel（同一时段 main 上的 macos job 3 分钟跑完）；老写法
 #   needs: [linux, macos] 于是把已经编好的 Linux/Windows 一起 skip —— 一个包都没发出去。
+#   2026-12-28 再实测（v0.1.29 / run 52308353862、52322143246）：macos 与 macos_alt
+#   **同时**被 cancel，Linux/Windows 照常发 —— 于是 Release 只有 4 个资产，首页清单
+#   只能停在 0.1.28（清单是一个版本一整套包，缺 mac 就等于把 mac 用户的下载指向旧版）。
+#   这两次都只有**一个** run 在跑（没有 main/tag 成对抢 runner），所以已经不是并发抢
+#   runner 那么简单：这条注释本身就是触发器（paths 含本文件），让这条 workflow 再单独
+#   跑一次，看 macos 是被调度还是继续被 cancel —— 决定下一步是等自愈还是换机器出 mac 包。
 on:
   workflow_dispatch:
   schedule:
