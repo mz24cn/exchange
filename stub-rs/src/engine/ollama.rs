@@ -55,6 +55,8 @@ impl Ollama {
                 out.push(EngineModel {
                     vram_mb: size / (1024 * 1024),
                     channel: String::new(),
+                    // 这一路是 Ollama 原生协议（/api/chat），中心据此把渠道建成 4 型
+                    engine: "ollama".into(),
                     name: name.clone(),
                     platform_model: name.clone(),
                     context,

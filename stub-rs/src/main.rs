@@ -361,6 +361,44 @@ mod tests {
         );
     }
 
+    /// 同一个上游网关两条密钥（`qwen-ada` / `qwen-modelscope` 那种），两边 `model_allow`
+    /// 写的是**同一个名字**：一帧里必须是两条条目，各自带自己的 channel 与 engine。
+    ///
+    /// 这里钉的是线上那次的形状：判重只看名字 → 后声明那一路整个不上报 → 中心连「有这条路」
+    /// 都看不见，自助页里那一格不存在，第二把密钥等于白配。
+    #[tokio::test]
+    async fn two_keys_on_one_gateway_both_report_the_same_name() {
+        let same = r#"{"data":[{"id":"Qwen/Qwen3.8-Flash-Next"}]}"#;
+        let a = FakeEngine::start(&[("/v1/models", 200, same)]).await;
+        let b = FakeEngine::start(&[("/v1/models", 200, same)]).await;
+        let ea = openai_engine(format!("{}/v1", a.base));
+        let eb = openai_engine(format!("{}/v1", b.base));
+        let sa = labeled_sessions(&ea, "qwen-ada");
+        let sb = labeled_sessions(&eb, "qwen-modelscope");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(
+            advertise(
+                &[
+                    pipe_named("qwen-ada", &ea, &sa),
+                    pipe_named("qwen-modelscope", &eb, &sb)
+                ],
+                &tx
+            )
+            .await
+        );
+
+        let frame = rx.recv().await.expect("应该有 models 帧");
+        let ms = frame["models"].as_array().expect("数组").clone();
+        assert_eq!(ms.len(), 2, "同一个名字来自两条路 = 两条都上报：{frame}");
+        assert_eq!(ms[0]["name"], ms[1]["name"], "名字本来就相同");
+        assert_eq!(ms[0]["channel"], "qwen-ada");
+        assert_eq!(ms[1]["channel"], "qwen-modelscope");
+        // 渠道类型靠这一栏定：不带 = 中心只能按整机顶层 engine 猜（混引擎机器必错）
+        assert_eq!(ms[0]["engine"], "openai");
+        assert_eq!(ms[1]["engine"], "openai");
+    }
+
     /// 一路引擎连不上：只丢那一路的条目，另一路照报 —— 整机不断供。
     #[tokio::test]
     async fn a_down_channel_only_drops_its_own_rows() {
@@ -3001,10 +3039,15 @@ async fn advertise(pipes: &[ChanPipe], tx: &mpsc::UnboundedSender<Value>) -> boo
             Ok(raw) => {
                 listed += raw.len();
                 let mut ms = p.sessions.publish_report(raw);
-                // 渠道标签：只有 `[[channels]]` 写法才带。中心靠它在同一条节点档案下把模型
-                // 分到各自渠道；卫星准入后把这一路的标签原样附在请求帧上送回来。
-                if let Some(c) = p.sessions.channel_label() {
-                    for m in ms.iter_mut() {
+                // 渠道标签 + 这一路的引擎类别。标签让中心在**同一条节点档案**下把模型
+                // 分到各条渠道；引擎让中心把这一路建成对的类型（ollama=4 / openai=1）。
+                // 只带标签不带引擎 = 中心只能按整机顶层 engine 建类型，混引擎机器上
+                // OpenAI 那一路会被建成 Ollama 类型，请求发的是 `/api/chat`。
+                let kind = p.engine.name();
+                let label = p.sessions.channel_label();
+                for m in ms.iter_mut() {
+                    m.engine = kind.to_string();
+                    if let Some(c) = &label {
                         m.channel = c.to_string();
                     }
                 }

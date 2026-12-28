@@ -43,6 +43,13 @@ pub struct EngineModel {
     /// 卫星再把它原样附在请求帧上送回来（见 `Frame::channel`）。老中心/老卫星忽略这个字段。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub channel: String,
+    /// 这一条由**哪一类引擎**对外对话（ollama / openai）。中心按它决定这一路的渠道类型
+    /// = 拿哪种协议打这一路（Ollama 原生 `/api/chat` 还是 OpenAI `/v1/chat/completions`）。
+    /// 桩 0.1.29 起按条带；不带时中心只能退回档案顶层 engine（整机一个口径），一台机器
+    /// 混引擎时就会把 OpenAI 那一路建成 Ollama 类型 —— 那是实测过的线上故障形状，
+    /// 不是假想（中心 docs/07 §23）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub platform_model: String,
     /// 引擎原串的确定性摘要（对**确切原串**作 sha256，小写 hex）。0.1.9 起上报帧里

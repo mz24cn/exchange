@@ -387,13 +387,16 @@ pub async fn claim_models(cfg: &Config) -> Vec<EngineModel> {
         };
         let probe = async {
             let engine = crate::engine_from_spec(&ch.engine, disclosure).await;
-            engine.models().await
+            let kind = engine.name();
+            engine.models().await.map(|raw| (kind, raw))
         };
         match tokio::time::timeout(std::time::Duration::from_secs(8), probe).await {
-            Ok(Ok(raw)) => {
+            Ok(Ok((kind, raw))) => {
                 let mut ms = crate::naming(cfg, &ch.engine).publish_report(raw).0;
-                if cfg.labeled() {
-                    for m in ms.iter_mut() {
+                for m in ms.iter_mut() {
+                    // 引擎类别按条带：中心据此把这一路建成对的渠道类型
+                    m.engine = kind.to_string();
+                    if cfg.labeled() {
                         m.channel = ch.id.clone();
                     }
                 }

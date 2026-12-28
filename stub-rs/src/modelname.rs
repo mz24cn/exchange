@@ -308,20 +308,25 @@ pub fn dedupe(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
     (out, notes)
 }
 
-/// 只丢「一模一样」的重复（引擎原名和对外名都相同），撞名的留着。
+/// 只丢「一模一样」的重复（同一条路里引擎原名和对外名都相同），撞名的留着。
 ///
 /// 同一份权重在引擎里被列两遍（`/models` 返回两条完全一样的 id）是引擎的毛病，留着它
-/// 只会让中心 `model_detail` 二义；但「不同路径 → 同一个对外名字」是有信息量的证据，
+/// 只会让中心 `model_detail` 二义；但「不同路 → 同一个对外名字」是有信息量的证据，
 /// 必须上报（见 normalize_names）。
+///
+/// 「同一条路」= `channel` 相同。**渠道标签必须参加这个判断**：一台机器两条 `[[channels]]`
+/// 各自接同一个上游、各自一把密钥、`model_allow` 写同一个名字（两条 ModelScope key 是
+/// 最常见的一种），照名字判重就会把后声明那一路整个抹掉 —— 中心连「有这一路」都不知道，
+/// 自助页里那一格干脆不存在，密钥等于白配。空标签（老写法只有一路）自己是一组，
+/// 不会和带标签的路互相顶掉。
 fn drop_exact_duplicates(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<String>) {
     let mut out: Vec<EngineModel> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut dropped = 0usize;
     for m in models {
-        if out
-            .iter()
-            .any(|p| p.name == m.name && visible_name(p) == visible_name(&m))
-        {
+        if out.iter().any(|p| {
+            p.channel == m.channel && p.name == m.name && visible_name(p) == visible_name(&m)
+        }) {
             dropped += 1;
             continue;
         }
@@ -329,7 +334,7 @@ fn drop_exact_duplicates(models: Vec<EngineModel>) -> (Vec<EngineModel>, Vec<Str
     }
     if dropped > 0 {
         notes.push(format!(
-            "引擎列出了 {dropped} 条完全一样的模型（引擎名与对外名都相同），只上报一条"
+            "引擎列出了 {dropped} 条完全一样的模型（同一条路、引擎名与对外名都相同），只上报一条"
         ));
     }
     (out, notes)
@@ -728,6 +733,64 @@ mod tests {
         let (listing, _) = policy.publish(ms);
         assert_eq!(listing.len(), 1);
         assert_eq!(visible_name(&listing[0]), "a");
+    }
+
+    /// 「不同路 → 同一个对外名字」不是重复，两条都得进上报帧。
+    ///
+    /// 真实形状：两条 `[[channels]]` 接同一个上游网关、各自一把密钥、`model_allow` 写同
+    /// 一个名字（两台 ModelScope key 分摊配额那种）。判重只看名字就会把**后声明那一路整个
+    /// 抹掉**：卫星的 `model_detail` 与中心的渠道行都按名字索引，于是那一格在自助页里
+    /// 干脆不存在、那把密钥等于白配。目录里照旧只露一次（一个名字卖不出一份以上）。
+    #[test]
+    fn same_name_from_two_channels_is_not_a_duplicate() {
+        let ms = vec![
+            EngineModel {
+                name: "Qwen/Qwen3.8-Flash-Next".into(),
+                channel: "qwen-ada".into(),
+                engine: "openai".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "Qwen/Qwen3.8-Flash-Next".into(),
+                channel: "qwen-modelscope".into(),
+                engine: "openai".into(),
+                ..Default::default()
+            },
+        ];
+        let (report, notes) = Policy::default().publish_report(ms.clone());
+        assert_eq!(
+            report.iter().map(|m| m.channel.as_str()).collect::<Vec<_>>(),
+            vec!["qwen-ada", "qwen-modelscope"],
+            "两条路各自的同名条目都得上报：{report:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("完全一样")),
+            "不同路不该被当成重复丢掉：{notes:?}"
+        );
+
+        // 目录那份照旧按名字收一条：消费者看见的是「能请求的名字」
+        let (listing, _) = Policy::default().publish(ms);
+        assert_eq!(listing.len(), 1, "目录里一个名字只出一次");
+
+        // 同一条路里引擎把同一条列两遍 = 还是只留一条，且说明点明是「同一条路」
+        let twice = vec![
+            EngineModel {
+                name: "a".into(),
+                channel: "local".into(),
+                ..Default::default()
+            },
+            EngineModel {
+                name: "a".into(),
+                channel: "local".into(),
+                ..Default::default()
+            },
+        ];
+        let (kept, notes) = Policy::default().publish_report(twice);
+        assert_eq!(kept.len(), 1, "同一条路里的重复照旧丢");
+        assert!(
+            notes.iter().any(|n| n.contains("同一条路")),
+            "说明要点明是同一条路里的重复：{notes:?}"
+        );
     }
 
     /// allow/deny 与别名在上报那份里同样生效（少了这一步就会出现「目录里没有、中心却登记的有」）。

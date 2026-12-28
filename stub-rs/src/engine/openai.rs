@@ -88,6 +88,9 @@ impl OpenAI {
                 let loaded = state == "loaded" || state == "running";
                 out.push(EngineModel {
                     channel: String::new(),
+                    // 引擎类别由引擎自己说：中心按它把这一路建成 openai 类型（协议走
+                    // /v1/chat/completions），不是按整机顶层 engine 猜
+                    engine: "openai".into(),
                     name: id.clone(),
                     platform_model: id.clone(),
                     // 原生 ID 由 modelname::report_wire_names 在出线上报前填：
