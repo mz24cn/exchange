@@ -17,6 +17,15 @@ name: stubd 出包
 #   这两次都只有**一个** run 在跑（没有 main/tag 成对抢 runner），所以已经不是并发抢
 #   runner 那么简单：这条注释本身就是触发器（paths 含本文件），让这条 workflow 再单独
 #   跑一次，看 macos 是被调度还是继续被 cancel —— 决定下一步是等自愈还是换机器出 mac 包。
+#   2026-12-29 再实测（v0.1.30：run 52522331699 tag + 52522321524 main）：两条都卡在
+#   组里，`/actions/runs/<id>/jobs` 五十分钟一直 total_count=0 —— 连 plan（ubuntu）都没
+#   被创建，所以这次不是「mac 那条队被 cancel」，是整个 run 没被调度。注：v0.1.29 的
+#   release 现在补齐了 6 个资产（含两个 mac 包），说明自愈补发这条路是通的，只是慢。
+#   这条注释照旧充当触发器：Cargo.toml=0.1.30、tag v0.1.30 已在、release 资产 0/6、
+#   stub-rs/ 自 tag 起未改 → plan 判待发版，用 HEAD 的产物发 v0.1.30。
+#   给下一位的硬约束：tag v0.1.30 钉在 544119d。**要把 stub-rs/ 的新改动提交进 main，
+#   就同时 bump Cargo.toml 并打 v0.1.31**；否则 plan 按「stub-rs/ 自 tag 起又改过」拒绝
+#   补发，v0.1.30 的 release 会一直空着（0 个资产），首页继续停在 0.1.29。
 on:
   workflow_dispatch:
   schedule:
