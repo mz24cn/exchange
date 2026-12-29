@@ -1,0 +1,25 @@
+[Unit]
+Description=Minimal message board (channels) on b.ei.ac.cn
+After=network.target
+
+[Service]
+Type=simple
+User=messageboard
+Group=messageboard
+WorkingDirectory=/srv/messageboard-disco
+EnvironmentFile=/etc/messageboard-disco/env
+ExecStart=/usr/bin/node /srv/messageboard-disco/server.mjs
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/messageboard-disco
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
