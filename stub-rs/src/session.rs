@@ -548,6 +548,15 @@ impl Sessions {
         }
 
         // 引擎在硬上限内没有给出 Done：回一条明确的错误并落台账。
+        //
+        // 两种"没有 Done"必须分开，且**都不许替上游改状态码**：
+        //   * timed_out  —— 真的到点了，这条才是 504 / engine_timeout；
+        //   * 没到点但流断了 —— 引擎自己没收尾（例如它已经把头 and 正文发上去了却忘了 Done）。
+        //     这时头已经发过，状态是**上游给的那个**（401/429/…），把它改写成 504 就等于
+        //     替上游编原因：卫星的 `fatal` 判据对 5xx 一律豁免，一次"额度用尽"就被洗成
+        //     "超时"，路既不冷却也不计失败。所以这里保留 head_status，另给一个
+        //     engine_incomplete 码，说明"是桩没收到终局，不是上游慢"。
+        let code = if timed_out { "engine_timeout" } else { "engine_incomplete" };
         let msg = if timed_out {
             format!(
                 "engine timeout after {} ms (cold_start_ms={})",
@@ -556,13 +565,20 @@ impl Sessions {
         } else {
             "engine stream closed without final result".to_string()
         };
+        let status: u16 = if timed_out {
+            504
+        } else if head_sent {
+            head_status
+        } else {
+            502
+        };
         if !head_sent {
-            self.send_err(&tx, &sid, 504, "engine_timeout", &msg);
+            self.send_err(&tx, &sid, status, code, &msg);
         } else {
             Self::frame(
                 &tx,
-                json!({"t": T_RESP_END, "sid": sid, "seq": seq, "status": 504,
-                       "err_code": "engine_timeout", "message": msg, "usage_source": "none",
+                json!({"t": T_RESP_END, "sid": sid, "seq": seq, "status": status,
+                       "err_code": code, "message": msg, "usage_source": "none",
                        "finish_reason": "error", "engine": self.engine.name(),
                        "duration_ms": started.elapsed().as_millis() as i64}),
             );
@@ -875,6 +891,99 @@ mod tests {
             naming,
             "tunnel:sat-test",
         )
+    }
+
+    /// **上游说"这个账户没额度了"，桩不许把它转写成"超时"。**
+    ///
+    /// 现场形状（生产 sat-cn-main 的 `qwen-ada` / `qwen-modelscope` 两路，2026-12-29）：上游
+    /// 回 `401 {"error":{"message":"insufficient balance"}}`，桩那边却上报 `504 engine_timeout`。
+    /// 于是卫星把这一单记成 timeout：`fail_by` 里看不到措辞、`fatal_kind` 对 5xx 一律豁免，
+    /// 一条已经烧穿当日额度的路既不计失败也不进冷却，下一单照样投它（现场：24 次尝试全超时、
+    /// 零产出、`benched=false`）。对照 `/cc/agents/runtime/common.py` 的
+    /// `FAIL_FAST_MODEL_ERROR_RES`：那边直接吃上游正文，`insufficient balance` 命中就把这个
+    /// 模型钉 12 小时（`MODEL_CLUSTER_COOLDOWN=43200`）。差别只在**措辞有没有被中途改写**。
+    #[tokio::test]
+    async fn an_upstream_refusal_arrives_as_the_refusal_not_as_a_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 假上游");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let body = r#"{"error":{"message":"insufficient balance","type":"insufficient_quota"}}"#;
+            let head = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut sock, head.as_bytes())
+                .await
+                .expect("响应头");
+            tokio::io::AsyncWriteExt::write_all(&mut sock, body.as_bytes())
+                .await
+                .expect("响应体");
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+        });
+
+        let s = Arc::new(Sessions::new(
+            Engine::OpenAI(crate::engine::openai::OpenAI {
+                base: format!("http://{addr}/v1"),
+                disclosure: Disclosure::default(),
+                api_key: "sk-test".into(),
+            }),
+            Pool::new(),
+            1,
+            4096,
+            "/tmp/stubd-session-refusal-ledger.jsonl".to_string(),
+            30_000,
+            Policy::default(),
+            "tunnel:sat-test",
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        s.start(
+            tx,
+            Frame {
+                sid: Some("s-refusal".into()),
+                method: Some("POST".into()),
+                path: Some("/v1/chat/completions".into()),
+                b64: Some(B64.encode(
+                    br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                )),
+                ..Default::default()
+            },
+        );
+
+        let mut head_status = 0u16;
+        let mut end: Option<Value> = None;
+        while let Some(v) = rx.recv().await {
+            match v["t"].as_str().unwrap_or_default() {
+                T_RESP_HEAD => head_status = v["status"].as_u64().unwrap_or(0) as u16,
+                T_RESP_END => {
+                    end = Some(v);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("这一单必须有 resp_end 收尾");
+        assert_eq!(head_status, 401, "上游的状态要原样上报，不是替它编一个");
+        assert_eq!(
+            end["status"].as_u64(),
+            Some(401),
+            "resp_end 里的状态必须是上游那个 401：把 4xx 改成 504，卫星的 fatal 判据\
+             （5xx 一律豁免）就会放掉一条已经废掉的路。收到的是：{end}"
+        );
+        assert_eq!(
+            end["err_code"].as_str(),
+            Some("upstream_http_401"),
+            "错误码要说清「上游拒绝、状态 401」，不能是 engine_timeout：{end}"
+        );
+        assert_eq!(
+            end["finish_reason"].as_str(),
+            Some("error"),
+            "这一单没产出，必须按 error 收尾（卫星据此不计费、不签凭证）：{end}"
+        );
     }
 
     /// 引擎按路径报名、中心按规范名回传：冷启动预算必须还能查到。

@@ -336,6 +336,17 @@ async fn run(
         });
         let err = json!({"error": {"message": format!("ollama /api/chat HTTP {}: {}", resp.status, trim(&text)), "type": "upstream_error", "code": resp.status}});
         let _ = tx.send(ExecEvent::Chunk(err.to_string().into_bytes()));
+        // 与 openai.rs 同一条规矩：非 200 也要收尾。少了 Done，session 会把上游这句
+        // "HTTP 401: insufficient balance" 改写成 504 / engine_timeout（见 openai.rs 那段注释）。
+        let _ = tx.send(ExecEvent::Done(ExecOutcome {
+            usage: Usage::default(),
+            usage_source: "none".into(),
+            error: Some(format!("upstream_http_{}", resp.status)),
+            finish_reason: "error".into(),
+            ttft_ms: -1,
+            duration_ms: super::now_millis(start),
+            engine: "ollama".into(),
+        }));
         return Ok(());
     }
     let _ = tx.send(ExecEvent::Head {

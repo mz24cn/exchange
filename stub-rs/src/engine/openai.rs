@@ -190,12 +190,33 @@ async fn run(
 
     let mut resp = post_json(base, &upstream_path(&req.path), &payload, api_key).await?;
     if resp.status != 200 {
+        // 上游给了一个非 200：这是**回答**，不是"没回答"。状态、正文、以及一条 Done 都得交上去。
+        //
+        // Done 尤其不能省。少了它，session 的收流循环看到的是"引擎通道关掉了但没有终局"，
+        // 于是替上游编一条 504 / engine_timeout —— 上游刚说的 `insufficient balance`
+        // （当日额度用尽）就被改写成"超时"。卫星那边 `fatal_kind` 对 5xx 一律豁免
+        // （一张 nginx 502 页面里也写着 "403 Forbidden"，不能当路废的证据），于是这条
+        // 已经烧穿额度的路既不计失败、也不进冷却，下一单继续投。对照
+        // `/cc/agents/runtime/common.py`：措辞 `insufficient balance` 是直接命中的，
+        // 命中就把这个模型钉 12 小时。差别只在于那边直接对上上游，措辞不会被转写。
         let text = resp.body.read_all_text().await.unwrap_or_default();
         let _ = tx.send(ExecEvent::Head {
             status: resp.status,
             content_type: "application/json".into(),
         });
         let _ = tx.send(ExecEvent::Chunk(text.into_bytes()));
+        let _ = tx.send(ExecEvent::Done(ExecOutcome {
+            usage: Usage::default(),
+            usage_source: "none".into(),
+            // error 只放机器读的码：正文里的措辞已经随 Chunk 上去了，卫星会把正文前
+            // 4096 字节和这条拼在一起判性质（satnetd consumer.rs 的 fatal 那段）。
+            // 上游正文里可能带用户写的内容，别把它抄进 err_code（那个会进运维日志）。
+            error: Some(format!("upstream_http_{}", resp.status)),
+            finish_reason: "error".into(),
+            ttft_ms: -1,
+            duration_ms: super::now_millis(start),
+            engine: "openai".into(),
+        }));
         return Ok(());
     }
     let _ = tx.send(ExecEvent::Head {
