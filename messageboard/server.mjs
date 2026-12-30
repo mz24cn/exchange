@@ -43,7 +43,7 @@ let saveChain = Promise.resolve();
  * 名称与 logo 可用 CHANNEL_<ID>_NAME / CHANNEL_<ID>_NAME_EN / CHANNEL_<ID>_LOGO 覆盖。
  * ------------------------------------------------------------------------ */
 const CHANNELS = [
-  { id: 'inf3', slug: 'inf3', name: '无问西东', nameEn: 'Wuwenxidong', logo: '🌗', blurb: '平台与使用问题' },
+  { id: 'inf3', slug: 'inf3', name: '无问西东', nameEn: 'Wuwenxidong', logo: '☯️', blurb: '平台与使用问题' },
   { id: 'agentsvc', slug: 'agentsvc', name: '玲珑', nameEn: 'Linglong', logo: '💎', blurb: 'Agent 服务' },
 ];
 
