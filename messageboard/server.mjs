@@ -12,6 +12,7 @@ const config = {
   adminUser: process.env.ADMIN_USER || 'admin',
   adminPassword: process.env.ADMIN_PASSWORD || '',
   publicTitle: process.env.PUBLIC_TITLE || '留言板',
+  publicTitleEn: process.env.PUBLIC_TITLE_EN || '',
   sessionName: process.env.SESSION_NAME || 'mb_sid',
   langCookieName: process.env.LANG_COOKIE_NAME || 'mb_lang',
   sessionTtlMs: Number(process.env.SESSION_TTL_MS || 7 * 24 * 60 * 60 * 1000),
@@ -398,6 +399,13 @@ function t(lang, key, vars) {
   return value;
 }
 
+// 站名「留言板」三个字也跟着界面语言走：中文取 PUBLIC_TITLE，英文取
+// PUBLIC_TITLE_EN；没配英文就用房表里的 board_subtitle，不再把中文硬贴到英文页面上。
+function siteTitle(lang) {
+  if (lang === 'en') return config.publicTitleEn || t('en', 'board_subtitle');
+  return config.publicTitle;
+}
+
 function appendHeader(res, name, value) {
   const current = res.getHeader(name);
   if (!current) {
@@ -706,6 +714,27 @@ async function cleanupUploads() {
   }
 }
 
+// 彻底删除一条留言时，把它占用的上传图片一并抹掉：attachments 里的是显式引用，
+// 再扫一遍 meta.usedBy 兜住正文里引用过但没进 attachments 的图，别在磁盘上留孤儿。
+async function purgeMessageUploads(message) {
+  const ids = new Set(normalizeAttachmentIds(message.attachments));
+  try {
+    await fsp.mkdir(uploadDir, { recursive: true });
+    for (const entry of await fsp.readdir(uploadDir)) {
+      if (!entry.endsWith('.json')) continue;
+      const id = entry.replace(/\.json$/, '');
+      if (!uploadIdPattern.test(id)) continue;
+      const meta = await readUploadMeta(id);
+      if (meta && String(meta.usedBy) === String(message.id)) ids.add(id);
+    }
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') console.error('failed to scan uploads for purge', error);
+  }
+  for (const id of ids) await deleteUpload(id);
+  message.attachments = [];
+  return ids.size;
+}
+
 /* --------------------------------------------------------------------------
  * 文案表：zh / en 两套，服务端渲染时直接取用。
  * ------------------------------------------------------------------------ */
@@ -772,6 +801,8 @@ const I18N = {
     restore: '恢复为已显示',
     delete: '删除',
     delete_confirm: '删除这条留言？',
+    purge: '彻底删除',
+    purge_confirm: '彻底删除这条留言？正文、联系方式、本地标识和图片会被抹掉，且无法恢复。',
     not_found_title: '未找到',
     not_found: '未找到页面',
     bad_request_title: '请求无效',
@@ -787,13 +818,15 @@ const I18N = {
     notice_rejected: '已隐藏。',
     notice_restored: '已恢复。',
     notice_deleted: '已删除。',
+    notice_purged: '已彻底删除，无法恢复。',
+    notice_purge_blocked: '只有「已删除」的留言才能彻底删除，请先点删除。',
     notice_invalid_credentials: '用户名或密码错误。',
     notice_not_logged_in: '请先登录。',
     notice_invalid_contact: '联系方式格式不正确，请检查邮箱、手机、QQ 等字段。',
     notice_lang: '语言已切换。',
   },
   en: {
-    board_subtitle: 'message board',
+    board_subtitle: 'Message Board',
     admin: 'Admin',
     admin_title: 'Admin',
     admin_login: 'Admin sign in',
@@ -854,6 +887,8 @@ const I18N = {
     restore: 'Restore',
     delete: 'Delete',
     delete_confirm: 'Delete this message?',
+    purge: 'Purge permanently',
+    purge_confirm: 'Purge this message for good? Its text, contacts, local identifier and images are erased and cannot be restored.',
     not_found_title: 'Not found',
     not_found: 'Page not found',
     bad_request_title: 'Invalid request',
@@ -869,6 +904,8 @@ const I18N = {
     notice_rejected: 'Hidden.',
     notice_restored: 'Restored.',
     notice_deleted: 'Deleted.',
+    notice_purged: 'Purged permanently; it cannot be restored.',
+    notice_purge_blocked: 'Only messages already marked deleted can be purged. Use Delete first.',
     notice_invalid_credentials: 'Invalid username or password.',
     notice_not_logged_in: 'Please sign in first.',
     notice_invalid_contact: 'One or more contact fields are invalid. Please check email, mobile, QQ, etc.',
@@ -922,6 +959,8 @@ const NOTICE_KEYS = [
   'rejected',
   'restored',
   'deleted',
+  'purged',
+  'purge_blocked',
   'invalid_credentials',
   'not_logged_in',
   'invalid_contact',
@@ -1376,7 +1415,7 @@ function topbar(session, lang, channelId, options = {}) {
   return `
 <header class="topbar">
   <div class="topbar-left">
-    <a class="brand" href="/" title="${attr(config.publicTitle)}">${esc(config.publicTitle)}</a>
+    <a class="brand" href="/" title="${attr(siteTitle(lang))}">${esc(siteTitle(lang))}</a>
     ${boardNav(channel.id, lang)}
   </div>
   <div class="controls">
@@ -1473,7 +1512,7 @@ function publicPage(session, lang, channelId, flash) {
     ? rest.map((m) => publicCard(m, lang)).join('')
     : `<div class="card">${esc(t(lang, 'no_public'))}</div>`;
 
-  const title = `${channelName(channel, lang)} · ${config.publicTitle}`;
+  const title = `${channelName(channel, lang)} · ${siteTitle(lang)}`;
   const content = `
 ${topbar(session, lang, channel.id, {})}
 <main>
@@ -1596,7 +1635,7 @@ ${topbar(session, lang, channelOf(boardFilter === 'all' ? DEFAULT_CHANNEL : boar
   ${messages.length ? messages.map((m) => adminCard(m, session, lang, statusFilter, query, boardFilter)).join('') : `<div class="card">${esc(t(lang, 'no_messages'))}</div>`}
 </main>
 `;
-  return layout(`${config.publicTitle} · ${t(lang, 'admin_title')}`, content, lang);
+  return layout(`${siteTitle(lang)} · ${t(lang, 'admin_title')}`, content, lang);
 }
 
 function adminListHref({ status, q, board }) {
@@ -1679,6 +1718,7 @@ ${csrfInput(session)}
 <button type="submit" name="action" value="reject" class="secondary">${esc(t(lang, 'hide'))}</button>
 <button type="submit" name="action" value="restore" class="secondary">${esc(t(lang, 'restore'))}</button>
 <button type="submit" name="action" value="delete" class="danger" data-confirm-key="delete_confirm" data-confirm-text="${attr(t(lang, 'delete_confirm'))}">${esc(t(lang, 'delete'))}</button>
+${message.status === 'deleted' ? `<button type="submit" name="action" value="purge" class="danger" data-confirm-key="purge_confirm" data-confirm-text="${attr(t(lang, 'purge_confirm'))}">${esc(t(lang, 'purge'))}</button>` : ''}
 </div>
 </form>
 </article>`;
@@ -1852,6 +1892,33 @@ async function handleAdminMessage(req, res, id, body, lang) {
   const filterStatus = clean(body.filter_status, 20) || 'all';
   const filterQ = clean(body.filter_q, 80);
   const filterBoard = clean(body.filter_board, 30) || 'all';
+
+  // 彻底删除：连记录本身和它占用的图片一起抹掉，只对「已删除」开放，
+  // 避免在待审/已显示的卡片上一键吃掉在线内容。
+  if (action === 'purge') {
+    if (message.status !== 'deleted') {
+      const blocked = new URLSearchParams({
+        status: filterStatus,
+        q: filterQ,
+        board: filterBoard,
+        notice: 'purge_blocked',
+      });
+      redirect(res, withLang(`/admin?${blocked.toString()}`, lang));
+      return;
+    }
+    const images = await purgeMessageUploads(message);
+    state.messages = state.messages.filter((item) => Number(item.id) !== Number(message.id));
+    await save();
+    console.log(`purged message #${message.id} channel=${message.channel} images=${images}`);
+    const params = new URLSearchParams({
+      status: filterStatus,
+      q: filterQ,
+      board: filterBoard,
+      notice: 'purged',
+    });
+    redirect(res, withLang(`/admin?${params.toString()}`, lang));
+    return;
+  }
 
   if (['save', 'approve', 'reject', 'restore'].includes(action)) {
     const contactResult = readContactFields(body);

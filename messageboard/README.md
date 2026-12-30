@@ -23,6 +23,8 @@
 - 公开页只显示审核通过的留言；顶部展示被标记为“精选到 FAQ”的回答。
 - 中英文界面：顶栏按钮切换，结果写入浏览器 `localStorage`（`board-lang`）与 Cookie（`mb_lang`），
   也支持 `?lang=zh|en`；未设置时按浏览器 `Accept-Language` 兜底。
+  站名「留言板」三个字同样跟着切：中文取 `PUBLIC_TITLE`，英文取 `PUBLIC_TITLE_EN`
+  （没配就用内置的 `Message Board`），标签页标题、顶栏站名、后台标题走同一套。
   早期英文切换失效的原因是 document 级事件委托被 `<html>` 上的 `[data-theme]` 选择器误伤，
   现在主题与语言按钮各自直接绑定，主题变量写在 `html[data-board-theme]`，不再冲突。
 - 版面自适应：宽度 ≥1000px 时消息列表用 `minmax(0,1fr)` 撑满留言框以外的全部空间，
@@ -35,6 +37,11 @@
   `submitter_token` 提交，后端只存哈希）；后端同时记录客户端 IP 与浏览器 UA。
 - 管理员可按频道筛选，并可编辑称呼/联系方式/正文、撰写回答、显示回答、精选到 FAQ、
   显示、隐藏（reject）、恢复、删除。
+- 「删除」是软删除：留言标成已删除，公开页与精选不再显示，但仍留在 `state.json` 里，可以恢复。
+- 已删除的留言另有一个「彻底删除」（purge）：记录本身从 `state.json` 移除，正文、联系方式、
+  本地标识与它占用的上传图片一并抹掉，不可恢复。只有状态为已删除的卡片才出现这个按钮，
+  待审核/已显示的留言点不到；后端同样会挡（返回 `notice=purge_blocked`）。每次彻底删除会在
+  服务日志里留一行 `purged message #<id> channel=<频道> images=<图片数>`。
 
 ## 路由
 
@@ -43,7 +50,7 @@
 | GET | `/`、`/c/inf3` | 默认频道 无问西东 |
 | GET | `/c/agentsvc` | 频道 玲珑 |
 | POST | `/`、`/c/<slug>`、`/messages` | 提交留言（表单带 `csrf`、`board`、蜜罐 `website`） |
-| POST | `/messages/<id>`、`/c/<slug>/messages/<id>` | 管理员动作：`save`/`approve`/`reject`/`restore`/`delete` |
+| POST | `/messages/<id>`、`/c/<slug>/messages/<id>` | 管理员动作：`save`/`approve`/`reject`/`restore`/`delete`/`purge` |
 | POST | `/uploads.json` | 图片上传，返回 `{ok,id,url,mime,size}` |
 | GET | `/uploads/<id>` | 图片读取，`cache-control: private` |
 | GET | `/admin`、`/admin/login` | 后台与登录（支持 `status`、`q`、`board` 筛选） |
@@ -60,6 +67,7 @@ DATA_DIR=/var/lib/messageboard-disco
 ADMIN_USER=admin
 ADMIN_PASSWORD=...
 PUBLIC_TITLE=留言板
+PUBLIC_TITLE_EN=Message Board
 SESSION_NAME=mb_sid
 LANG_COOKIE_NAME=mb_lang
 SESSION_TTL_MS=604800000
@@ -91,6 +99,12 @@ CHANNEL_AGENTSVC_LOGO=💎
 | `/root/messageboard-disco-admin.txt` | 管理员凭据，权限 `600` |
 
 `disc.ei.ac.cn` 已改给 Discourse-RS（`127.0.0.1:8080`），留言板入口是 `https://b.ei.ac.cn/`。
+
+`b.ei.ac.cn` 同样走 nginx 反代：80 直接 301 到 https，443（通配符证书、HSTS）
+`proxy_pass http://127.0.0.1:8091`，带 `Host`、`X-Real-IP $remote_addr`、`X-Forwarded-For`、
+`X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-Port`；`client_max_body_size 20m`，
+`proxy_read/send_timeout 3600s`、关闭缓冲。所以服务只绑 `127.0.0.1`、不直接对外，
+真实客户端 IP 从 `X-Real-IP` 读，访问日志在 `/var/log/nginx/b.ei.ac.cn.access.log`。
 
 无问西东首页顶栏也挂着这条「留言板」。它的地址不是写死在前端，而是中心 `/api/status` 下发的
 `message_board_url`（设置项 `MessageBoardUrl`）：
