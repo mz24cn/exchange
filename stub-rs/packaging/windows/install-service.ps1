@@ -60,7 +60,10 @@ param(
     [string]$Device = "",
     [string]$InstallDir = "$env:ProgramData\satnet",
     [string]$RunAsUser = "$env:USERDOMAIN\$env:USERNAME",
-    [string]$TaskName = "satnet-stubd"
+    [string]$TaskName = "satnet-stubd",
+    # 升级：只换二进制，身份原样。版本从已装 stubd.exe 的 --print-paths 头一行读，
+    # 读不到退回包里的 VERSION 文件。同版本直接退出（不 stop 任务、不改配置、不重启）。
+    [switch]$Update
 )
 $ErrorActionPreference = "Stop"
 
@@ -213,11 +216,62 @@ if ($ApiKey) { Set-TomlValue "api_key" $ApiKey }        # 只用于「桩 → �
 if ($Name) { Set-TomlValue "name" $Name }
 if ($Device) { Set-TomlValue "device" $Device }
 
+# ---------- 升级（-Update / --update）：只换二进制，身份原样 ----------
+# Windows 侧「删掉这台桩再上线」原来是四步（卸载 → 删配置 → 重装 → 手填身份），中间
+# 任何一步手滑都把一台有历史结算的节点变成新节点。-Update 的语义就一条：换程序、不换身份。
+#   * 本机没有 link_secret 就别升级：中心那边没有这台机器的档案可恢复，自动重装只会
+#     造一个新档案（换 secret = 换一台节点，旧渠道、历史结算、健康记录接不上）。
+#   * 包里的版本 == 已装的版本 -> 直接退出：不 stop 任务、不改配置、不重启。
+#   * 版本不同 -> 先停正在跑的 stubd（运行中的 exe 覆盖不掉），删旧再放新，末尾照旧
+#     重新注册计划任务并立刻起跑一次。
+# 版本读法与 Linux 侧同一套：已装二进制的 --print-paths 头一行 `stubd <ver> (target:…)`；
+# 包里那个读不出来（旧包没带 VERSION）就不做版本比较，按普通重装走。
+function Installed-Version([string]$Path) {
+    if (-not (Test-Path $Path)) { return "" }
+    $line = ""
+    try { $line = (& $Path --print-paths 2>$null | Select-Object -First 1) } catch { return "" }
+    if ($line -match '^stubd\s+(\S+)\s+\(') { return $matches[1] }
+    return ""
+}
+
+$installedExe = Join-Path $InstallDir "stubd.exe"
+$haveVer = ""
+$pkgVer = ""
+if ($Update) {
+    if ($Generated) {
+        Fail "-Update 要求本机已有 link_secret（$cfg 里没有可用的值），没有身份可恢复。升级只换二进制、不造新节点；这台机器要首次上线就用不带 -Update 的那句（带 -SetupKey）。本次没写、没改、没启动。"
+    }
+    $pkgVer = Installed-Version $exe
+    if (-not $pkgVer) {
+        $verFile = Join-Path $PSScriptRoot "VERSION"
+        if (Test-Path $verFile) { $pkgVer = ([string](Get-Content $verFile -TotalCount 1)).Trim() }
+    }
+    $haveVer = Installed-Version $installedExe
+    if (-not $haveVer) {
+        [Console]::Error.WriteLine("[i ] 本机没有可读的已装 stubd.exe（$installedExe）：-Update 按首次安装处理（身份仍按 -Secret / -SetupKey 规则）。")
+    } elseif (-not $pkgVer) {
+        [Console]::Error.WriteLine("[i ] 包里的二进制读不出版本、包内也没有 VERSION 文件：不做版本比较，按普通重装覆盖（身份保留）。")
+    } elseif ($pkgVer -eq $haveVer) {
+        Write-Host "已是这个版本（stubd $haveVer）：不换二进制、不 stop 任务、不改配置、不重启。"
+        Write-Host "要强制重装同一版本：去掉 -Update 重跑（link_secret 仍会保留）。"
+        exit 0
+    } else {
+        Write-Host "版本替换：stubd $haveVer -> stubd $pkgVer（link_secret 原样保留）"
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 # 先收紧目录 ACL，再写凭据或开机启动文件。
 icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "${RunAsUser}:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "无法保护安装目录（icacls 失败）。" }
-Copy-Item $exe (Join-Path $InstallDir "stubd.exe") -Force
+if (Test-Path $installedExe) {
+    # 运行中的 exe 覆盖不掉：先让计划任务把当前进程停掉，再删 —— 先删后放，不留半个二进制。
+    schtasks /End /TN $TaskName 2>$null | Out-Null
+    Get-Process -Name stubd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    Remove-Item -Force -ErrorAction SilentlyContinue $installedExe
+}
+Copy-Item $exe $installedExe -Force
 # 原子写：先落同目录 .tmp 再 Move（同卷 rename）。中途被杀不会留下半截配置，
 # 而半截配置等于丢令牌 = 丢这台机器在中心的身份。
 $tmp = "$cfg.tmp"
@@ -241,6 +295,8 @@ if ($SetupKey) {
 # 引擎密钥说一句就够：它落在配置文件里（不在计划任务命令行上），且只用于「桩 → 引擎」。
 if ($ApiKey) {
     Write-Host "引擎密钥已写入 $cfg（$($ApiKey.Length) 个字符，值不回显）：只有「桩 → 引擎」这一跳会带上它。"
+    Write-Host "     落点在 $cfg 顶层（单路引擎的老键），不在 [[channels]] 里；要多路引擎就照着"
+    Write-Host "     etc\stubd\config.example.toml 手写 [[channels]] 段，桩会优先读那些段。"
 } elseif ($EngineBase -and -not (Read-TomlValue "api_key")) {
     Write-Host "[i ] 换了引擎地址但配置里没有 api_key：引擎若开了鉴权会 401（加 -ApiKey <引擎密钥> 重跑，或在配置里写 api_key）。"
 }
@@ -309,6 +365,9 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $principal -Force -Description "SatNet 本地供给桩 stubd" | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
+if ($Update -and $haveVer -and $pkgVer -and $haveVer -ne $pkgVer) {
+    Write-Host "升级完成：stubd $haveVer -> stubd $pkgVer（link_secret 未改）。核对： & $InstallDir\stubd.exe --version"
+}
 Write-Host ""
 Write-Host "已注册计划任务 $TaskName（开机自启、失败 1 分钟后重试），并已立刻起跑一次"
 Write-Host "检查： Get-ScheduledTaskInfo -TaskName $TaskName"

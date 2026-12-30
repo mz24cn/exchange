@@ -111,6 +111,18 @@ python3 - "$SRC" "$DEST" "$BASE" "$CENTER_URL" <<'PY'
 import json, os, sys, time
 src, dst, base, center = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4]
 m = json.load(open(src, encoding="utf-8"))
+# 本地 build.sh 经常只出得动一部分平台（交叉链不动 ring / 没有 macOS SDK）。这种半套
+# MANIFEST 直接落到首页清单上，页面就会显示一个「中心镜像上没有这个包」的 404 链接，
+# 或者干脆少了三个平台 —— 而清单一旦提交，用户复制的就是坏命令。要发全量就走
+# publish-manifest-from-github.sh（从 release 的资产拼），确实只想发子集时显式加
+# STUB_PUBLISH_PARTIAL=1，让「我知道我在发半套」这个决定留下痕迹。
+skipped = [s.get("target", "?") for s in (m.get("skipped_targets") or [])]
+if skipped and not os.environ.get("STUB_PUBLISH_PARTIAL"):
+    sys.exit(
+        "MANIFEST 里有构建失败的平台（" + ", ".join(skipped) + "），拒绝把这套半份清单写到首页："
+        + dst + "\n  出全量用 packaging/publish-manifest-from-github.sh（从 GitHub release 拼）；"
+        "\n  只想发子集就 STUB_PUBLISH_PARTIAL=1 重跑（首页会缺这些平台）。"
+    )
 m["download_base"] = base
 m["default_center_url"] = center
 m["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
