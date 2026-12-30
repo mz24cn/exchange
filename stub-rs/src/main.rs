@@ -2068,11 +2068,7 @@ async fn main() -> Result<()> {
         );
         println!(
             "channels_form={}",
-            if cfg.labeled() {
-                "[[channels]]：中心一条节点档案挂多条渠道，按请求帧上的 channel 选引擎"
-            } else {
-                "engine_base / [[engines]]：中心一条渠道"
-            }
+            "所有引擎均作为渠道，按请求帧上的 channel 选择引擎"
         );
         for ch in &cfg.channels {
             // 一行一条渠道：只报身份的**来源与落点**，永不报值（这份输出会被贴进工单）
@@ -2287,10 +2283,7 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        // 逐路探活。**只有主渠道**（真正接进隧道那一路）探不上才算自检失败：其余各路这一版
-        // 还没接进隧道，探不通是「配了但还没上」，不是「线上坏了」——把它们当失败退出，
-        // 升级后的装机脚本会以为这次装坏了。
-        let mut primary_err: Option<String> = None;
+        // 逐路探活：每条渠道分别报告结果。
         for ch in &cfg.channels {
             let eng = engine_from_spec(
                 &ch.engine,
@@ -2329,10 +2322,6 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
-                Err(e) if ch.primary => {
-                    println!("[stubd] 渠道 {}（主渠道）引擎不可用：{e}", ch.id);
-                    primary_err = Some(format!("主渠道引擎不可用: {e}"));
-                }
                 Err(e) => {
                     eprintln!(
                         "[stubd] 警告：渠道 {} 引擎不可用：{e} —— 这一路已接进隧道，但列不出模型，\n  \
@@ -2341,9 +2330,6 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-        }
-        if let Some(e) = primary_err {
-            return Err(anyhow::anyhow!(e));
         }
         return Ok(());
     }
@@ -2607,8 +2593,7 @@ fn backoff_for(retry_at: &mut HashMap<String, Instant>, label: &str) -> u64 {
 
 /// 一路渠道在运行期的样子：引擎实例、这一路的命名策略、帧上带的渠道标签。
 ///
-/// 标签只在 `[[channels]]` 写法下存在（`cfg.labeled()`）。顶层老键合成的那一路**不带标签**：
-/// 线上绝大多数机器就一条上游，中心也只有一条渠道档案，帧上多一个键毫无收益。
+/// 每条渠道都有标签；顶层兼容配置作为 `default` 渠道上报。
 pub(crate) struct ChanRuntime {
     pub(crate) spec: config::ChannelSpec,
     pub(crate) engine: Engine,
@@ -2633,11 +2618,7 @@ pub(crate) async fn build_chan_runtimes(cfg: &Config) -> Vec<ChanRuntime> {
             spec: ch.clone(),
             naming: naming(cfg, &ch.engine),
             engine,
-            label: if cfg.labeled() {
-                Some(ch.id.clone())
-            } else {
-                None
-            },
+            label: Some(ch.id.clone()),
         });
     }
     out
@@ -2652,13 +2633,13 @@ pub(crate) struct ChanPipe {
 
 /// 请求帧上的 `channel` → 这一路的下标。
 ///
-/// * 帧上**没有** channel：老卫星/中心没带标签 → 走主渠道（第一路）。今天的行为。
+/// * 帧上没有 channel：兼容旧请求 → 走 default（旧配置时为第一路）。
 /// * 有标签且对上号：走那一路。
 /// * 有标签但对不上号：`None` → 由调用方回 503 `channel_unavailable`。
 ///   **不能**退到主渠道：那样这一单会结算到别的渠道档案上，钱和 SLA 都记错人。
 fn pick_channel(by_label: &HashMap<String, usize>, want: Option<&str>) -> Option<usize> {
     match want.map(str::trim).filter(|v| !v.is_empty() && *v != "-") {
-        None => Some(0),
+        None => by_label.get("default").copied().or(Some(0)),
         Some(w) => by_label.get(w).copied(),
     }
 }

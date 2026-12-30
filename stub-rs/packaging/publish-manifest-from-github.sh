@@ -101,7 +101,9 @@ else:
 
 sums = {}
 for line in raw.decode("utf-8").splitlines():
-    m = re.match(r"^([0-9a-f]{64})\s+\S*?([\w.+-]+\.(?:tar\.gz|zip|deb|rpm))$", line.strip())
+    # 0.1.31 起对外是自解压安装器（stubd-<ver>-<os>-<arch>-install.sh / -install.ps1），
+    # 老镜像目录里还留着历史 tar.gz/zip，两种名字都要认，否则对账会把该发的包当成外来文件。
+    m = re.match(r"^([0-9a-f]{64})\s+\S*?([\w.+-]+(?:-install\.(?:sh|ps1)|\.(?:tar\.gz|zip|deb|rpm)))$", line.strip())
     if m:
         sums[m.group(2)] = m.group(1)
 if not sums:
@@ -111,7 +113,8 @@ prefix = f"stubd-{version}-"
 artifacts, unreachable = [], []
 for f, sha in sorted(sums.items()):
     target = f[len(prefix):] if f.startswith(prefix) else f
-    for ext in (".tar.gz", ".zip", ".deb", ".rpm"):
+    # -install.sh / -install.ps1 要先剥：它们是「后缀 + 安装器」两段，剩下才是 target。
+    for ext in ("-install.sh", "-install.ps1", ".tar.gz", ".zip", ".deb", ".rpm"):
         if target.endswith(ext):
             target = target[: -len(ext)]
             break

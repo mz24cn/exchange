@@ -73,7 +73,11 @@ SUMS="$(printf '%s\n' $sums_list | grep -v '^SHA256SUMS\.txt$' | tail -1)"
 
 # 目录里最新的那代版本号。行为类门禁（如 macOS bash 3.2 兼容）只对这一代判失败：老包是留着
 # 给老节点升级用的，把发版卡死在一个改不动的历史文件上没有意义 —— 但必须说出来是哪些包坏。
-NEWEST_VER="$(ls stubd-*.tar.gz stubd-*.zip 2>/dev/null \
+# 0.1.31 起对外产物是 stubd-<ver>-<平台>-install.sh / -install.ps1（自解压），
+# tar.gz / zip 退成外壳里的载荷。两种名字都要认：中心镜像目录里同时躺着历史 tar 包
+# （老节点升级要拿它们当对照），只认一种就会把 NEWEST_VER 取错，连带后面
+# 「历史包只 note 不 bad」那条判断跟着错。
+NEWEST_VER="$(ls stubd-*-install.sh stubd-*-install.ps1 stubd-*.tar.gz stubd-*.zip 2>/dev/null \
               | sed -n 's/^stubd-\([^-]*\)-.*/\1/p' | sort -V | tail -1)"
 
 # MANIFEST 与目录里实际躺着的包必须一一对应：否则「首页列出的包」和「能下载的包」
@@ -165,7 +169,86 @@ print(f"{mach:x} {'interp' if interp else 'static'}")
 PY
 }
 
+# ---------------- 自解压外壳自己的体检 ----------------
+# 载荷「里面是什么」由下面那一大圈检查管（它们一行没改，收的文件换成还原出来的载荷）；
+# 这一段只管外壳本身：标记完整、空跑不装、校验能挡住被改过的字节、以及「外壳里没有安装规则」。
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+for w in stubd-*-install.sh stubd-*-install.ps1; do
+  [ -f "$w" ] || continue
+  # 标记各恰好一次：外壳正文里那两个串是分段拼出来的，凑不出完整标记，所以这条判据
+  # 不会被自己的注释污染。少一次 = 载荷被截；多一次 = 有人在文件里塞了第二份载荷。
+  nb=$(grep -c "^__STUBD_PAYLOAD_BEGIN__$" "$w" 2>/dev/null || true)
+  ne=$(grep -c "^__STUBD_PAYLOAD_END__$" "$w" 2>/dev/null || true)
+  if [ "$nb" = "1" ] && [ "$ne" = "1" ]; then
+    ok "$w 载荷标记各一次"
+  else
+    bad "$w 载荷标记 begin=$nb end=${ne}（应各 1 次）—— 文件不完整或被改动过"
+  fi
+
+  # 外壳里不该有任何安装动作：规则只在内层那份，两份实现迟早说出不同的话。
+  if grep -qE 'useradd|systemctl enable|launchctl load|schtasks' "$w"; then
+    bad "$w 外壳里出现了安装动作（useradd/systemctl/launchctl/schtasks）—— 规则应在内层"
+  else
+    ok "$w 外壳只做校验+解包+转交（没夹带安装规则）"
+  fi
+
+  case "$w" in
+    *-install.sh)
+      # 不带参数必须「只打说明、不动机器」：误执行的代价是在中心多出一个陌生节点档案，
+      # 旧档案还接不回来，所以这条是产品判据不是风格判据。
+      bare_out=$(bash "$w" 2>&1); bare_rc=$?
+      if [ "$bare_rc" = "2" ] && printf '%s' "$bare_out" | grep -q -- '--setup-key'; then
+        ok "$w 不带参数 = 打参数说明并退 2（不会当场生成 link_secret）"
+      else
+        bad "$w 不带参数：退出码 ${bare_rc}，输出里没有 --setup-key 说明（应当只打说明不装）"
+      fi
+      bash "$w" --verify-only >/dev/null 2>&1 \
+        && ok "$w --verify-only 通过" || bad "$w --verify-only 失败（载荷和外壳对不上）"
+      # 改一个字节必须被挡下来：这一条是整段设计的意义所在。
+      python3 - "$w" "$SCRATCH/mut.sh" <<'PYM' || bad "$w 造损坏副本失败"
+import pathlib, sys
+src, dst = sys.argv[1], sys.argv[2]
+b = bytearray(pathlib.Path(src).read_bytes())
+mark = b"__STUBD_" + b"PAYLOAD_BEGIN__"
+i = b.index(mark) + len(mark) + 1
+b[i] = 65 if b[i] != 65 else 66      # 换成 'A'/'B'：仍是合法 base64，绕过字符集检查，专测摘要
+pathlib.Path(dst).write_bytes(bytes(b))
+PYM
+      if bash "$SCRATCH/mut.sh" --verify-only >/dev/null 2>&1; then
+        bad "$w 载荷被改过一个字节却仍校验通过 —— 摘要没起作用"
+      else
+        ok "$w 载荷被改一字节即被拒（SHA-256 生效）"
+      fi
+      rm -f "$SCRATCH/mut.sh"
+      ;;
+    *-install.ps1)
+      bash "$HERE/ps1-lint.sh" "$w" >/dev/null 2>&1 \
+        && ok "$w 外壳自身带 UTF-8 BOM（中文 Windows 上 PowerShell 5.1 能读）" \
+        || bad "$w 外壳编码会被中文 Windows 按 ANSI 误读（见 ps1-lint.sh 输出）"
+      ;;
+  esac
+
+  # 还原载荷：给下面那些「包里面是什么」的检查用。.sh 走外壳的 --unpack（顺带实测外壳），
+  # .ps1 只能按同样标记规则解 base64（本机没有 PowerShell）。还原不出来就是发布事故。
+  unw=$(bash "$HERE/selfextract/unwrap-payload.sh" "$w" "$SCRATCH" 2>/tmp/unwrap-err-$$)
+  if [ -n "$unw" ] && [ -f "$unw" ]; then
+    ok "$w 载荷可还原 -> $(basename "$unw")"
+  else
+    bad "$w 载荷还原失败：$(tr '\n' ' ' < /tmp/unwrap-err-$$)"
+  fi
+  rm -f "/tmp/unwrap-err-$$"
+done
+
 for f in stubd-*; do
+  [ -f "$f" ] || continue
+  # 自解压外壳不是 tar/zip，直接喂给下面的分支会一律落到「不认识」。把 $f 换成上面
+  # 还原出来的那份载荷，检查逻辑本身一行不用改。
+  case "$f" in
+    *-install.sh)  f="$SCRATCH/${f%-install.sh}.tar.gz" ;;
+    *-install.ps1) f="$SCRATCH/${f%-install.ps1}.zip" ;;
+  esac
   [ -f "$f" ] || continue
   case "$f" in
     *.tar.gz)
@@ -363,8 +446,9 @@ done
 # 本机可执行性（只跑与架构无关的 --version / --print-paths）
 NATIVE=""
 case "$(uname -m)" in
-  x86_64)  NATIVE=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz   2>/dev/null | head -1) ;;
-  aarch64) NATIVE=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz   2>/dev/null | head -1) ;;
+  # 载荷可能只在 SCRATCH 里（自解压包解出来的），两处都找。
+  x86_64)  NATIVE=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz "$SCRATCH"/stubd-*-linux-x86_64.tar.gz 2>/dev/null | head -1) ;;
+  aarch64) NATIVE=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz "$SCRATCH"/stubd-*-linux-arm64.tar.gz 2>/dev/null | head -1) ;;
 esac
 if [ -n "${NATIVE:-}" ] && [ -f "$NATIVE" ]; then
   tmp=$(mktemp -d)
@@ -386,8 +470,8 @@ QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
 CROSS=""
 XARCH=""
 case "$(uname -m)" in
-  x86_64)  CROSS=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz 2>/dev/null | head -1); XARCH=aarch64-unknown-linux-musl ;;
-  aarch64) CROSS=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz 2>/dev/null | head -1); XARCH=x86_64-unknown-linux-musl
+  x86_64)  CROSS=$(ls "$OUT"/stubd-*-linux-arm64.tar.gz "$SCRATCH"/stubd-*-linux-arm64.tar.gz 2>/dev/null | head -1); XARCH=aarch64-unknown-linux-musl ;;
+  aarch64) CROSS=$(ls "$OUT"/stubd-*-linux-x86_64.tar.gz "$SCRATCH"/stubd-*-linux-x86_64.tar.gz 2>/dev/null | head -1); XARCH=x86_64-unknown-linux-musl
            QEMU="$(command -v qemu-x86_64-static || command -v qemu-x86_64 || true)" ;;
 esac
 if [ -n "${QEMU:-}" ] && [ -n "${CROSS:-}" ] && [ -f "$CROSS" ]; then

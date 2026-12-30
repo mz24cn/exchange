@@ -110,7 +110,9 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 
 ## Linux
 
-只有一种包：`stubd-<ver>-linux-<arch>.tar.gz`（musl 全静态）。CentOS/RHEL/Alma/Rocky、
+只有一种包：`stubd-<ver>-linux-<arch>-install.sh`（**自解压**：外壳是一段带 SHA-256 +
+字节数校验的 POSIX sh，载荷仍是 musl 全静态的 tar.gz）。**0.1.31 起对外只发这一个文件**，
+不再发裸 tar.gz —— 老用户脚本里的 `tar xzf` 到此为止。CentOS/RHEL/Alma/Rocky、
 Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以没有 glibc 版本可对，
 也就不需要 deb/rpm 两种包格式去维护。install.sh 负责建服务用户、设配置权限、
 装 systemd 单元，并默认 `systemctl enable` + 启动。
@@ -130,9 +132,10 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 登记过的机器挪到别的账号，先在中心删掉那个节点，再用新账号的密钥**加一把新的 link_secret**重跑安装（删节点不换身份：同一枚 link_secret 接回来还是原账号那份档案，会被直接拒）。
 
 ```sh
-sha256sum -c SHA256SUMS.txt --ignore-missing
-tar xzf stubd-0.1.0-linux-x86_64.tar.gz && cd stubd-0.1.0-linux-x86_64   # arm64 换 arch
-sudo ./install.sh --setup-key <中心「API 密钥」页里的 sk-…>
+sha256sum -c SHA256SUMS.txt --ignore-missing     # 不查也行：自解压外壳自己会校验载荷字节与 SHA
+bash ./stubd-<ver>-linux-x86_64-install.sh --setup-key <中心「API 密钥」页里的 sk-…>   # arm64 换 arch
+# 就这一句：外壳验完载荷自己展开，再跑里面的 install.sh。不带参数只打印用法、不装东西
+#   （漏了 --setup-key 绝不会悄悄造一个新身份）；只想验包：--verify-only；想看里面：--unpack <目录>
 # 形态不用选：能装常驻服务就装（systemd / launchd，开机自启），装不了就退成后台
 #   进程，最后打印「本次形态：…」说清选了哪种。要钉死：--system / --run / --no-start
 # --center 可省：默认连包里烘好的中心（wss://x.ei.ac.cn/satnet/tunnel）；
@@ -146,7 +149,7 @@ sudo ./install.sh --setup-key <中心「API 密钥」页里的 sk-…>
 #   （密钥也可 export STUB_API_KEY 或写进配置里的 api_key，优先级 CLI > 环境变量 > 文件；
 #    值只落进 config，不进服务命令行 / 日志，--print-paths 只打 set(N 字符)）
 journalctl -u satnet-stubd -f          # 看到 registered 即接入
-sudo ./install.sh --uninstall        # 停服/停后台进程 + 删二进制，保留配置与账本
+bash ./stubd-<ver>-linux-x86_64-install.sh --uninstall   # 停服/停后台进程 + 删二进制，保留配置与账本
 ```
 
 - 形态（0.1.21 起默认自动挑，末尾那行「本次形态：…」会告诉你挑了哪种）：
@@ -178,22 +181,24 @@ sudo ./install.sh --uninstall        # 停服/停后台进程 + 删二进制，�
 # 下载（PowerShell 里别用 curl：PS 5.1 的 curl 是 Invoke-WebRequest 的别名，不认 -LO；
 # $ProgressPreference 那半句不是讲究，PS 5.1 的进度条能把几 MB 拖成几分钟）
 $ProgressPreference = 'SilentlyContinue'
-Invoke-WebRequest -Uri https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-windows-x86_64.zip -OutFile stubd-<ver>-windows-x86_64.zip
+Invoke-WebRequest -Uri https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-windows-x86_64-install.ps1 -OutFile stubd-<ver>-windows-x86_64-install.ps1
 
-# 解压：0.1.8 起 zip 是**平的**，-DestinationPath 就是你要 cd 进去的那一层
-Expand-Archive .\stubd-<ver>-windows-x86_64.zip -DestinationPath C:\stubd
-cd C:\stubd
-install-service.cmd -Account <你的中心用户名> -Name win-4060-01 -Device "RTX 4060 8GB"
+# 0.1.31 起不再发 zip：这一个 .ps1 就是自解压安装器（外层验字节 + SHA-256，展开后跑里面的
+# install-service.ps1）。执行入口还是那句 wrapper —— 双击 .ps1 会被记事本打开（见下面要点）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\stubd-<ver>-windows-x86_64-install.ps1 --setup-key <中心「API 密钥」页里的 sk-…>
+# 不带参数只打印用法；-VerifyOnly 只验载荷；-Unpack <目录> 展开看里面；升级加 -Update
+# 想要名字/设备信息：--name win-4060-01 --device "RTX 4060 8GB"
 schtasks /query /tn satnet-stubd /v /fo LIST
 ```
 
 PowerShell 里同理（`.\install-service.cmd ...`）。要点：
 
-- **用 `.cmd`，别直接跑 `.\install-service.ps1`，也别双击 `.ps1`。** cmd.exe 执行一个 `.ps1`
-  走的是它的文件关联，而很多机器上 `.ps1` 的默认「打开」动词是**记事本**（双击弹记事本也是
-  这条）—— 于是安装器被当成文本打开：屏幕零输出、没报错、什么都没写、中心看不到节点，
-  看起来跟"静默装好了"一模一样（0.1.7 用户实测）。`.cmd` 里写死
-  `powershell -NoProfile -ExecutionPolicy Bypass -File`，绕开关联；非要手动跑脚本就用这条。
+- **别双击 `.ps1`，也别在 PowerShell 里直接 `.\stubd-<ver>-windows-x86_64-install.ps1`。** 双击也好、
+  直接敲也好，走的是 `.ps1` 的文件关联，而很多机器上它的默认「打开」动作是**记事本**（双击弹记事本
+  也是这条）—— 于是安装器被当作文本打开：屏幕零输出、没报错、什么都没写、中心看不到节点，
+  看起来跟「静默装好了」一模一样（0.1.7 用户实测）。所以外层这个自解压 `.ps1` 也要用这句 wrapper 跑：
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\stubd-<ver>-windows-x86_64-install.ps1 ...`
+  展开目录里的 `install-service.cmd` 写死了同一条 wrapper，习惯先解压再装的照旧用它。
 - **要管理员。** 注册/删除开机计划任务需要提权，没提权时脚本会先打 `[err] 需要管理员权限…`
   再退 1，什么都不动（`.cmd` 自己也会先按完整性级别 SID 拦一道，免得你在普通终端里看到
   半截效果）。
@@ -231,22 +236,21 @@ Unblock-File .\bin\stubd.exe
 
 ## macOS
 
-包名同样是架构本身：`stubd-<ver>-macos-arm64.tar.gz`、`stubd-<ver>-macos-x86_64.tar.gz`。
+包名同样是架构本身：`stubd-<ver>-macos-arm64-install.sh`、`stubd-<ver>-macos-x86_64-install.sh`。
 这两个包只能在 macOS 上产出（Apple 的 ld 与 SDK），所以由 GitHub Actions 的 `macos-latest`
 runner 出；Linux 机器上交叉链 Mach-O 缺的是 Apple SDK 的链接桩（`libSystem.tbd` 之类），
 不是源码问题 —— 源码 `cargo check --target aarch64-apple-darwin` 早就过。
 
 ```sh
-# 跟 Linux 一模一样的三步：下载 → 解包 → 跑同一个 install.sh
-curl -LO https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-macos-arm64.tar.gz   # Intel 换 x86_64
-tar xzf stubd-<ver>-macos-arm64.tar.gz && cd stubd-<ver>-macos-arm64
-sudo ./install.sh --system --setup-key <中心「API 密钥」页里的 sk-…>
+# 跟 Linux 一模一样的一句：下载自解压 .sh，直接跑（Intel 换 x86_64）
+curl -LO https://x.ei.ac.cn/satnet-stub-dist/stubd-<ver>-macos-arm64-install.sh
+bash ./stubd-<ver>-macos-arm64-install.sh --setup-key <中心「API 密钥」页里的 sk-…>
 # --center 可省（默认 wss://x.ei.ac.cn/satnet/tunnel），自建中心才传
 # 引擎地址与密钥同 Linux：--engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>'
 # 同一个 install.sh：认出 Darwin 后走 launchd，装 /Library/LaunchDaemons/com.satnet.stubd.plist
 sudo launchctl print system/com.satnet.stubd        # 看是否已加载
 log stream --predicate 'process == "stubd"'          # 或看 /var/log/satnet-stubd.log
-sudo ./install.sh --uninstall                        # 停 + 删 plist/二进制，保留配置
+sudo bash ./stubd-<ver>-macos-arm64-install.sh --uninstall   # 停 + 删 plist/二进制，保留配置
 ```
 
 签名这一层要说清楚，否则装不上时找不到原因：
@@ -322,10 +326,13 @@ stubd --self-check --engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>
 ## 升级
 
 ```sh
-# tar.gz：重跑 install.sh（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
-sudo ./install.sh
+# 0.1.31 起：升级就是同一句加 --update（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
+bash ./stubd-<新ver>-linux-x86_64-install.sh --update --setup-key <中心「API 密钥」页里的 sk-…>
+#   --update 要求本机已有 link_secret（没有就报错退出，不会把你变成另一台节点）；
+#   包版本 == 已装版本就直接退出：不 stop 服务、不改配置、不 restart。跨版本才换二进制
+# windows：powershell -ExecutionPolicy Bypass -File .\stubd-<新ver>-windows-x86_64-install.ps1 --update --setup-key <sk-…>
+# 旧包（tar.gz 时代）：重跑里面的 install.sh 效果相同，只是没有版本比较这一步
 # 或者只换二进制：sudo cp bin/stubd /usr/local/bin/stubd && sudo systemctl restart satnet-stubd
-# windows: 先 UnRegister 再覆盖，或让 install-service.ps1 覆盖后再触发任务
 ```
 
 `stubd --version` 会打印构建目标与构建时间，能确认「装的到底是哪个包」。

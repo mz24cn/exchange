@@ -98,7 +98,9 @@ engine_base = "http://127.0.0.1:11434"
 #      --api-key，继承了就会被当 Bearer 发给第三方域名。接第三方就在这一路里单独给。
 #
 # [[channels]]
-# id = "local"                        # 只用于日志与报错点名；省了按顺序给 e1/e2…
+# id = "local"                        # 渠道标签：中心按它给这一路记账、台账按它分文件。
+# 只写一段时可以省略（自动叫 default，台账就落在 ledger_path 原值上）；
+# 写两段以上还没 id 的，桩直接报错退出 —— 两条没名字的渠道会在中心撞成一条档案。
 # kind = "openai"                     # auto | ollama | openai
 # base = "http://127.0.0.1:8080/v1"   # 本机引擎明文 http 就够
 # max_concurrency = 4                 # 这一路自己的闸
@@ -138,6 +140,7 @@ engine_base = "http://127.0.0.1:11434"
 # 所以多条渠道共用本桩的 link_secret，共用 max_concurrency，共用这台机器的整机配额。
 #
 #   id = "local"          # 渠道标签：稳定、别乱改。改名 = 中心那边当成新渠道，供应要重开。
+#                         # 只有一段时可以省略（自动叫 default）；两段以上还没写 id 就报错退出。
 #   name = "本机 vLLM"    # 可选，纯给人看（日志 / --print-channels）；留空 = 用 id
 #
 # [[channels]]

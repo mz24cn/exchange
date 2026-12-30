@@ -451,9 +451,10 @@ impl EngineSpec {
     }
 }
 
-/// 解析完、继承完的一个渠道。`Config::channels` 按配置文件里的声明顺序排，第一项 =
-/// 主渠道：它用顶层 `name`、本机直连入口也归它 —— 只有一段时（今天绝大多数装法），
-/// 行为与 0.1.25 一字不差。
+/// 解析完、继承完的一个渠道。`Config::channels` 按配置文件里的声明顺序排，**渠道之间平等**：
+/// 没有「主渠道」这一级。名字叫 `default` 的那一路（顶层 `engine/engine_base` 老键合成的就是它，
+/// 只有一段时它就是今天绝大多数装法的唯一那路）沿用顶层 `name` 与台账基路径 —— 那是升级前后
+/// 不换档案名、不换流水文件的续身，不是层级。
 ///
 /// **这里没有身份字段**：`link_secret` 认的是桩（这台机器 / 这条隧道），一台桩一份。
 /// 中心那边是一条节点档案挂 N 条渠道，渠道靠 `id` 这个标签在请求帧上对上号。
@@ -465,14 +466,30 @@ pub struct ChannelSpec {
     pub name: String,
     /// 这一路的上游。一渠道一上游：并发闸按 scope（kind+base）记账，天然各管各的。
     pub engine: EngineSpec,
-    /// true = 主渠道（顶层名字、本机直连入口、hello/engine_base 兼容字段都归它）
-    pub primary: bool,
+}
+
+/// 哪一路占用**旧台账基路径**（`ledger_path` 原值，不带渠道中缀）。`ids` 是配置里的声明顺序。
+///
+/// 顺序是硬要求：**名字叫 `default` 的那一路优先占用**（顶层 `engine/engine_base` 旧键
+/// 合成出来的就是它，老机器的历史流水一直在基路径上）；没有 `default` 时才退回第一段
+/// —— 那是 0.1.25 之前「只有一段」时代的落点，不搬文件，升级后历史流水仍接得上。
+/// 两条都写基文件会交错（`Sessions::ledger` 是 append 写），所以这个归属必须唯一。
+fn legacy_ledger_owner<'a>(ids: &[&'a str]) -> Option<&'a str> {
+    if let Some(id) = ids.iter().copied().find(|id| *id == "default") {
+        return Some(id);
+    }
+    ids.first().copied()
 }
 
 impl Config {
     /// 这一路的桩侧台账落在哪（规矩见 `channel_ledger_path`）。
+    ///
+    /// **渠道之间平等**：占用基路径的不是「主渠道」，而是名字叫 `default` 的那一路；
+    /// 配置里没有 `default` 时才是第一段（0.1.25 之前只有一路时的落点，不搬文件）。
     pub fn ledger_path_for(&self, ch: &ChannelSpec) -> String {
-        channel_ledger_path(&self.ledger_path, &ch.id, ch.primary)
+        let ids: Vec<&str> = self.channels.iter().map(|c| c.id.as_str()).collect();
+        let owns_base = matches!(legacy_ledger_owner(&ids), Some(id) if id == ch.id);
+        channel_ledger_path(&self.ledger_path, &ch.id, owns_base)
     }
 
     /// 这台桩是不是「按渠道写」的配置（`[[channels]]` 段）。它决定上报帧带不带 `channel`
@@ -484,16 +501,12 @@ impl Config {
 }
 
 impl ChannelSpec {
-    /// 给人看的一行。
+    /// 给人看的一行。**渠道之间平等**：这里不再有「主渠道」标记 —— 顶层旧键合成的那一路
+    /// 只是名字叫 `default` 的普通渠道。
     pub fn describe(&self) -> String {
         format!(
-            "channel={}{} name={} engine[{}]",
+            "channel={} name={} engine[{}]",
             self.id,
-            if self.primary {
-                " [主渠道]"
-            } else {
-                "          "
-            },
             if self.name.is_empty() {
                 "<由中心编号>"
             } else {
@@ -511,17 +524,21 @@ struct ChanHint {
     pub name: Option<String>,
 }
 
-/// 把解析好的引擎清单配成渠道列表：**一段一路，身份仍在顶层**。
+/// 把解析好的引擎清单配成渠道列表：**一段一路，彼此平等**。
 ///
-/// * `[[channels]]` 段写的每一路都带渠道标签（上报帧里的 `channel`）；顶层老键合成的那一路
-///   不带标签 = 线上绝大多数机器的现状。
-/// * 主渠道（第一段）沿用顶层 `name`：中心那条档案的名字不变，改名升级不换档案。
+/// * `[[channels]]` 段写的每一路都带渠道标签（上报帧里的 `channel`）；顶层老键合成出的
+///   那一路叫 `default`，是一条普通渠道，不是「主路」。
+/// * 占用老身份的那一路（有 `default` 就是它，没有则第一段）沿用顶层 `name`：中心那条
+///   档案的名字不变，改名升级不换档案。
 /// * 其余段没写 name 时拼 `<桩名>#<渠道 id>`，中心自动渠道名 = 前缀 + 这个名字，
 ///   一眼看得出是同机另一路。
 fn build_channels(engines: &[EngineSpec], hints: &[ChanHint], node_name: &str) -> Vec<ChannelSpec> {
     let mut out: Vec<ChannelSpec> = Vec::new();
+    // 「沿用顶层名字」和「占用台账基路径」必须落在**同一条**渠道上：那一路就是老写法在
+    // 新桩里的续身。名字搬走 = 中心档案名变；台账基路径搬走 = 历史流水接不上。
+    let ids: Vec<&str> = engines.iter().map(|e| e.id.as_str()).collect();
+    let owner = legacy_ledger_owner(&ids);
     for (idx, e) in engines.iter().enumerate() {
-        let primary = idx == 0;
         let hint = hints.get(idx).cloned().unwrap_or_default();
         let cname = match hint
             .name
@@ -530,15 +547,14 @@ fn build_channels(engines: &[EngineSpec], hints: &[ChanHint], node_name: &str) -
             .filter(|v| !v.is_empty())
         {
             Some(v) => v,
-            None if primary => node_name.to_string(),
             None if node_name.trim().is_empty() => String::new(),
+            None if Some(e.id.as_str()) == owner => node_name.to_string(),
             None => format!("{}#{}", node_name.trim(), e.id),
         };
         out.push(ChannelSpec {
             id: e.id.clone(),
             name: cname,
             engine: e.clone(),
-            primary,
         });
     }
     out
@@ -546,11 +562,12 @@ fn build_channels(engines: &[EngineSpec], hints: &[ChanHint], node_name: &str) -
 
 /// 一个渠道的 ledger（桩侧自记的请求流水）落盘位置。**按渠道分文件**：
 ///
-/// * 主渠道沿用 `ledger_path` 原值 —— 升级前后同一个文件，历史流水接得上。
+/// * 占用老身份的那一路（`owns_base = true`，规矩见 `legacy_ledger_owner`）沿用 `ledger_path`
+///   原值 —— 升级前后同一个文件，历史流水接得上。
 /// * 其余渠道各写一份：`Sessions::ledger` 是 append 写的，两路往同一个文件里追加会出现
 ///   交错行，事后想看「这一笔当时为什么慢」就对不上号了。只有一路时不产生新文件。
-pub fn channel_ledger_path(base: &str, id: &str, primary: bool) -> String {
-    if primary || base.trim().is_empty() {
+pub fn channel_ledger_path(base: &str, id: &str, owns_base: bool) -> String {
+    if owns_base || base.trim().is_empty() {
         return base.to_string();
     }
     let p = std::path::Path::new(base);
@@ -1701,13 +1718,49 @@ impl Config {
         );
 
         // ---- 渠道列表（[[channels]]）------------------------------------------------
-        // 顶层老键（engine / engine_base / api_key）合成一段排在最前 = **主渠道**：线上绝大多数
-        // 机器只有这一路，上报不带渠道标签，行为与升级前一字不差。排最前不是随便选的 ——
-        // hello 帧顶层的 engine/engine_base 取的是第一项，中心看到的渠道类型因此不会因为
-        // 「多写了几段渠道」而变。
+        // 顶层老键（engine / engine_base / api_key）也合成一段，排在最前，名字叫 `default`：
+        // 它就是一条普通渠道，不是「主渠道」。排最前只是 hello 帧顶层的 engine/engine_base
+        // 取的是第一项，中心看到的渠道类型不会因为多写了几段而变。
         // `[[engines]]` 这个旧名**已经删掉**：写到它就直接停（那条专门的报错在 unknown-key 检查里）。
-        let chan_rows: Vec<ChannelFile> = std::mem::take(&mut file.channels);
+        let mut chan_rows: Vec<ChannelFile> = std::mem::take(&mut file.channels);
         let rows_from_channels = !chan_rows.is_empty();
+        // **没写 id 的渠道**：只有一段时自动叫 `default`（与台账基路径同名，见
+        // `legacy_ledger_owner`）；两段以上还没写 id 就是「没打算给它们起名字」—— 中心按
+        // `node + 渠道 id` 记账，没名字的两条会撞成同一条档案，两笔钱记成一笔。不能猜，直接停。
+        let no_id: Vec<usize> = chan_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.engine
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+            })
+            .map(|(i, _)| i + 1)
+            .collect();
+        match no_id.len() {
+            0 => {}
+            1 => {
+                chan_rows[no_id[0] - 1].engine.id = Some("default".to_string());
+                eprintln!(
+                    "[stubd] 提示：只有一段 [[channels]] 没写 id，按 `default` 跑（台账仍落在 ledger_path 原值上）。多写一段时每一段都必须有自己的 id。"
+                );
+            }
+            n => {
+                return Err(anyhow!(
+                    "配置里有 {n} 段 [[channels]] 没写 id（第 {} 段）。渠道 id 是中心给这一路记账的键：\n  \
+                     两条没名字的渠道会撞成同一条档案，两笔钱记成一笔。\n  \
+                     只有一段时可以省略（自动叫 default）；多段时请各自写 id = \"local\" / \"vendor\" 这样的小写名字。",
+                    no_id
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
         // 展示名提示与 engine_files **同序**：base 不合法那一段在下面会被丢掉，两边必须一起丢。
         let mut chan_hints: Vec<ChanHint> = Vec::new();
         let mut engine_files: Vec<(EngineFile, &'static str)> = Vec::new();
@@ -1720,8 +1773,12 @@ impl Config {
             file.engine_base,
         );
         let legacy_kind = pick(cli.engine.as_deref(), "STUB_ENGINE", file.engine);
-        // base 与 kind 才算「配了一路引擎」；只写了 api_key 而没有 base，那把密钥没有去处
-        let legacy_present = legacy_base.is_some() || legacy_kind.is_some();
+        // 只有 base 才算「配了一路引擎」。kind（engine = "auto" / "ollama"）单独一行不够格：
+        // 桩没有按 kind 兜底的默认 base，合成出来的是 base="" 的幽灵渠道，下一句就被
+        // check_engine_base 丢掉 —— 代价是每次启动先刷两句「老键与列表并存」「base="" 不是合法
+        // URL」，而 0.1.31 装完的配置正是这个形状（示例里带的 engine = "auto" + [[channels]]）。
+        // 只写了 api_key 而没有 base，那把密钥没有去处（上面那条单独点名）。
+        let legacy_present = legacy_base.is_some();
         if !api_key_raw.trim().is_empty() && !legacy_present && rows_from_channels {
             eprintln!(
                 "[stubd] 警告：配了节点级 api_key，但没有 engine_base，只有 [[channels]] —— 引擎级密钥**不继承**节点级那把（会把本机 key 发给第三方），这一行不起作用。要给哪一路就在那一路里写 api_key / api_key_env。"
@@ -2203,6 +2260,9 @@ impl Config {
             api_key: legacy.api_key,
             api_key_source: legacy.api_key_source,
             channels,
+            // **上报帧带不带渠道标签**只看配置是不是 `[[channels]]` 写的：顶层老键那一路
+            // （名字叫 default）继续不带标签上线，中心和老卫星看到的是今天的样子。桩内部
+            // 已经把它当成一条普通渠道（pick_channel 按 default 对号），只是不往外改协议。
             labeled: rows_from_channels,
             // 老键三个值 = 排在最前那一路（没配列表时它就是唯一那一路），
             // 所以 hello 帧与所有读 cfg.engine_base 的老代码一行都不用改。
@@ -2954,7 +3014,11 @@ mod tests {
         );
         assert_eq!(cfg.channels.len(), 2);
         let (a, b) = (&cfg.channels[0], &cfg.channels[1]);
-        assert!(a.primary && !b.primary, "第一段是主渠道");
+        assert_eq!(
+            (a.id.as_str(), b.id.as_str()),
+            ("local", "vendor"),
+            "渠道之间平等：声明顺序就是顺序，没有谁是「主渠道」"
+        );
         assert_eq!(a.name, "box-a", "主渠道沿用顶层 name（中心档案名不变）");
         assert_eq!(b.name, "box-a#vendor", "非主段名字可猜出是同机另一路");
         assert!(cfg.labeled(), "[[channels]] 写的配置带渠道标签");
@@ -3012,7 +3076,10 @@ mod tests {
             cfg.channels[0].id, "vendor",
             "声明顺序 = 主渠道优先 = 撞名裁决顺序"
         );
-        assert!(cfg.channels[0].primary && !cfg.channels[1].primary);
+        assert_eq!(
+            cfg.channels[1].id, "local",
+            "第二段就是第二段：渠道之间平等，没有「主渠道」那种隐含层级"
+        );
         assert_eq!(
             cfg.channels[1].name, "box-a#local",
             "名字只是日志用，身份仍是同一枚"
@@ -3029,6 +3096,74 @@ mod tests {
             !dir_of(cfg.config_path.as_str()).join("channels").exists(),
             "旧写法不该生成 channels/ 目录"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **一段没写 id**：自动叫 `default`，并且它就是占用台账基路径、沿用顶层名字的那一路。
+    /// 「渠道名字 default」和「台账里的 default」必须是同一个东西 —— 否则运维要对着两个名字
+    /// 去找同一个文件。
+    #[test]
+    fn a_single_channel_without_an_id_becomes_default() {
+        let (cfg, dir) = resolve_channels_keep_dir(
+            "no-id-one",
+            &format!(
+                "{SECRET}name = \"box-a\"\n[[channels]]\nbase = \"http://127.0.0.1:8080/v1\"\n"
+            ),
+        );
+        assert_eq!(cfg.channels.len(), 1);
+        let ch = &cfg.channels[0];
+        assert_eq!(ch.id, "default", "省略 id 的那一段自动叫 default");
+        assert_eq!(ch.name, "box-a", "default 这一路沿用顶层名字（中心档案名不变）");
+        assert_eq!(
+            cfg.ledger_path_for(ch),
+            cfg.ledger_path,
+            "default 的台账就是 ledger_path 原值，不另起文件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **两段都没写 id**：直接停。中心按 `node + 渠道 id` 给每一路记账，两条没名字的渠道会
+    /// 撞成同一条档案，两笔钱记成一笔。猜一个名字 = 把别人的账记到这条上。
+    #[test]
+    fn two_channels_without_ids_stop_the_stub() {
+        let err = resolve_toml(
+            "no-id-two",
+            &format!(
+                "{SECRET}name = \"box-a\"\n[[channels]]\nbase = \"http://127.0.0.1:8080/v1\"\n[[channels]]\nbase = \"http://127.0.0.1:8081/v1\"\n"
+            ),
+            &[],
+        )
+        .expect_err("两段都没写 id 应该拒绝启动");
+        let msg = err.to_string();
+        assert!(msg.contains("没写 id"), "{msg}");
+        assert!(msg.contains("2 段"), "{msg}");
+        assert!(msg.contains("default"), "{msg}");
+    }
+
+    /// `default` **写在后面**也一样：占用台账基路径的是名字叫 `default` 的那一路，不是第一段。
+    /// 「谁排第一」决定不了钱的落点，名字才决定 —— 渠道之间没有主次。
+    #[test]
+    fn the_default_path_owns_the_ledger_base_whatever_its_position() {
+        let (cfg, dir) = resolve_channels_keep_dir(
+            "default-last",
+            &format!(
+                "{SECRET}name = \"box-a\"\n[[channels]]\nid = \"local\"\nbase = \"http://127.0.0.1:8080/v1\"\n[[channels]]\nid = \"default\"\nbase = \"http://127.0.0.1:8081/v1\"\n"
+            ),
+        );
+        assert_eq!(cfg.channels.len(), 2);
+        let (first, second) = (&cfg.channels[0], &cfg.channels[1]);
+        assert_eq!(
+            cfg.ledger_path_for(second),
+            cfg.ledger_path,
+            "default 那一路的台账不换文件"
+        );
+        assert_ne!(
+            cfg.ledger_path_for(first),
+            cfg.ledger_path,
+            "另一路各自一份，两路不能 append 到同一个文件"
+        );
+        assert_eq!(second.name, "box-a", "沿用顶层名字的也是 default 那一路");
+        assert_eq!(first.name, "box-a#local", "另一路的名字看得出是同机另一条");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3117,7 +3252,33 @@ mod tests {
         )
         .expect("解析");
         let ids: Vec<&str> = cfg.channels.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["my-local-gpu", "my-local-gpu-2", "e3"], "{ids:?}");
+        // 没写 id 的那一段叫 default，不叫 e3：id 是中心给这一路记账的键，按位置起名会让
+        // 用户挪动一段顺序就把一整本台账挪到另一个键上。多段缺 id 是直接报错（见上面的规则），
+        // 所以这里只有一段能落到 default。
+        assert_eq!(ids, vec!["my-local-gpu", "my-local-gpu-2", "default"], "{ids:?}");
+    }
+
+    /// 只留着 `engine = "auto"`、一个 base 都没有：不合成幽灵渠道。
+    /// 0.1.31 的装机配置就是这个形状（节点级 engine 是示例带出来的，引擎实际在 [[channels]] 里）。
+    /// 以前这一步会先造一路 id=default、base="" 的渠道，再被 URL 校验丢掉，白刷两句警告；
+    /// 现在它压根不出现，配置里写了几路就是几路。
+    #[test]
+    fn a_lone_kind_key_without_base_does_not_become_a_phantom_channel() {
+        let cfg = resolve_toml(
+            "kind_only",
+            &format!(
+                "{SECRET}
+                 engine = \"auto\"
+                 [[channels]]
+                 id = \"local\"
+                 base = \"http://127.0.0.1:8080/v1\""
+            ),
+            &[],
+        )
+        .expect("解析");
+        let ids: Vec<&str> = cfg.channels.iter().map(|c| c.engine.id.as_str()).collect();
+        assert_eq!(ids, vec!["local"], "{ids:?}");
+        assert!(!cfg.channels[0].engine.from_legacy_keys, "这一路是老键合成的？");
     }
 
     /// 别名表：节点级一份 + 每路一份，同一对外前缀以引擎级为准。

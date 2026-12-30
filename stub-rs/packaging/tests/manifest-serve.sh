@@ -95,8 +95,14 @@ then
 else
   say_no "镜像里的 SHA256SUMS.txt 缺失或与清单不一致（HTTP ${scode}）"
 fi
-# 真下载一个包回来重算哈希：清单里的 sha256 必须是这份字节
-first=$(head -1 "$TMPD/pairs.txt" | cut -d' ' -f2)
+# 真下载一个包回来重算哈希：清单里的 sha256 必须是这份字节。
+# 0.1.31 起 pairs.txt 里第一个可能是 windows 的 -install.ps1，也可能是历史 tar.gz。
+# 挑包有个先后：下面「出厂中心地址烘在哪」那条只能在 Linux 上真解开看，所以优先挑
+# 能 --unpack 的自解压 .sh（老清单没有就退回 tar.gz / 第一行），别一上来挑个 .ps1 然后
+# 报「解不开」——那不是发布坏了，是测试自己指错了文件。
+first=$(awk '$2 ~ /-install\.sh$/ {print $2; exit}' "$TMPD/pairs.txt")
+[ -n "$first" ] || first=$(awk '$2 ~ /\.tar\.gz$/ {print $2; exit}' "$TMPD/pairs.txt")
+[ -n "$first" ] || first=$(head -1 "$TMPD/pairs.txt" | cut -d' ' -f2)
 want=$(python3 - "$first" <<'PY'
 import json, os, sys
 d = json.load(open(os.path.join(os.environ["TMPD"], "m.json")))
@@ -117,7 +123,14 @@ fi
 # （以前这里查的是「首页那个 chunk 带 wss://x.ei.ac.cn/satnet/tunnel」，那是命令块里
 #   每次都拼 --center 的副产品；命令块简化后那条断言就不再是需求了。）
 rm -rf "$TMPD/pkgx"; mkdir -p "$TMPD/pkgx"
-case "$first" in *.zip) unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;; *) tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;; esac
+# 自解压 .sh 不是 tar，`tar xzf` 打不开它（报的不是「没烘中心地址」而是「不像 gzip」，
+# 容易把人带偏）；外壳自己有 --unpack，就用它，顺带真的验了一次外壳能解包。
+case "$first" in
+  *-install.sh) bash "$TMPD/pkg" --unpack "$TMPD/pkgx" >/dev/null 2>&1 \
+                  || { echo "  （自解压外壳 --unpack 失败：${first}）" >&2; } ;;
+  *.zip) unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;;
+  *) tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;;
+esac
 if grep -arl 'x\.ei\.ac\.cn/satnet/tunnel' "$TMPD/pkgx" >/dev/null 2>&1; then
   say_ok "下载的包里烘着出厂中心地址（${first}），首页可以不带 --center"
 else

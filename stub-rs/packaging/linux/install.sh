@@ -1,6 +1,9 @@
 #!/bin/sh
-# 安装 stubd（Linux / macOS 通用）。最常用的用法：
-#     sudo ./install.sh --setup-key <中心「API 密钥」页里那条 sk-…>
+# 安装 stubd（Linux / macOS 通用）。这个文件现在是自解压 .sh 的「内层」——对外发出去的
+# 就是它包着二进制，所以用户手上看到的文件名是 stubd-<版本>-<平台>-install.sh，命令：
+#     bash ./stubd-<版本>-linux-x86_64-install.sh --setup-key <中心「API 密钥」页里那条 sk-…>
+# 直接 sudo ./install.sh --setup-key <那条 sk-…> 也一样（自解压外壳解出来的就是这份）。
+#     不带任何参数 = 只打这段说明然后退出码 2，不会装、不会生成 link_secret。
 #     不带形态参数时自己选：能装成开机常驻服务就装成服务，装不成（容器 / LXC /
 #     没开 systemd 的 WSL / 不是 root）就自动退成后台进程；结尾会写清选的是哪条路、
 #     以及卸载该敲哪一条。
@@ -58,13 +61,31 @@
 #              密码学随机源生成一个写进配置文件，不打印明文；已有合法值绝不会被换掉。
 #              只有「中心给同一节点 rotate 过令牌」时才手动传新值；从别的机器复制来的
 #              secret 配新机器 = 两台共用一个身份，中心按 token 认收益会拒。
+#   --new-identity  明确「这次就是要一枚新令牌」。只有它才能越过「配置文件里有一枚
+#              被注释掉的 link_secret」那道闸：注释掉不等于这台机器没身份，中心认的是
+#              link_secret 本身，换一枚等于另起一台节点，旧档案（历史结算、渠道行、
+#              逐模型的供给选择）接不上。要接回旧档案就把那行的 # 去掉再重跑，
+#              或 --secret '<同一枚值>'——中心见过这枚 secret 的，档案被删过也会接回来。
+#   --update   升级/重上线：换二进制 + 重启服务，**沿用配置里已有的 link_secret**。
+#              配置里没有可用身份时直接退出：现场生成一枚新令牌 = 中心眼里另起一台节点，
+#              旧档案（渠道行、历史结算、逐模型的供给选择）接不上。第一次装请去掉
+#              --update 并带 --setup-key。节点在中心被删过也要原身份回来就用它 ——
+#              中心认的是 link_secret 本身，删过的档案也会被接回去。
 #   --account  已废弃（以前靠账号名定归属，中心会把节点挂到默认账号头上）。带上不报错，
 #              只提示忽略；归属现在只由 --setup-key 决定，改它换不了归属。
-#   macOS 怎么拿包：curl -LO <包地址> && tar xzf <包名>，然后 ./install.sh —— 跟 Linux 一样。
+#   macOS 怎么拿包：curl -LO <install.sh 地址>，然后 bash ./<那个文件> —— 跟 Linux 一样，
+#       不再 tar xzf（发出去的本身就是一份自解压 .sh）。
 #       命令行下载不带隔离位（com.apple.quarantine），Gatekeeper 不管它；浏览器下载才带。
 #       我们 ad-hoc 签名、不做 Developer ID 签名与公证，这是定下的取舍，不是漏做。
 #   --center   中心隧道地址（wss://…/satnet/tunnel）；公开版就是 wss://x.ei.ac.cn/satnet/tunnel。
 #   --engine-base 推理引擎基址：vllm / ollama / llama_cpp / trtllm / custom，或 http://127.0.0.1:8000。
+#              0.1.31 起这一项写到 [[channels]] 段里（一段 = 一路上游 = 中心一条渠道）：
+#                已有 base 相同的段 → 只更新那一段（id 不变，中心那条渠道不换代）；
+#                没有 → 末尾追加一段，id 由地址推出来（同一地址重跑必然同一个 id）；
+#                追加时把节点级 engine / engine_base / api_key 那几行注释掉（值留在注释里），
+#                两处都给桩会警告「以渠道段为准」，留着只会让人误判这台在跑哪个引擎。
+#              link_secret / setup_key 只在节点级，**绝不写进段里**：渠道不带身份，
+#              一台桩一份身份；写进段里桩直接拒启（src/config.rs ChannelFile 注释）。
 #   --api-key  引擎自己的密钥（引擎开了鉴权才需要：llama-server --api-key / vLLM --api-key）。
 #              桩在「桩 → 引擎」这一跳上带 Authorization: Bearer <key>；隧道请求里没有它，
 #              中心到桩用的是 link_secret，所以引擎密钥只能在桩这边给。
@@ -110,7 +131,13 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0
+SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0; NEW_IDENTITY=0; UPDATE=0
+# 带没带过参数？只在「一个参数都没有」时打印说明（见下面 SEEN_ARG 那段）。用「循环前
+# 看一眼 $#」而不是「循环里置位」：--secret 这类分支自己会 shift，置位点会漏。
+# 用 if 而不是 `[ $# -gt 0 ] && SEEN_ARG=1`：脚本开头是 set -eu，条件不成立时这条顶层
+# 语句返回非零，errexit 会在解析参数之前就把安装器打死（本仓库同款写法有回归测试）。
+SEEN_ARG=0
+if [ $# -gt 0 ]; then SEEN_ARG=1; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --system) SYSTEM=1 ;;
@@ -138,11 +165,22 @@ while [ $# -gt 0 ]; do
     # --no-start 是「形态」之外的修饰：照样决定装到哪（有 systemd 就还是 /etc + 单元文件），
     # 只是不 enable、不启动。给「自己拼镜像、想让桩当容器 PID 1」的人留一条不落半注册状态的路。
     --no-start) NO_START=1 ;;
+    # 「这次就是要一枚新令牌」的显式确认位：见头部 --new-identity 那段。
+    --new-identity) NEW_IDENTITY=1 ;;
+    --update) UPDATE=1 ;;
     -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
   esac
   shift
 done
+
+# 什么都不带 = 打印参数说明，不是硬装。自解压外壳也走这一条：外层解完包把参数原样
+# 转交进来，用户少打一个 --setup-key 就会在这里停住，而不是当场生成一枚新 link_secret
+# 让中心多出一个陌生节点（台账对不上，旧档案也接不回来）。
+if [ "$SEEN_ARG" = 0 ]; then
+  awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+  exit 2
+fi
 
 # ---------------- 0) 形态：先决定「常驻服务还是后台进程」，因为装到哪由它决定 ----------------
 # 有真在跑的 systemd/launchd 并且能写 /etc，就默认装成开机常驻服务；否则自动退成后台进程。
@@ -382,6 +420,54 @@ esac
 if is_placeholder_account "$CFG_ACCOUNT"; then CFG_ACCOUNT=""; fi
 if is_placeholder_secret "$CFG_SECRET"; then CFG_SECRET=""; fi
 
+# 「这一行被注释掉了」不等于「这台机器没有身份」。toml_get 按 TOML 的语义把注释行排除
+# （对的：注释行确实不赋值），但对 link_secret 来说后果是另一头的：值还留在文件里，
+# 说明这台机器有过档案，往下走会现场生成一枚新的 —— 中心眼里那就是一台新节点，
+# 旧档案（历史结算、渠道行、逐模型的供给选择）接不上，而它在中心侧只是软删、还在。
+# 2026-12-30 实测：本机 link_secret 那行被注释掉（0ef3b113…），重跑安装器现生成了
+# 一枚新令牌，桩连中心吃 401「不在中心签发的 roster 里」，node-db55d9df1ef3 那份档案
+# 留在归档里。同一枚 secret 去登记会把归档接回来（中心 satnet/nodes.go reviveArchivedNode），
+# 所以这里停下来指那条路，而不是替人决定弃档。
+COMMENTED_SECRET=$(LC_ALL=C awk -v sq="'" '
+    { line = $0; sub(/^[ \t\r]+/, "", line) }
+    # 只看节点级那一段：段头（含注释里的）之后的 #link_secret 是某条渠道自己的注释。
+    !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
+    sec { next }
+    line ~ "^#[[:space:]]*link_secret[[:space:]]*=" {
+      v = line; sub(/^#[[:space:]]*link_secret[[:space:]]*=[[:space:]]*/, "", v)
+      q = substr(v, 1, 1)
+      if (q == "\"" || q == sq) {
+        p = index(substr(v, 2), q)
+        if (p > 0) { print substr(v, 2, p - 1); exit }
+      }
+    }
+  ' "$CFG" 2>/dev/null || true)
+if [ -n "$COMMENTED_SECRET" ] && is_placeholder_secret "$COMMENTED_SECRET"; then
+  # 示例配置里那句「请替换成中心发给你的节点令牌」也是注释，但它不是令牌：走第一台机器
+  # 的人手上就有这句，把它当成旧身份等于把自己的第一次安装卡住。
+  COMMENTED_SECRET=""
+fi
+if [ -n "$COMMENTED_SECRET" ] && [ -z "$CFG_SECRET" ]; then
+  # 认不准形状就退回去：只有「整串像个密钥」（无空格 / 无 CJK / 够长）才算旧身份。
+  # 抄了半句话、填了个 hostname 当占位（长度够但形状不对）都不该拦人。
+  case "$COMMENTED_SECRET" in
+    *[!0-9a-zA-Z._-]*) COMMENTED_SECRET="" ;;
+  esac
+  [ "${#COMMENTED_SECRET}" -lt "$SECRET_MIN_CHARS" ] && COMMENTED_SECRET=""
+fi
+if [ -n "$COMMENTED_SECRET" ] && [ "$NEW_IDENTITY" != "1" ]; then
+  {
+    printf '[err] %s 里 link_secret 那行被注释掉了，但那枚令牌还在文件里（长度 %s，开头 %s…）。\n' \
+      "$CFG" "${#COMMENTED_SECRET}" "$(printf '%s' "$COMMENTED_SECRET" | cut -c1-8)" >&2
+    printf '      注释掉不等于这台机器没有身份：中心认的就是 link_secret 本身，换一枚 = 另起一台节点。\n' >&2
+    printf '      接回原来那份档案（档案被删过也算，同一枚 secret 去登记会把它接回来）：\n' >&2
+    printf '        去掉那一行行首的 #，或 --secret '"'"'那一枚值'"'"'，再重跑本脚本\n' >&2
+    printf '      确实要弃旧档案、换一枚新的：加 --new-identity 重跑。\n' >&2
+    printf '      本次没改配置文件、没装、没启动。\n' >&2
+  }
+  exit 2
+fi
+
 ACCOUNT_SRC="命令行"
 if [ -z "$ACCOUNT" ]; then
   ACCOUNT="$CFG_ACCOUNT"
@@ -479,6 +565,31 @@ fi
 # 换 secret 等于换一台节点：静默换会让这台机器在中心变成新节点，旧渠道和历史结算就接不上了。
 [ "${#SECRET}" -ge "$SECRET_MIN_CHARS" ] || die_value "link_secret 太短（当前 ${#SECRET} 个字符，至少 ${SECRET_MIN_CHARS}；中心发的是 32 字节 / 十六进制 64 个字符）。安装器不会擅自换掉它 —— 换 secret 等于换一台节点。请粘贴中心给的那一串；确实是管理员在中心 rotate 过，就把新令牌用 --secret <新令牌> 传进来。"
 is_safe_value "$SECRET" || die_value "link_secret 不能含双引号、反斜杠或控制字符（当前值会写坏 ${CFG}）"
+if [ "$UPDATE" = "1" ]; then
+  # --update 的全部含义是「这台的身份不动，只换程序」。现场生成新 link_secret 恰好违背
+  # 这一条：中心会把它当另一台节点，旧渠道、历史结算、逐模型供给选择都接不上。所以这里
+  # 停手，而不是「顺手生成一枚」—— 上面 GENERATED=1 只有「配置里没有可用身份」才会成立。
+  if [ "$GENERATED" = "1" ]; then
+    {
+      printf '[err] --update 但 %s 里没有可用的 link_secret：升级不现场生成新令牌。\n' "$CFG" >&2
+      printf '      换一枚 link_secret = 中心眼里另起一台节点：旧渠道行、历史结算、逐模型的供给选择都接不上。\n' >&2
+      printf '      这台是第一次装：去掉 --update 重跑（新机要带 --setup-key）。\n' >&2
+      printf '      这台以前装过、配置被清掉了：从别处恢复 %s，或 --secret <中心给过这台的哪枚令牌>。\n' "$CFG" >&2
+      printf '      本次没装、没改任何文件。\n' >&2
+    }
+    exit 1
+  fi
+  if [ "$NEW_IDENTITY" = "1" ]; then
+    die_value "--update 与 --new-identity 互相矛盾：一个要沿用这台的身份，一个要一枚新令牌。要换身份就别带 --update。"
+  fi
+  # --update 时缺 setup_key 不算错：这台已在中心有档案（配置里就是 link_secret），
+  # 桩重连不需要再登记一次。这也是「删掉这台桩再上线」只要一条命令的原因。
+  if [ -z "$SETUP_KEY" ]; then
+    echo "[i ] --update：不带 --setup-key 也对。这台的 link_secret 就是身份，中心认它；"
+    echo "[i ]   节点档案就算在中心被删过，重连也会被接回去（中心 satnet/nodes.go reviveArchivedNode）。"
+  fi
+fi
+
 if [ "$GENERATED" = "1" ] && [ -z "$SETUP_KEY" ]; then
   # 现场生成 link_secret = 这是一台**新**机器，中心那边还没有它的档案。而直连隧道默认是关的
   # （satnet.direct_tunnel_enabled=false）：没档案的 link_secret 拨中心只吃 503，卫星名单也
@@ -612,6 +723,7 @@ fi
 
 # ---------------- 4) 把身份参数写进配置（CLI 覆盖必须落盘）----------------
 set_toml() {
+  st_key="$1"; st_val="$2"
   # 原子写：同目录临时文件 + mv（同分区 rename）。中途断电 / 被杀不会留下半截配置，
   # 而半截配置等于丢令牌 = 丢这台机器在中心的身份。
   if [ ! -f "$CFG" ]; then
@@ -623,30 +735,232 @@ set_toml() {
   fi
   TMPCFG="$CFG.tmp.$$"
   umask 077
-  # 同一个键出现多次先停下：改一条留一条会让配置文件变成「后写的生效」甚至直接解析失败，
-  # 那时候这枚令牌还在文件里、但程序读不出来，跟丢了身份没区别。
-  key_lines=$(LC_ALL=C awk -v key="$1" '
+  # 同名键要按位置分开数：段头（[[channels]] / [foo]，含被注释掉那行）之后的同名键是那条
+  # 渠道自己的（api_key / max_concurrency / model_allow 在渠道段里都是合法键），数进来会把
+  # 「多频道配置」误判成重复键而拒装；节点级那一段里的重复才是真重复（改一条留一条会让
+  # 配置文件变成「后写的生效」甚至直接解析失败，那时候令牌还在文件里、但程序读不出来）。
+  key_lines=$(LC_ALL=C awk -v key="$st_key" '
     { line = $0; sub(/^[ \t\r]+/, "", line) }
+    # 第一个段头（包括注释里的）标志着节点级那一段结束：之后的同名键不是这一个。
+    !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
     line ~ "^#" { next }
-    line ~ ("^[[:space:]]*" key "[[:space:]]*=") { n++ }
+    !sec && line ~ ("^" key "[[:space:]]*=") { n++ }
     END { print n + 0 }
   ' "$CFG") || { echo "[err] 读 $CFG 失败（权限 / 磁盘），没有改配置文件。" >&2; exit 1; }
   if [ "${key_lines:-0}" -gt 1 ]; then
-    echo "[err] $CFG 里 $1 出现了 $key_lines 次：先人工删掉多余的一行再重跑（本次没改配置文件）。" >&2
+    echo "[err] $CFG 里 $st_key 出现了 $key_lines 次：先人工删掉多余的一行再重跑（本次没改配置文件）。" >&2
     TMPCFG=""
+    restore_cfg      # 这次调用没写任何东西，但前面几次调用可能已经写过：退回改动前那份
     exit 2
   fi
-  LC_ALL=C awk -v key="$1" -v val="$2" '
-    !done && match($0, "^[[:space:]]*" key "[[:space:]]*=") {
-      printf "%s = \"%s\"\n", key, val; done = 1; next
+  # 键不存在时补在哪：第一个段头之前（= 节点级那一段的末尾），**不是文件末尾**。
+  # 补到文件末尾在多频道配置里是致命的：那份文件的末尾正是最后一条 [[channels]]，
+  # 于是 link_secret / setup_key 变成「渠道自带的键」，桩直接拒启（渠道不带身份：
+  # link_secret 认的是桩，一台桩一份；渠道只是这条节点档案下面的一路上游）。
+  # 2026-12-30 实测：中心 401 之后重跑安装器，补的两行落在 channels[4] 里，桩起不来。
+  LC_ALL=C awk -v key="$st_key" -v val="$st_val" '
+    !sec && /^[[:space:]]*#?[[:space:]]*\[/ {
+      if (!done) { printf "%s = \"%s\"\n", key, val; done = 1 }   # 补在节点级那一段的末尾
+      sec = 1
+    }
+    !done && !sec && match($0, "^[[:space:]]*" key "[[:space:]]*=") {
+      printf "%s = \"%s\"\n", key, val; done = 1; next            # 替换节点级那一条
     }
     { print }
-    END { if (!done) printf "%s = \"%s\"\n", key, val }
+    END { if (!done) printf "%s = \"%s\"\n", key, val }           # 整份文件没有段头：追加到末尾就是节点级
   ' "$CFG" > "$TMPCFG"
   chmod 600 "$TMPCFG"
   mv -f "$TMPCFG" "$CFG"
   TMPCFG=""
 }
+# 改配置之前先留一份原样：下面任何一步失败（含「装完用真二进制验一遍读不通」）都把它还原。
+# 否则失败现场是「配置文件被改坏 + 桩起不来」，而这份文件里唯一不能丢的就是那枚身份令牌。
+# 2026-12-30 实测就是这样卡住的：补错位置 → 桩拒启 → 没有任何东西把它退回改动前。
+CFG_BAK="$CFG.bak-before-install-$(date +%Y%m%d-%H%M%S)"
+cp -p "$CFG" "$CFG_BAK" 2>/dev/null && chmod 600 "$CFG_BAK" || CFG_BAK=""
+restore_cfg() {
+  # 只在「已经动过配置文件」之后调用：还原 + 说清楚还原到哪一份。
+  [ -n "$CFG_BAK" ] || return 0
+  if cp -p "$CFG_BAK" "$CFG" 2>/dev/null; then
+    echo "[err] 已把 $CFG 还原到改动前那份（${CFG_BAK}）：令牌不会被留在坏位置，桩照旧起得来。" >&2
+  else
+    echo "[err] 还原失败，$CFG_BAK 里是改动前的原样，请手工拷回去。" >&2
+  fi
+}
+
+# ---------------- 4b) --engine-base / --api-key 写到 [[channels]] 段里 ----------------
+# 一段 = 一路上游 = 中心一条渠道。为什么默认写段而不是节点级 engine_base：这台以后加第二路
+# （本地 Ollama + 一家第三方 API）时，节点级那行会变成「两处都给」，桩警告以段为准 —— 一开始
+# 就用段形，升级/重装时不用改形状。
+#
+# 为什么绝不把 link_secret / setup_key 写进段里（0.1.30 实测踩过）：渠道不带身份，
+# link_secret 认的是这台桩（一台桩一份），中心那边是「一条节点档案挂 N 条渠道」；
+# 补到文件末尾正好落进最后一条 [[channels]]，桩直接拒启。见 src/config.rs ChannelFile。
+#
+# id 由地址推出来（ch-127-0-0-1-11434 这种）：中心按渠道 id 认渠道，台账文件名、
+# 逐模型供给的 label 都跟它绑 —— 同一地址每次重跑必须推出同一个 id，否则中心那条渠道
+# 等于换了一代，页面上点过的供给开关接不上。
+chan_id_for() {
+  _u="$1"
+  _u="${_u#*://}"
+  case "$_u" in */*) _u="${_u%%/*}" ;; esac
+  case "$_u" in *\?*) _u="${_u%%\?*}" ;; esac
+  # 只留 host[:port]，非字母数字换成 -，转小写：macOS 那个 bash 3.2 没有大写字母转换
+  # 这种展开，只能靠 tr
+  _id=$(printf '%s' "$_u" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed -e 's/[^a-z0-9]/-/g' -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//')
+  [ -n "$_id" ] || _id="chan"
+  printf 'ch-%s' "$_id"
+}
+
+# 扫配置：几条 [[channels]]、有没有 base 等于目标地址的那条、那条里 api_key 在第几行。
+# 注释掉的段头不算一条渠道（[[channels]] 被注释 = 这一路已经撤掉，不能当现存的段来更新）。
+CHAN_BLOCKS=0; CHAN_HIT=0; CHAN_HIT_BASE=0; CHAN_HIT_API=0; CHAN_ONE=0; CHAN_ONE_API=0
+chan_scan() { # $1 = 目标 base（空串 = 只关心 api_key 该写哪）
+  CHAN_BLOCKS=0; CHAN_HIT=0; CHAN_HIT_BASE=0; CHAN_HIT_API=0; CHAN_ONE=0; CHAN_ONE_API=0
+  [ -f "$CFG" ] || return 0
+  eval "$(LC_ALL=C awk -v want="$1" -v sq="'" '
+    function closeblk() {
+      if (!inchan) return
+      if (bhit) { HITHDR = bhdr; HITBASE = bhitline; HITAPI = bapi }
+      LASTHDR = bhdr; LASTAPI = bapi
+      inchan = 0
+    }
+    {
+      t = $0; sub(/^[ \t\r]+/, "", t); sub(/[ \t\r]+$/, "", t)
+      if (t ~ /^#/) next                          # 注释行不改段落状态
+      if (t ~ /^\[/) {
+        closeblk()
+        if (t == "[[channels]]") { inchan = 1; blocks++; bhdr = NR; bhit = 0; bhitline = 0; bapi = 0 }
+        next
+      }
+      if (!inchan) next
+      if (t ~ /^base[ \t]*=/) {
+        v = t; sub(/^base[ \t]*=[ \t]*/, "", v)
+        q = substr(v, 1, 1)
+        if ((q == "\"" || q == sq) && index(substr(v, 2), q) > 0) {
+          val = substr(v, 2, index(substr(v, 2), q) - 1)
+          if (want != "" && val == want && !bhit) { bhit = 1; bhitline = NR }
+        }
+      }
+      if (t ~ /^api_key[ \t]*=/) bapi = NR
+    }
+    END {
+      closeblk()
+      print "CHAN_BLOCKS=" blocks + 0
+      print "CHAN_HIT=" HITHDR + 0
+      print "CHAN_HIT_BASE=" HITBASE + 0
+      print "CHAN_HIT_API=" HITAPI + 0
+      if (blocks == 1) { print "CHAN_ONE=" LASTHDR + 0; print "CHAN_ONE_API=" LASTAPI + 0 }
+    }
+  ' "$CFG")"
+}
+
+# 在某一段里换/补一行 api_key（行号由 chan_scan 给出）。和 set_toml 一样：同目录临时文件 + mv，
+# 中途断电不会留下半截配置 —— 那半截里存着这台的 link_secret。
+chan_set_api() { # $1 = replace|insert，$2 = 行号
+  [ "$2" -gt 0 ] 2>/dev/null || { echo "[err] 内部错误：渠道行号没定出来（$1 $2）" >&2; exit 1; }
+  TMPCFG="$CFG.tmp.$$"; umask 077
+  LC_ALL=C awk -v mode="$1" -v at="$2" -v api="$API_KEY" '
+    NR == at && mode == "replace" { printf "api_key = \"%s\"\n", api; next }
+    { print }
+    NR == at && mode == "insert" { printf "api_key = \"%s\"\n", api }
+  ' "$CFG" > "$TMPCFG" || {
+    echo "[err] 读 $CFG 失败（权限 / 磁盘），这一路的 api_key 没写进去。" >&2
+    TMPCFG=""; restore_cfg; exit 1
+  }
+  chmod 600 "$TMPCFG"
+  mv -f "$TMPCFG" "$CFG"
+  TMPCFG=""
+}
+
+# 末尾追加一条新渠道，并把节点级 engine / engine_base / api_key 那几行注释掉（只在第一个段头之前生效：
+# 段里的同名字段是那条渠道自己的，不能动）。
+chan_append() { # $1 = 渠道 id，$2 = base
+  TMPCFG="$CFG.tmp.$$"; umask 077
+  LC_ALL=C awk -v id="$1" -v base="$2" -v api="$API_KEY" -v withkey="$([ -n "$API_KEY" ] && echo 1 || echo 0)" '
+    {
+      t = $0; sub(/^[ \t\r]+/, "", t)
+      if (!sec && t ~ /^\[/) { sec = 1; print; next }        # 节点级那一段到此结束
+      if (!sec && !cmt1 && t ~ /^engine_base[ \t]*=/) {
+        print "# " $0 "   # 已由下面的 [[channels]] 段接管（--engine-base 写的）"; cmt1 = 1; next
+      }
+      if (!sec && !cmt2 && t ~ /^api_key[ \t]*=/) {
+        print "# " $0 "   # 已挪到下面的 [[channels]] 段：渠道不继承节点级 api_key"; cmt2 = 1; next
+      }
+      if (!sec && !cmt3 && t ~ /^engine[ \t]*=/) {
+        # 节点级 engine 只是老键的 kind。上面把 engine_base 注释了，这行留着就一路孤零零的
+        # ——桩会拿它合成一路 base 空的幽灵渠道（0.1.31 起不再合成，但老桩会），每次启动一句
+        # 警告。装机写出来的配置不该留这种行。
+        print "# " $0 "   # 老键的 kind：这一路的引擎已经在下面的 [[channels]] 段里"; cmt3 = 1; next
+      }
+      print
+    }
+    END {
+      printf "\n# 安装器追加的一路（--engine-base）：一段 = 一路上游 = 中心一条渠道。\n"
+      printf "[[channels]]\n"
+      printf "id = \"%s\"\n", id
+      printf "base = \"%s\"\n", base
+      if (withkey == 1) printf "api_key = \"%s\"\n", api
+    }
+  ' "$CFG" > "$TMPCFG" || {
+    echo "[err] 读 $CFG 失败（权限 / 磁盘），这一路渠道没写进去。" >&2
+    TMPCFG=""; restore_cfg; exit 1
+  }
+  chmod 600 "$TMPCFG"
+  mv -f "$TMPCFG" "$CFG"
+  TMPCFG=""
+}
+
+apply_channel_args() {
+  chan_scan "$ENGINE"
+  if [ -n "$ENGINE" ] && [ "$CHAN_HIT" -gt 0 ]; then
+    # 这一路已经在了：只换/补它的 api_key，base 与 id 都不动（中心那条渠道不换代，
+    # 页面上点过的逐模型供给选择接着用）。
+    if [ -z "$API_KEY" ]; then
+      echo "[i ] --engine-base：$CFG 里已有 base=${ENGINE} 的 [[channels]] 段，这一路没改动。"
+    elif [ "$CHAN_HIT_API" -gt 0 ]; then
+      chan_set_api replace "$CHAN_HIT_API"
+      echo "[i ] 命中已有渠道（id 沿用）：段内 api_key 已更新（${#API_KEY} 个字符，值不回显）。"
+    else
+      chan_set_api insert "$CHAN_HIT_BASE"
+      echo "[i ] 命中已有渠道（id 沿用）：段内补了一行 api_key（这一路不继承节点级 api_key）。"
+    fi
+    return 0
+  fi
+  if [ -z "$ENGINE" ] && [ -n "$API_KEY" ]; then
+    # 只给密钥没给地址：只有一条渠道 → 写进那一条；没有渠道 → 写节点级（单路老写法）；
+    # 多条渠道 → 不猜，猜错等于把这枚密钥发到别的上游去。
+    case "$CHAN_BLOCKS" in
+      0)
+        set_toml api_key "$API_KEY"
+        echo "[i ] --api-key 写入节点级 api_key：$CFG 里没有 [[channels]] 段（单路写法）。"
+        ;;
+      1)
+        if [ "$CHAN_ONE_API" -gt 0 ]; then chan_set_api replace "$CHAN_ONE_API"; else chan_set_api insert "$CHAN_ONE"; fi
+        echo "[i ] --api-key 写入配置里那条唯一的 [[channels]] 段（只给密钥没给 --engine-base 时唯一确定的去处）。"
+        ;;
+      *)
+        die_value "配置里有 $CHAN_BLOCKS 条 [[channels]] 段，--api-key 不知道该给哪一路：再带上 --engine-base <这一路的地址> 指名（猜错等于把密钥发给别的上游）。"
+        ;;
+    esac
+    return 0
+  fi
+  # 新渠道：追加一段 + 注释掉节点级那两行
+  CHAN_ID="$(chan_id_for "$ENGINE")"
+  if LC_ALL=C grep -qF "id = \"${CHAN_ID}\"" "$CFG"; then
+    # 同地址正常会命中上面「已有这一路」；走到这儿说明有人手写过同 id 的段，让一位不覆盖。
+    CHAN_ID="$CHAN_ID-2"
+  fi
+  chan_append "$CHAN_ID" "$ENGINE"
+  echo "[i ] 已追加一路渠道到 ${CFG} 末尾：[[channels]] id=${CHAN_ID} base=${ENGINE}$([ -n "$API_KEY" ] && printf ' api_key=（%s 个字符，值不回显）' "${#API_KEY}")"
+  echo "[i ]   这一段的身份字段一个都没写：link_secret / setup_key 只在节点级（渠道不带身份）。"
+  echo "[i ]   中心那边对应一条渠道，页面「供应哪些模型」默认不开：点一下才对外供应。"
+  if [ -z "$API_KEY" ]; then
+    echo "[i ]   没带 --api-key：这一路不会继承节点级 api_key（防本地引擎密钥被发给第三方域名）。"
+    echo "[i ]   那一路引擎开了鉴权的话，重跑时加 --api-key <引擎密钥> 即可（只更新这一段）。"
+  fi
+}
+
 set_toml link_secret "$SECRET"
 if [ -n "$ACCOUNT" ]; then
   # 只有显式给了才写：中心已不按 account 定归属，空值写进去只是多一条没人读的键。
@@ -662,14 +976,9 @@ if [ -n "$CENTER" ]; then
   # 写成 center 就等于没写，还多出一条看不懂的键。
   set_toml center_url "$CENTER"
 fi
-if [ -n "$ENGINE" ]; then
-  # engine_base 同理：vllm / ollama / llama_cpp / trtllm / custom，或直接 http://127.0.0.1:8000。
-  set_toml engine_base "$ENGINE"
-fi
-if [ -n "$API_KEY" ]; then
-  # 引擎密钥落在配置文件里，而不是拼进 systemd/launchd 的命令行：命令行上的密钥
-  # 谁都看得见（ps、进程列表、服务定义），文件权限是我们能控制的。
-  set_toml api_key "$API_KEY"
+if [ -n "$ENGINE" ] || [ -n "$API_KEY" ]; then
+  # 这两项落在 [[channels]] 段里（见 4b）；link_secret / setup_key 不会出现在那一段里。
+  apply_channel_args
 fi
 if [ -n "$NAME" ]; then
   # 中心在建节点那一刻读一次 name/device，之后再改不刷新已建档的显示名 —— 所以
@@ -714,13 +1023,40 @@ fi
 if [ -x "$BIN" ]; then
   if ! "$BIN" --config "$CFG" --print-paths >/dev/null; then
     echo "[err] 配置写完了，但 $BIN 读不通它（见上面它自己的报错）。没有注册、没有 enable、没有启动任何服务。" >&2
-    echo "[err] 检查 ${CFG}；必要时从 $EXAMPLE 重新复制一份，或用 --secret <中心给这个节点的新令牌> 重跑。" >&2
+    restore_cfg
+    echo "[err] 要看改动前那份：$( [ -n "$CFG_BAK" ] && printf '%s' "$CFG_BAK" || printf '（这次没能留下备份）' )；也可以从 $EXAMPLE 重新复制一份，或用 --secret <中心给这个节点的新令牌> 重跑。" >&2
     exit 1
   fi
 fi
 
 # ---------------- 5) 装可执行文件与开机常驻 ----------------
 # 包内二进制的隔离位在最开头就清了（那时才轮得到执行它），这里不再重复。
+# 升级前后各是什么版本：优先看二进制自己打印的那行 banner —— 中心节点列表里那列
+# stub_version 就是它，用户对着页面能核。二进制换过、跑不起来、或装的是没有 --print-paths
+# 的老桩时才退到包里的 VERSION：它只兜「别整个读不出版本」，因为 VERSION 里没有 target 和
+# 构建时间，跟 banner 不是同一个字符串，拿它比对会出现「版本相同」误报。
+OLD_VER=""
+NEW_VER=""
+if [ -x "$DEST_BIN" ]; then
+  OLD_VER="$("$DEST_BIN" --config "$CFG" --print-paths 2>/dev/null | sed -n '1p')"
+fi
+if [ -x "$BIN" ]; then
+  NEW_VER="$("$BIN" --config "$CFG" --print-paths 2>/dev/null | sed -n '1p')"
+fi
+if [ -z "$NEW_VER" ] && [ -f "$HERE/VERSION" ]; then
+  NEW_VER="stubd $(tr -d '[:space:]' < "$HERE/VERSION")"
+fi
+if [ -n "$NEW_VER" ] && [ -n "$OLD_VER" ] && [ "$NEW_VER" = "$OLD_VER" ]; then
+  echo "[i ] 版本相同：${NEW_VER}（同一版本重装：换二进制 + 重启，link_secret 与本地状态不动）"
+elif [ -n "$OLD_VER" ] && [ -n "$NEW_VER" ]; then
+  echo "[i ] 版本替换：$OLD_VER"
+  echo "[i ]           -> $NEW_VER"
+elif [ -n "$NEW_VER" ]; then
+  echo "[i ] 新装：$NEW_VER"
+else
+  echo "[warn] 读不出包内二进制版本（$BIN --print-paths 没输出）：不挡安装，但版本得自己核。" >&2
+fi
+
 # 先删再装：直接覆盖正在运行的文件会 ETXTBSY（装一半失败），而重装本来就该是安全的。
 rm -f "$DEST_BIN" 2>/dev/null || true
 if ! install -m 755 "$BIN" "$DEST_BIN"; then
@@ -957,13 +1293,19 @@ if [ "$INSTALLED" = "1" ]; then
     echo "[!] 开机常驻：在有 systemd 的机器上 sudo $HERE/install.sh --setup-key <中心 API 密钥>"
     echo "[!] 没有 systemd 的机器（容器常见）：直接重跑本脚本就会退成后台进程；更稳的是让容器把桩当 CMD"
   fi
+  # 配置文件已被真二进制验过：改动前那份就没必要留着（留着只会让人分不清现在生效的是哪份）。
+  [ -n "$CFG_BAK" ] && rm -f "$CFG_BAK"
   echo "[i ] 生效配置（版本 / 配置路径 / account / 由 link_secret 派生的 node_id / 引擎，不含令牌）："
   "$BIN" --config "$CFG" --print-paths
   echo "[i ] 装完后中心侧还要新建 / 编辑渠道才能用（中心文档「接入推理资源」）。"
+  # 卸载该敲哪条命令：从自解压包进来时 $0 是 /tmp/stubd-selfextract.XXXX 里的临时路径，
+  # 外壳解完就删，照这条抄会得到「文件不存在」。所以外壳传 STUB_SELFEXTRACT（用户手上那个
+  # 文件的实际路径），有它就用它 —— 卸载这件事必须是用户真能照着敲出来的。
+  UNINSTALL_HINT="${STUB_SELFEXTRACT:-$0}"
   if [ "$SYSTEM" = "1" ]; then
-    echo "[i ] 卸载：sudo $0 --uninstall（停服务 + 删 systemd 单元/LaunchDaemon，故意保留配置与状态）"
+    echo "[i ] 卸载：sudo $UNINSTALL_HINT --uninstall（停服务 + 删 systemd 单元/LaunchDaemon，故意保留配置与状态）"
   else
-    echo "[i ] 卸载：sudo $0 --uninstall（顺手停掉本次的后台进程，故意保留配置与状态）"
+    echo "[i ] 卸载：sudo $UNINSTALL_HINT --uninstall（顺手停掉本次的后台进程，故意保留配置与状态）"
   fi
 else
   echo "[err] 文件已就位，但这台机器起不起来常驻服务（见上面的 [warn]）：退出码非 0。" >&2

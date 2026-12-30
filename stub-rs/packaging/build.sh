@@ -7,13 +7,19 @@
 #   ./packaging/build.sh --deb                # 额外再出 .deb（默认不出）
 #
 # 产物：dist/<version>/
-#   stubd-<ver>-<name>.tar.gz / stubd-<ver>-<name>.zip（--deb 时另有 .deb）
-#   SHA256SUMS.txt  VERSION  MANIFEST.json
+#   stubd-<ver>-<name>-install.sh（Linux/macOS）· stubd-<ver>-<name>-install.ps1（Windows）
+#   SHA256SUMS.txt  VERSION  MANIFEST.json（--deb 时另有 .deb）
 #
-# 原则：拿不到的工具链就**明确跳过并写进 MANIFEST**，不产出「大概能跑」的包。
+# 0.1.31 起不再对外发 tar.gz / zip：压缩包要多一步解压，而解压落点还能多钻一层目录
+# （0.1.7 的 Windows 用户实测「安装路径也不对」，§33.3）。现在发的是**自解压安装器**：
+# 载荷本体仍是 tar.gz / zip（里面的布局一字未改），只是在外面套了一层 base64 和一个
+# 带 SHA-256 自校验的解包器。解包器只「校验 → 解到临时目录 → 原样转交参数」，
+# 不复制任何安装规则 —— 规则仍然只有 install.sh / install-service.ps1 一份。
+#
+# 拿不到的工具链就**明确跳过并写进 MANIFEST**，不产出「大概能跑」的包。
 # macOS 需要 macOS SDK（真机或 osxcross）—— Linux 上无法链接 Mach-O，直接列为不可构建。
 #
-# Linux 只出 musl 全静态一份：tar.gz + 随包 install.sh（Debian/Ubuntu/CentOS/RHEL/
+# Linux 只出 musl 全静态一份（Debian/Ubuntu/CentOS/RHEL/
 # Alma/Rocky/Alpine 通用），不再出 glibc 变体，deb 改成 --deb 才出。
 set -uo pipefail
 
@@ -23,6 +29,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 SKIP_BUILD=0
 MAKE_DEB=0
+KEEP_PAYLOAD=0
 ONLY=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -30,7 +37,8 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --deb) MAKE_DEB=1; shift ;;
     --no-deb) MAKE_DEB=0; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --keep-payload) KEEP_PAYLOAD=1; shift ;;   # 调试用：留着中间的 tar.gz/zip（不进清单）
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
@@ -53,8 +61,13 @@ mkdir -p "$OUT" "$STAGE"
 # 先把上一轮的目标清掉：SHA256SUMS 是按目录里现存的包生成的，publish-manifest.sh
 # 也是按后缀拷贝。留着上一版（比如已下掉的 glibc 变体 / deb）就会一边从 MANIFEST
 # 消失、一边继续被求和、继续被复制进 center 里发出去。
+# 0.1.31 起还要清掉 tar.gz/zip 这两个后缀：它们不再对外发，但打包机上留着旧文件的话，
+# 会被「目录里现存的包」那条逻辑重新算进校验和、重新拷进 center 发出去。
 rm -f "$OUT"/stubd-*.tar.gz "$OUT"/stubd-*.deb "$OUT"/stubd-*.zip \
+      "$OUT"/stubd-*-install.sh "$OUT"/stubd-*-install.ps1 \
       "$OUT"/SHA256SUMS.txt "$OUT"/MANIFEST.json "$OUT"/VERSION
+rm -rf "$OUT/payload"
+mkdir -p "$OUT/payload"
 
 # name | rust target | 说明 | 只有这种宿主能出
 read -r -d '' TARGETS <<'EOF' || true
@@ -206,6 +219,10 @@ while IFS='|' read -r name rt note osreq; do
       ;;
   esac
 
+  # 版本号打进包里（install.sh 的 --update 兜底要读它）。正常路径是问二进制的 banner，
+  # 但老桩没有 --print-paths、或者新二进制在这台机器上跑不起来时，总得有个不依赖执行的来源。
+  printf '%s\n' "$VERSION" > "$D/VERSION"; chmod 644 "$D/VERSION"
+
   artifacts=""
   case "$rt" in
     *windows*)
@@ -213,7 +230,7 @@ while IFS='|' read -r name rt note osreq; do
       # 包内再带一层就是用户看到的 `stubd-0.1.7-windows-x86_64\stubd-0.1.7-windows-x86_64`
       # （0.1.7 用户实测「安装路径也不对」）。tar.gz 那侧保持带根目录 —— tar 默认在当前目录
       # 铺开 bin/etc/share，没有根目录会把人的解压目录弄脏。
-      python3 - "$STAGE" "$ROOTDIR" "$OUT/stubd-$VERSION-$name.zip" <<'PY'
+      python3 - "$STAGE" "$ROOTDIR" "$OUT/payload/stubd-$VERSION-$name.zip" <<'PY'
 import os, sys, time, zipfile
 stage, tree, dst = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
@@ -228,7 +245,7 @@ with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
             with open(p, "rb") as fh:
                 z.writestr(info, fh.read())
 PY
-      artifacts="$OUT/stubd-$VERSION-$name.zip"
+      artifacts="$OUT/payload/stubd-$VERSION-$name.zip"
       ;;
     *)
       # 归一到 root:root，别让打包机的 uid/gid 混进发布包。GNU tar 还顺手抹掉组/其他写位
@@ -242,8 +259,8 @@ PY
         *"GNU tar"*) tar_norm="--owner=0 --group=0 --mode=go-w" ;;
         *)           tar_norm="--uid=0 --gid=0" ;;
       esac
-      ( cd "$STAGE" && tar czf "$OUT/stubd-$VERSION-$name.tar.gz" $tar_norm "$ROOTDIR" )
-      artifacts="$OUT/stubd-$VERSION-$name.tar.gz"
+      ( cd "$STAGE" && tar czf "$OUT/payload/stubd-$VERSION-$name.tar.gz" $tar_norm "$ROOTDIR" )
+      artifacts="$OUT/payload/stubd-$VERSION-$name.tar.gz"
       if [ "$MAKE_DEB" = "1" ] && command -v dpkg-deb >/dev/null 2>&1; then
         debarch=""
         case "$name" in linux-x86_64*) debarch=amd64 ;; linux-arm64) debarch=arm64 ;; esac
@@ -283,6 +300,41 @@ EOF
       ;;
   esac
 
+  # ---- 给载荷套上自解压外壳：对外只发一个文件 ------------------------------
+  # payload/ 里的 tar.gz / zip 到这一步就只是中间产物：包完即删（--keep-payload 例外）。
+  # 这样 dist/ 里只剩 -install.sh / -install.ps1 两类后缀，SHA256SUMS 与 MANIFEST 也只
+  # 会列它们 —— 免得出现「清单里没有、目录里还躺着」那种分叉（verify.sh 有对账门禁）。
+  # 外壳只做「校验载荷 → 解到临时目录 → 原样转交参数」，安装规则仍只在里面的
+  # install.sh / install-service.ps1 里有一份。
+  case "$rt" in
+    *windows*) ext="ps1" ;;
+    *)         ext="sh" ;;
+  esac
+  new_arts=""
+  for a in $artifacts; do
+    case "$a" in
+      *.tar.gz|*.zip)
+        b="$(basename "$a")"
+        stem="${b%.tar.gz}"; stem="${stem%.zip}"
+        inst="$OUT/$stem-install.$ext"
+        bash "$HERE/selfextract/make-selfextract.sh" \
+             --payload "$a" --out "$inst" \
+             --version "$VERSION" --target "$name" --root "$ROOTDIR" \
+          || { echo "  $name: 自解压包装失败（${a}）" >&2; exit 1; }
+        new_arts="$new_arts $inst"
+        if [ "$KEEP_PAYLOAD" = 1 ]; then
+          echo "  $name: 载荷留着备用 $(basename "$a")（--keep-payload，不进清单）"
+        else
+          rm -f "$a"
+        fi
+        ;;
+      # .deb 这类不套壳：它本来就是 dpkg 认的格式，套一层反而装不了。
+      *) new_arts="$new_arts $a" ;;
+    esac
+  done
+  artifacts="$new_arts"
+  rmdir "$OUT/payload" 2>/dev/null || true
+
   echo "  $name: OK（${rt}）"
   for a in $artifacts; do
     BUILT="${BUILT}${name}|$(basename "$a")|$(sha256sum "$a" | cut -d' ' -f1)
@@ -291,7 +343,10 @@ EOF
 done <<< "$TARGETS"
 
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
-( cd "$OUT" && ls -1 | grep -E '^stubd-.*\.(tar\.gz|deb|zip)$' | sort | xargs -r sha256sum > SHA256SUMS.txt )
+# 对外的只有 -install.sh / -install.ps1（以及可选 .deb）。payload/ 里的中间产物
+# 默认已被删掉；万一 --keep-payload 留着，也绝不进 SHA256SUMS —— 不然清单里会多出
+# 页面上根本不该下的文件。
+( cd "$OUT" && ls -1 | grep -E '^stubd-.*-install\.(sh|ps1)$|^stubd-.*\.deb$' | sort | xargs -r sha256sum > SHA256SUMS.txt )
 
 python3 - "$OUT" "$VERSION" "$SKIPPED" "$BUILT" "$HOST_OS" <<'PY' > "$OUT/MANIFEST.json"
 import hashlib, json, os, subprocess, sys

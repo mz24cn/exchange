@@ -88,8 +88,12 @@ cp "$EXAMPLE_SRC" "$PKG/etc/stubd/config.example.toml"
 # 假 stubd：只验「配置读不读得通」，口径跟真 stubd 一致（link_secret 至少 16 字符）。
 # account 已经不参与身份（归属由 setup-key 在中心侧定），这里绝不能再要求它非空 ——
 # 要求了就会把「不带 account 的正常安装」误判成坏包。真二进制行为由 verify.sh 与 harness 覆盖。
+# 版本从「写死在脚本里的那一行」取，而不是从环境变量取：--update 的用例要比「已装的那份」
+# 和「包内那份」两个版本号，而已装的那份就是这份脚本的副本。用 env 的话两边同时变，
+# 「版本替换」那条消息永远测不到。
 cat > "$PKG/bin/stubd" <<'FAKE'
 #!/bin/sh
+BAKED_VER=test
 cfg=""; pp=0
 while [ $# -gt 0 ]; do
   case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) pp=1; shift ;; *) shift ;; esac
@@ -97,11 +101,30 @@ done
 [ -n "$cfg" ] || { echo "fake-stubd: 缺 --config" >&2; exit 2; }
 [ -f "$cfg" ] || { echo "fake-stubd: 配置文件不存在 $cfg" >&2; exit 1; }
 [ "${FAKE_STUBD_FAIL:-0}" = "1" ] && { echo "fake-stubd: 故意失败（模拟配置读不通）" >&2; exit 1; }
-sec=$(LC_ALL=C awk 'match($0,/^[[:space:]]*link_secret[[:space:]]*=[[:space:]]*"/){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$cfg")
+# 身份判定要跟真 stubd 一样只认「节点级那一段」：真 stubd 见 link_secret 落在 [[channels]]
+# 里是硬报错（渠道不带身份），而这里如果只问「文件里任何位置有没有 link_secret」，
+# 安装器把键补进渠道段这类缺陷就永远测不出来（2026-12-30 真实翻车正是这一条）。
+sec=$(LC_ALL=C awk '
+  { line = $0; sub(/^[ \t\r]+/, "", line) }
+  !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
+  line ~ "^#" { next }
+  !sec && match(line, "^link_secret[[:space:]]*=[[:space:]]*\"") {
+    t = substr(line, RSTART + RLENGTH); q = index(t, "\"")
+    if (q > 0) { print substr(t, 1, q - 1); exit }
+  }
+' "$cfg")
+inchan=$(LC_ALL=C awk '
+  { line = $0; sub(/^[ \t\r]+/, "", line) }
+  line ~ "^#?[[:space:]]*\[\[" { inch = 1 }
+  line ~ "^#?[[:space:]]*\[" { insec = 1 }
+  inch && line ~ "^(link_secret|setup_key)[[:space:]]*=" { n++ }
+  END { print n + 0 }
+' "$cfg")
+[ "${inchan:-0}" = "0" ] || { echo "fake-stubd: 渠道不带身份：link_secret/setup_key 写在引擎/渠道段里了" >&2; exit 1; }
 acc=$(LC_ALL=C awk 'match($0,/^[[:space:]]*account[[:space:]]*=[[:space:]]*"/){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$cfg")
 [ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 至少 16 字符（当前 ${#sec}）" >&2; exit 1; }
 LC_ALL=C printf '%s' "$sec" | LC_ALL=C grep -q '[[:cntrl:]]' && { echo "fake-stubd: link_secret 含控制字符" >&2; exit 1; }
-printf 'stubd test\n  配置: %s\n  account: %s\n  node_id: %s\n' "$cfg" "$acc" "nd_$(printf '%s' "$sec" | LC_ALL=C cksum | awk '{print $1}')"
+printf 'stubd %s\n  配置: %s\n  account: %s\n  node_id: %s\n' "${FAKE_STUBD_VER:-$BAKED_VER}" "$cfg" "$acc" "nd_$(printf '%s' "$sec" | LC_ALL=C cksum | awk '{print $1}')"
 # --run 用例要的是「进程活着 / 起来就退」两种形态。--print-paths 是安装前的配置校验，
 # 不能一起常驻，否则脚本自己等自己 sleep。
 if [ "$pp" = "1" ]; then exit 0; fi
@@ -109,6 +132,15 @@ if [ "${FAKE_STUBD_DIE:-0}" = "1" ]; then echo "fake-stubd: 模拟引擎地址�
 if [ "${FAKE_STUBD_DAEMON:-0}" = "1" ]; then printf 'fake-stubd: 常驻中\n'; sleep 120; fi
 FAKE
 chmod 755 "$PKG/bin/stubd"
+
+# fake_ver <版本>：只改**包内**那份假二进制的版本号。已装到 ~/.local/bin（或 /usr/local/bin）
+# 的那份是上一次 install 拷走的副本，不会被这次改动碰到 —— 这正是「旧版已装、包是新版」，
+# install.sh 的「版本替换：旧 -> 新」才有东西可比。
+fake_ver() {
+  _tmp="$PKG/bin/stubd.tmp.$$"
+  LC_ALL=C sed "s/^BAKED_VER=.*/BAKED_VER=$1/" "$PKG/bin/stubd" > "$_tmp" && mv -f "$_tmp" "$PKG/bin/stubd"
+  chmod 755 "$PKG/bin/stubd"
+}
 
 # 假 systemctl / launchctl：把调用记到日志，好断言「校验没过之前绝不 enable / 绝不启动」。
 cat > "$WORK/fakebin/systemctl" <<'FAKE'
@@ -454,16 +486,23 @@ run_user
 code_is 2; has "出现了不止一次"
 [ "$(cat "$CFG_USER")" = "$CFG_SNAPSHOT" ] && ok "重复 key 时配置文件一字未动" || bad "重复 key 时把配置改写了"
 [ "$(grep -c "^link_secret" "$CFG_USER")" = "2" ] && ok "两条 link_secret 都还在" || bad "重复 key 时被删掉了一条"
-t "只有注释掉的 link_secret（示例配置那种）：确实没有 —— 生成一条，且只有一条"
+t "只有被注释的占位句（示例配置那种）：确实没有身份 —— 生成一条，且只有一条"
 home_reset; mkdir -p "$(dirname "$CFG_USER")"
-printf '# link_secret = "%s"\naccount = "alice"\n' "$HEX_A" > "$CFG_USER"
+printf '# link_secret = "请替换成中心发给你的节点令牌"\naccount = "alice"\n' > "$CFG_USER"
 run_user
 code_is 0; has "已现场生成 link_secret"
 [ "$(LC_ALL=C grep -c '^[[:space:]]*link_secret' "$CFG_USER")" = "1" ] && ok "非注释的 link_secret 只有一条" || bad "非注释的 link_secret 不止一条"
 case "$(LC_ALL=C grep '^[[:space:]]*link_secret' "$CFG_USER")" in
-  *"$HEX_A"*) bad "把注释里的旧值当成生效值复用了" ;;
-  *) ok "注释里的键没被当成生效值（生成的是新值）" ;;
+  *"请替换成中心发给你的节点令牌"*) bad "把占位句当成了生效值" ;;
+  *) ok "占位注释没被当成身份，生成的是新令牌" ;;
 esac
+t "注释里是一整串像密钥的值：那台机器有过档案，不能悄悄另起一枚（详见 5b 那组）"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+printf '# link_secret = "%s"\naccount = "alice"\n' "$HEX_A" > "$CFG_USER"
+run_user
+code_is 2; has "被注释掉了"
+[ "$(LC_ALL=C grep -c '^[[:space:]]*link_secret' "$CFG_USER")" = "0" ] \
+  && ok "停手时没往里补一条生效的 secret" || bad "停手却写了一条生效的 secret"
 
 echo "== 4. --system：参数齐了才真的注册 + enable + 启动，权限收窄"
 if [ "$(id -u)" = "0" ]; then
@@ -604,14 +643,24 @@ if [ "$(id -u)" = "0" ]; then
   [ -f "/var/lib/stubd/stubd.pid" ] && ok "pid 文件留着（卸载时据此停进程）" || bad "没有 pid 文件"
 
   t "--uninstall 要把 --run 起的后台进程一起停掉"
+  # 这条要的是「已有身份的机器上重跑 --run，再卸载」。两件事都得钉住，否则报的是假故障：
+  #   ① 形态 —— 上面那组用例把 /run/systemd/system 补回来了，root + 有 systemd 时脚本会
+  #      自动选常驻服务，进程就不落在 ~/.local/share/stubd，断言会误报「没把进程拉起来」；
+  #   ② 身份 —— 不带 --setup-key 只在「本机已有 link_secret」时才该放行，所以先写一份带
+  #      身份的配置（正是「中心删过档、拿旧 secret 重连」那台机器的样子）。
+  home_reset; mkdir -p "$(dirname "$CFG_USER")"
+  printf 'center_url = "wss://x.ei.ac.cn/satnet/tunnel"\nlink_secret = "%s"\n' "$HEX_A" > "$CFG_USER"
+  rm -rf /run/systemd/system
   OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run 2>&1); CODE=$?
   PIDS_BEFORE="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
   if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then
     ok "用户级 --run 也在跑（pid ${PIDS_BEFORE}）"
   else
-    bad "用户级 --run 没把进程拉起来"
+    bad "用户级 --run 没把进程拉起来：$(printf '%s' "$OUT" | tail -2 | tr '\n' ' ')"
   fi
   OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --uninstall 2>&1); CODE=$?
+  mkdir -p /run/systemd/system 2>/dev/null || true
+  if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
   has "停掉 --run 起的后台进程"
   if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then bad "卸载后进程还在跑"; else ok "卸载把后台进程停了"; fi
 else
@@ -838,6 +887,141 @@ OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" bash "$PKG/install.sh" --setu
 code_is 0
 exists "$CFG_USER" "bash 下也写出了配置"
 
+echo "== 5b. 节点级的键只能落在节点级那一段（多频道配置的末尾正是最后一条 [[channels]]）"
+# 2026-12-30 现场：config.toml 末尾是 [[channels]]，安装器「键不存在就追加到文件末尾」
+# 把 link_secret / setup_key 补进了最后那条渠道段，真 stubd 报「渠道不带身份」拒启，
+# 中心 401 之后想重登记反而把桩彻底锁死。这一组盯的就是那条追加路径。
+line_of_first_section() { LC_ALL=C awk '/^[[:space:]]*\[/{print NR; exit}' "$1"; }
+line_of_key() { LC_ALL=C awk -v k="$1" '$0 ~ ("^[[:space:]]*" k "[[:space:]]*=") {print NR; exit}' "$2"; }
+t "多频道配置 + --setup-key：link_secret / setup_key 补在渠道段之前，桩读得通"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+cat > "$CFG_USER" <<'CFGIN'
+center_url = "wss://x.ei.ac.cn/satnet/tunnel"
+name = "box-a"
+
+[[channels]]
+id = "local"
+kind = "openai"
+base = "http://127.0.0.1:11434/v1"
+api_key = "keep-me-local"
+max_concurrency = 2
+
+[[channels]]
+id = "vendor"
+kind = "openai"
+base = "https://api.vendor.invalid/v1"
+api_key = "keep-me-vendor"
+CFGIN
+run_user
+code_is 0
+FIRSTCH=$(line_of_first_section "$CFG_USER")
+SEC_LINE=$(line_of_key link_secret "$CFG_USER")
+SK_LINE=$(line_of_key setup_key "$CFG_USER")
+if [ -n "$FIRSTCH" ] && [ -n "$SEC_LINE" ] && [ "$SEC_LINE" -lt "$FIRSTCH" ]; then
+  ok "link_secret 落在第一个渠道段之前（第 $SEC_LINE 行 < 第 $FIRSTCH 行）"
+else
+  bad "link_secret 位置错：line=${SEC_LINE:-无} 第一个渠道段=${FIRSTCH:-无}（真 stubd 会拒启）"
+fi
+if [ -n "$FIRSTCH" ] && [ -n "$SK_LINE" ] && [ "$SK_LINE" -lt "$FIRSTCH" ]; then
+  ok "setup_key 也在节点级那一段（第 $SK_LINE 行）"
+else
+  bad "setup_key 落进渠道段了：line=${SK_LINE:-无}"
+fi
+if grep -qF 'api_key = "keep-me-local"' "$CFG_USER" && grep -qF 'api_key = "keep-me-vendor"' "$CFG_USER"; then
+  ok "两条渠道自带的 api_key 一字未动"
+else
+  bad "安装器把渠道段里的 api_key 改了（节点级的写入串到了渠道上）"
+fi
+[ "$(grep -cE '^[[:space:]]*api_key' "$CFG_USER")" = "2" ] && ok "没凭空多出一条节点级 api_key" \
+  || bad "节点级多出了 api_key：$(grep -nE '^[[:space:]]*api_key' "$CFG_USER" | tr '\n' ' ')"
+# 两条渠道时只给 --api-key：不猜给哪一路（猜错等于把这枚密钥发到别的上游去）—— 这一条
+# 单独验，所以放在「补密钥」那组之前跑，跑完配置得是原样。
+_BEF=$(cat "$CFG_USER")
+run_user --api-key CLIKEY-AMBIGUOUS
+code_is 2
+has "不知道该给哪一路"
+[ "$(cat "$CFG_USER")" = "$_BEF" ] && ok "拒绝时配置一字未改" || bad "拒绝时仍改了配置"
+t "两条渠道时补密钥：只改指名的那一路，另一路不动、也不另起一段"
+run_user --engine-base http://127.0.0.1:11434/v1 --api-key CLIKEY
+code_is 0
+[ "$(grep -cF 'api_key = "CLIKEY"' "$CFG_USER")" = "1" ] && ok "CLIKEY 只出现一次（写进了那一路段里）" \
+  || bad "CLIKEY 条数不对：$(grep -cF 'api_key = "CLIKEY"' "$CFG_USER")"
+grep -qF 'api_key = "keep-me-vendor"' "$CFG_USER" && ok "没指名的那一路密钥没被顺手改" \
+  || bad "另一路的 api_key 被改了"
+hasnt_in "$CFG_USER" 'api_key = "keep-me-local"' "配置（被指那一路的旧密钥就地换掉，不留两条）"
+[ "$(grep -cE '^[[:space:]]*\[\[channels\]\]$' "$CFG_USER")" = "2" ] && ok "没有新增渠道段（同地址命中已有那段）" \
+  || bad "多出了一段：现有 $(grep -cE '^[[:space:]]*\[\[channels\]\]$' "$CFG_USER") 段"
+t "渠道段里各自的 api_key 不算「重复键」，不该因此拒装"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+cat > "$CFG_USER" <<'CFGIN'
+center_url = "wss://x.ei.ac.cn/satnet/tunnel"
+link_secret = "0123456789abcdef0123456789abcdef"
+
+[[channels]]
+id = "a"
+base = "http://127.0.0.1:11434/v1"
+api_key = "k1"
+
+[[channels]]
+id = "b"
+base = "http://127.0.0.1:11435/v1"
+api_key = "k2"
+CFGIN
+run_user --engine-base http://127.0.0.1:11435/v1 --api-key CLIKEY2
+code_is 0
+hasnt "出现了 2 次"
+grep -qF 'api_key = "k1"' "$CFG_USER" && ok "没指名的那一路一字未动" || bad "k1 被改了"
+has_in "$CFG_USER" 'api_key = "CLIKEY2"' "配置"
+[ "$(grep -cE '^[[:space:]]*\[\[channels\]\]$' "$CFG_USER")" = "2" ] && ok "还是两段，没多出一段" \
+  || bad "段数变了：$(grep -cE '^[[:space:]]*\[\[channels\]\]$' "$CFG_USER")"
+t "校验读不通时把配置还原到改动前那份（令牌不会被留在坏位置）"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+KEEP_SECRET="0123456789abcdef0123456789abcdef"
+printf 'center_url = "wss://x.ei.ac.cn/satnet/tunnel"\nlink_secret = "%s"\n\n[[channels]]\nid = "a"\nbase = "http://127.0.0.1:11434/v1"\n' "$KEEP_SECRET" > "$CFG_USER"
+ORIG_CFG=$(cat "$CFG_USER")
+: > "$SYSCCTL_LOG"
+OUT=$(FAKE_STUBD_FAIL=1 HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start 2>&1); CODE=$?
+code_is 1
+has "还原到改动前那份"
+if [ "$(cat "$CFG_USER")" = "$ORIG_CFG" ]; then
+  ok "配置文件回到改动前那份（原有 secret 与渠道段一字未动）"
+else
+  bad "校验失败后配置被留在改坏的状态：$(tr '\n' '|' < "$CFG_USER" | cut -c1-200)"
+fi
+t "被注释掉的 link_secret：不等于「这台机器没身份」，停下来指接回旧档案那条路"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+OLD_SECRET="abcdef0123456789abcdef0123456789"
+printf 'center_url = "wss://x.ei.ac.cn/satnet/tunnel"\n#link_secret = "%s"\n\n[[channels]]\nid = "a"\nbase = "http://127.0.0.1:11434/v1"\n' "$OLD_SECRET" > "$CFG_USER"
+BEFORE_CFG=$(cat "$CFG_USER")
+run_user
+code_is 2
+has "被注释掉了"
+has "--new-identity"
+if [ "$(cat "$CFG_USER")" = "$BEFORE_CFG" ]; then
+  ok "没改配置文件（旧令牌还在那行里，档案没被悄悄弃掉）"
+else
+  bad "被注释的 secret 被换掉了：$(cfg_get link_secret "$CFG_USER")"
+fi
+t "确实要换一枚新的：--new-identity 放行，换完桩读得通且落在节点级"
+run_user --new-identity
+code_is 0
+NEW_SECRET=$(cfg_get link_secret "$CFG_USER")
+if [ "$NEW_SECRET" != "$OLD_SECRET" ] && [ "${#NEW_SECRET}" = 64 ]; then
+  ok "换了一枚新的（64 位十六进制）"
+else
+  bad "--new-identity 没生效：len=${#NEW_SECRET}"
+fi
+[ "$(line_of_key link_secret "$CFG_USER")" -lt "$(line_of_first_section "$CFG_USER")" ] \
+  && ok "新 secret 在渠道段之前" || bad "--new-identity 那次把 secret 补进了渠道段"
+t "示例配置里那句被注释的占位令牌不算旧身份（第一次安装不该被这道闸卡住）"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+sed 's/^link_secret = .*/#link_secret = "请替换成中心发给你的节点令牌"/' "$EXAMPLE_SRC" > "$CFG_USER"
+run_user
+code_is 0
+EX_SECRET=$(cfg_get link_secret "$CFG_USER")
+[ "${#EX_SECRET}" = 64 ] && ok "占位注释没被误判成旧身份，正常生成新令牌" \
+  || bad "占位注释被误判或没生成：len=${#EX_SECRET}"
+
 echo "== 6. 静态审阅：macOS 与 Windows 这两条路径本机跑不了，只能读代码核对"
 # 诚实边界：这台 Linux 机器上没有 launchd，也没有 pwsh。所以下面这两组是 grep 级别的
 # 核对（规则有没有写、顺序对不对），不是实机跑过，也不是 PowerShell AST 解析。
@@ -1022,6 +1206,137 @@ else
     skip "own_path 正向分支" "非 root 下 chown 本来就会被拒，测不出组存在时的行为"
   fi
 fi
+
+# ---------------- 渠道形状：--engine-base / --api-key 落在 [[channels]] 里 ----------------
+# 0.1.31 起安装器把引擎地址写进 [[channels]] 段（一段 = 一路上游 = 中心一条渠道），
+# 两条红线都得钉住：
+#   ① 身份只在节点级：link_secret / setup_key 写进段里，真 stubd 直接拒启（0.1.30 实测
+#      补到文件末尾正好落进最后一条渠道，桩起不来）—— 假 stubd 里那条 inchan 检查兜着；
+#   ② 同一地址重跑必须命中同一段：重复渠道 = 中心那条渠道换一代，页面上点过的
+#      逐模型供给选择接不上（这就是 id 由地址推出来、而不是随机生成的原因）。
+echo; echo "== 渠道形状：--engine-base / --api-key 写进 [[channels]]"
+chan_count() { grep -cE '^[[:space:]]*\[\[channels\]\]$' "$1"; }
+
+t "首次带 --engine-base + --api-key：段里齐、节点级那行注释保留"
+home_reset
+fake_ver 0.1.30
+run_user --engine-base http://127.0.0.1:11434 --api-key KEY-ONE
+code_is 0
+has "id=ch-127-0-0-1-11434"
+has_in "$CFG_USER" 'base = "http://127.0.0.1:11434"' "配置"
+has_in "$CFG_USER" 'api_key = "KEY-ONE"' "配置"
+[ "$(cfg_get id "$CFG_USER")" = "ch-127-0-0-1-11434" ] \
+  && ok "渠道 id 由地址推出：ch-127-0-0-1-11434（同地址重跑必然同一个）" \
+  || bad "渠道 id 不是地址推出来的那个：$(cfg_get id "$CFG_USER")"
+grep -qE '^[[:space:]]*#[[:space:]]*engine_base[[:space:]]*=' "$CFG_USER" \
+  && ok "节点级 engine_base 被注释保留（值还在，不会两处都给）" \
+  || bad "节点级 engine_base 没按「注释保留」处理：$(grep -n 'engine_base' "$CFG_USER" | tr '\n' ' ')"
+# 节点级 engine（老键的 kind）也要一起注释：base 已经挪进渠道段了，这行留着就成了
+# 「只有 kind 没有 base」的一路 —— 0.1.30 及更早的桩会拿它合成一路空 base 的幽灵渠道，
+# 每次启动先刷两句警告再把它丢掉；0.1.31 起桩不再合成，但装机配置也不该留这种行。
+grep -qE '^[[:space:]]*#[[:space:]]*engine[[:space:]]*=' "$CFG_USER" \
+  && ok "节点级 engine 也注释掉了（装机配置里没有孤零零的 kind 行）" \
+  || bad "节点级 engine 还活着：$(grep -nE '^[[:space:]]*engine[[:space:]]*=' "$CFG_USER" | tr '\n' ' ')"
+# 身份必须在段外：link_secret 的行号早于第一个真段头
+_L_SEC=$(LC_ALL=C awk '$0 ~ /^[[:space:]]*link_secret[[:space:]]*=/ {print NR; exit}' "$CFG_USER")
+_L_CH=$(LC_ALL=C awk '$0 ~ /^[[:space:]]*\[\[channels\]\][[:space:]]*$/ {print NR; exit}' "$CFG_USER")
+if [ -n "$_L_SEC" ] && [ -n "$_L_CH" ] && [ "$_L_SEC" -lt "$_L_CH" ]; then
+  ok "link_secret 在节点级那一段（第 ${_L_SEC} 行 < 渠道段 ${_L_CH} 行）"
+else
+  bad "link_secret 与渠道段的相对位置不对：secret=${_L_SEC:-无} channels=${_L_CH:-无}"
+fi
+
+t "同一地址再跑一次：不产生第二条渠道，id 不变，api_key 就地换"
+_SEC_KEEP=$(cfg_get link_secret "$CFG_USER")
+run_user --engine-base http://127.0.0.1:11434 --api-key KEY-TWO
+code_is 0
+[ "$(chan_count "$CFG_USER")" = "1" ] && ok "还是一条渠道（没重复追加）" \
+  || bad "重复渠道：现有 $(chan_count "$CFG_USER") 条 [[channels]] 段"
+[ "$(cfg_get id "$CFG_USER")" = "ch-127-0-0-1-11434" ] && ok "渠道 id 沿用（中心那条渠道不换代）" \
+  || bad "渠道 id 变了：$(cfg_get id "$CFG_USER")"
+has_in "$CFG_USER" 'api_key = "KEY-TWO"' "配置"
+hasnt_in "$CFG_USER" 'api_key = "KEY-ONE"' "配置（旧密钥就地替换，不留两条）"
+[ "$(cfg_get link_secret "$CFG_USER")" = "$_SEC_KEEP" ] && ok "换引擎参数不动 link_secret" \
+  || bad "换引擎参数把身份换了"
+
+t "换地址：另起一段，老那段留着（两段各自一条中心渠道）"
+run_user --engine-base https://api.deepseek.com/v1
+code_is 0
+[ "$(chan_count "$CFG_USER")" = "2" ] && ok "追加成两条渠道" || bad "条数应为 2，实际 $(chan_count "$CFG_USER")"
+has_in "$CFG_USER" 'id = "ch-api-deepseek-com"' "配置"
+
+t "两条渠道时只给 --api-key：拒绝，不猜给哪一路"
+_BEF=$(cat "$CFG_USER")
+run_user --api-key KEY-GUESS
+code_is 2
+has "不知道该给哪一路"
+[ "$(cat "$CFG_USER")" = "$_BEF" ] && ok "配置一字未改" || bad "拒绝时仍改了配置"
+hasnt_in "$CFG_USER" "KEY-GUESS" "配置"
+
+t "没有渠道段时只给 --api-key：写节点级（单路老写法）"
+home_reset
+run_user --api-key KEY-SOLO
+code_is 0
+[ "$(chan_count "$CFG_USER")" = "0" ] && ok "没凭空造出渠道段" || bad "不该造段，实际 $(chan_count "$CFG_USER")"
+grep -qE '^[[:space:]]*api_key[[:space:]]*=[[:space:]]*"KEY-SOLO"' "$CFG_USER" \
+  && ok "api_key 落在节点级" || bad "api_key 没落在节点级"
+
+# ---------------- --update：换版本不换身份 ----------------
+# 「删掉这台桩再上线」以前要四五条命令（找到旧 secret、删档案、重登记）。0.1.31 起
+# 一条：install.sh --update。它的全部含义 = 换二进制 + 重启，身份沿用；所以
+# 「本机没身份」时必须停手 —— 现场生成一枚新令牌等于另起一台节点。
+echo; echo "== --update：升级/重上线沿用 link_secret"
+t "先装 0.1.30，再 --update 到 0.1.31：身份不动、版本换了"
+home_reset
+fake_ver 0.1.30
+run_user --engine-base http://127.0.0.1:11434
+code_is 0
+_SEC_KEEP=$(cfg_get link_secret "$CFG_USER")
+[ -x "$BIN_USER" ] && ok "0.1.30 已装成用户级进程形态" || bad "第一次没装上"
+# 只换包内那份的版本号：已装的副本仍是 0.1.30，这才叫「升级」而不是「重装同一版」。
+fake_ver 0.1.31
+run_user_bare --update
+code_is 0
+has "版本替换"
+has "0.1.30"
+has "0.1.31"
+hasnt "缺 setup-key"
+[ "$(cfg_get link_secret "$CFG_USER")" = "$_SEC_KEEP" ] \
+  && ok "--update 后 link_secret 一字未改（中心还是那台节点）" || bad "--update 换了身份"
+# setup_key 只该有一份（第一次装写的），--update 没再补一行
+_n_sk=$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")
+[ "$_n_sk" = "1" ] && ok "setup_key 没被 --update 再补一行" || bad "setup_key 出现 ${_n_sk} 行"
+
+t "同一版本再 --update：说清是重装而不是升级"
+run_user_bare --update
+code_is 0
+has "版本相同"
+
+t "本机没有身份时 --update：拒绝，且零副作用"
+home_reset
+fake_ver 0.1.32
+run_user_bare --update
+code_is 1
+has "没有可用的 link_secret"
+hasnt "已现场生成 link_secret"
+absent "$BIN_USER" "用户级可执行文件"
+absent "$CFG_USER" "用户级配置文件"
+
+t "--update 与 --new-identity 同时给：拒绝（一个要留一个要换）"
+home_reset
+run_user --engine-base http://127.0.0.1:11434
+code_is 0
+run_user_bare --update --new-identity
+code_is 2
+has "互相矛盾"
+
+t "--update 带着 --setup-key 也不换身份（中心删过档案要靠旧 secret 接回去）"
+_SEC_KEEP=$(cfg_get link_secret "$CFG_USER")
+fake_ver 0.1.33
+run_user --update --setup-key sk-ANOTHERKEYVALUE0000000000000000
+code_is 0
+[ "$(cfg_get link_secret "$CFG_USER")" = "$_SEC_KEEP" ] && ok "带 setup-key 也不换 link_secret" \
+  || bad "带 setup-key 的 --update 把身份换了"
 
 # —— bash 3.2 兼容（macOS 自带的那只 bash）——
 # 0.1.5 的 macOS 首装死在「变量名紧跟全角括号」：3.2 把 >=0x80 的字节当成变量名的一部分，

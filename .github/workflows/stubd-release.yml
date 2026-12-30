@@ -283,9 +283,13 @@ jobs:
           set -e
           d="$(ls -d dist/*/)"
           ls -la "$d"
-          for t in "$d"stubd-*-macos-*.tar.gz; do
+          # 对外产物是自解压 .sh，dist 里没有 tar.gz 可直接 tar tzf —— 用外壳自己的 --unpack
+          # 解出来看（这一步顺带就验证了「外壳在这台 mac runner 上真能解包」，比 grep 字符串有用）。
+          for t in "$d"stubd-*-macos-*-install.sh; do
             echo "### $t"
-            tar tzf "$t" | sed -n '1,12p'
+            rm -rf /tmp/see-mac
+            bash "$t" --unpack /tmp/see-mac >/dev/null
+            ( cd /tmp/see-mac && find . -maxdepth 3 | sort | sed -n '1,16p' )
           done
           # arm64 由 ld 自动 ad-hoc 签，x86_64 是 build.sh 里补签的；两边都留个签名证据。
           for b in target/aarch64-apple-darwin/release/stubd target/x86_64-apple-darwin/release/stubd; do
@@ -428,20 +432,30 @@ jobs:
 
           （以前写 `amd64`，和 `arm64` 只差两个字母，下载时容易挑错。）
 
-          | 平台 | 包 | 说明 |
+          | 平台 | 安装包（自解压，就一个文件） | 说明 |
           |---|---|---|
-          | Linux x86_64 | `stubd-@VER@-linux-x86_64.tar.gz` | musl 全静态，无需匹配发行版 glibc |
-          | Linux arm64 | `stubd-@VER@-linux-arm64.tar.gz` | 同上（CentOS/Ubuntu/Debian/Alpine 都用它） |
-          | Windows x86_64 | `stubd-@VER@-windows-x86_64.zip` | 计划任务常驻，`install-service.ps1` |
-          | macOS arm64 | `stubd-@VER@-macos-arm64.tar.gz` | launchd；**ad-hoc 签名** |
-          | macOS x86_64 | `stubd-@VER@-macos-x86_64.tar.gz` | 同上 |
+          | Linux x86_64 | `stubd-@VER@-linux-x86_64-install.sh` | musl 全静态，无需匹配发行版 glibc |
+          | Linux arm64 | `stubd-@VER@-linux-arm64-install.sh` | 同上（CentOS/Ubuntu/Debian/Alpine 都用它） |
+          | Windows x86_64 | `stubd-@VER@-windows-x86_64-install.ps1` | 计划任务常驻 |
+          | macOS arm64 | `stubd-@VER@-macos-arm64-install.sh` | launchd；**ad-hoc 签名** |
+          | macOS x86_64 | `stubd-@VER@-macos-x86_64-install.sh` | 同上 |
 
-          Linux 安装：解包后 `sudo ./install.sh --system --secret <节点令牌> --account <中心用户名>`，
-          一条命令装好二进制 + 服务用户 + 配置(0640) + systemd 单元并 enable/start；
+          安装只有一句（`sk-…` 是中心 web 上「API 密钥」页里那条，装机时拿它换一次登记）：
+
+          ```bash
+          bash ./stubd-@VER@-linux-x86_64-install.sh --setup-key sk-xxxxxxxx
+          ```
+
+          Windows 用管理员 PowerShell：`./stubd-@VER@-windows-x86_64-install.ps1 --setup-key sk-xxxxxxxx`。
+          参数名两种写法都收（`--setup-key` 和 `-SetupKey` 等价），首页那条抄过去就能跑。
+          引擎不在默认的 127.0.0.1:11434 就追加 `--engine-base <地址> --api-key <密钥>`：
+          它写进配置的 `[[channels]]`，而 `link_secret` 始终留在节点级，不会落进渠道里。
+
+          升级 / 换机重新上线加 `--update`：沿用这台机器原有的 `link_secret`，只换二进制，
+          中心那条档案不用重建。不带任何参数运行只打印参数说明 —— 不会装、也不会生成令牌。
           卸载加 `--uninstall`（保留配置与本地账本）。
 
-          --center 可省：包里烘的出厂默认中心是 `wss://x.ei.ac.cn/satnet/tunnel`，自建中心才需要传。
-          节点令牌不是调模型用的那个 key，自己生成即可（中心首次见到自动建档）：`openssl rand -hex 16`。
+          `--center` 可省：包里烘的出厂默认中心是 `wss://x.ei.ac.cn/satnet/tunnel`，自建中心才需要传。
 
           桩不再直连中心：按**中心签名的卫星目录**去连卫星，卫星用**中心签名的名册**准入。
 

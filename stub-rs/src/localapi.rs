@@ -927,7 +927,12 @@ async fn handle_conn<S>(
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty() && v != "-");
     let idx = match want.as_deref() {
-        None => 0,
+        // 没写 channel：走名字叫 `default` 的那一路（顶层老键的续身）；没有 default 才退回
+        // 第一段。**不是「主渠道」**：渠道之间平等，只是老机器的流水一直在那条上。
+        None => locals
+            .iter()
+            .position(|l| l.label.as_deref() == Some("default"))
+            .unwrap_or(0),
         Some(w) => match locals.iter().position(|l| l.label.as_deref() == Some(w)) {
             Some(i) => i,
             None => {

@@ -130,9 +130,21 @@ if (out === true) {
 }
 // 安装命令之后的那一行是「看日志」（journalctl / launchctl print / Get-Content），不是安装动作，
 // 逐字跑会挂在 tail -f 上，所以 --run 到安装器那一行为止；--dump 里它还在，给 grep 用。
-const stop = lines.findIndex(
-  (l) => /install\.sh|install-service\.(ps1|cmd)/.test(l) && !/^\s*#/.test(l)
-)
+// 「这一行到底是不是在调用安装器」只能看**第一个 token**：0.1.31 起页面第一行就是
+// `curl -LO .../stubd-<ver>-linux-x86_64-install.sh`，整行正则匹配会把它当成安装器调用，
+// 于是 --run 只跑到 curl，真正的安装那一行根本没被执行（测试假绿）。
+const INVOKE = /(install\.sh|install\.ps1|install-service\.(ps1|cmd))$/
+function isInvoke(l) {
+  if (/^\s*#/.test(l)) return false
+  let s = l.trim()
+  s = s.replace(/^(sudo|bash|sh)\s+/, '')
+  s = s.replace(/^powershell(\.exe)?\b.*-File\s+/i, '')
+  s = s.split(/\s+/)[0]
+  // 去掉 Windows 的 `\.\` 前缀和 PowerShell 的 `&` 调用符，只留文件名
+  s = s.replace(/^[.\\]+/, '').replace(/^&\s*/, '')
+  return INVOKE.test(s)
+}
+const stop = lines.reduce((acc, l, i) => (isInvoke(l) ? i : acc), -1)
 if (stop < 0) {
   console.error(`no installer invocation line found for platform '${platform}'`)
   process.exit(2)
@@ -143,7 +155,7 @@ const shell = lines
     let s = l
       .replace(/<your center API key>/g, setupKey)
       .replace(/<engine key>/g, engineKey)
-    if (opts.engine && /install\.sh|install-service\.(ps1|cmd)/.test(s) && !/^\s*#/.test(s)) {
+    if (opts.engine && isInvoke(s)) {
       s = s + ' ' + engineFlags.join(' ')
     }
     return s

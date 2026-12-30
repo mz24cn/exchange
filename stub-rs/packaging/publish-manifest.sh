@@ -55,7 +55,10 @@ if [ "$PUBLISH_DIST" = "1" ]; then
   for f in "$ROOT/dist/$VERSION"/*; do
     base="$(basename "$f")"
     [ "$base" = "MANIFEST.json" ] && continue
-    case "$base" in *.tar.gz|*.deb|*.zip|SHA256SUMS.txt) ;; *) continue ;; esac
+    # 0.1.31 起对外产物是 stubd-<ver>-<平台>-install.sh / -install.ps1（自解压）。
+    # 后缀清单在这里、在 build.sh 的 SHA256SUMS 那段、在 verify.sh、在下面的镜像对账里各写了一遍 ——
+    # 改一处必须四处一起改，漏一处的表现都是「页面/清单里没有这个包，但目录里躺着」。
+    case "$base" in *-install.sh|*-install.ps1|*.deb|SHA256SUMS.txt) ;; *) continue ;; esac
     if [ -n "$PUBLISH_TARGETS" ]; then
       matched=0
       for t in $PUBLISH_TARGETS; do
@@ -86,7 +89,7 @@ for line in open(os.path.join(d, name), encoding="utf-8"):
         sums[m.group(2)] = m.group(1)
 bad = []
 for f in sorted(os.listdir(d)):
-    if not re.match(r"^stubd-.+\.(tar\.gz|zip|deb|rpm)$", f):
+    if not re.match(r"^stubd-.+(-install\.(sh|ps1)|\.(deb|rpm))$", f):
         continue
     if f not in sums:
         bad.append(f"{f}：校验和文件里没有这一条")

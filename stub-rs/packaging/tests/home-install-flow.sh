@@ -5,8 +5,8 @@
 #
 # 两条线：
 #   1) 逐字跑：命令从 new-api 的 stub.tsx 源码里取（home_install_commands.js），不在测试里重抄。
-#      造假包：真 install.sh + 假 stubd，按 build.sh 的布局打成 dist/stubd-V-linux-x86_64.tar.gz，
-#      再把页面里的 curl / tar xzf / cd / sudo ./install.sh 原样喂给 bash 执行，
+#      造假包：真 install.sh + 假 stubd，按 build.sh 的布局打成 tar.gz，再套上自解压外壳
+#      （dist/stubd-V-linux-x86_64-install.sh），然后把页面上的 curl / bash 原样喂给 bash 执行，
 #      看 /etc/stubd/config.toml 里到底剩下什么。这一组像真安装一样写 /etc 与 /usr/local/bin，
 #      退出时按「跑之前存不存在」恢复原状。
 #   2) 只静态核对：macOS 与 Windows 那两块在这台 Linux 上跑不了（没有 launchd、没有 pwsh），
@@ -91,9 +91,9 @@ trap cleanup EXIT HUP INT TERM
 DUMP_LINUX=$TMP/dump.linux.sh
 DUMP_MACOS=$TMP/dump.macos.sh
 DUMP_WINDOWS=$TMP/dump.ps1
-node "$JS" --dump "$DUMP_LINUX" --platform linux   || { echo "首页 linux 块取不出来" >&2; exit 1; }
-node "$JS" --dump "$DUMP_MACOS" --platform macos   || { echo "首页 macos 块取不出来" >&2; exit 1; }
-node "$JS" --dump "$DUMP_WINDOWS" --platform windows || { echo "首页 windows 块取不出来" >&2; exit 1; }
+node "$JS" --dump "$DUMP_LINUX" --platform linux --version "$VERSION" || { echo "首页 linux 块取不出来" >&2; exit 1; }
+node "$JS" --dump "$DUMP_MACOS" --platform macos --version "$VERSION" || { echo "首页 macos 块取不出来" >&2; exit 1; }
+node "$JS" --dump "$DUMP_WINDOWS" --platform windows --version "$VERSION" || { echo "首页 windows 块取不出来" >&2; exit 1; }
 RUN_BASE=$TMP/run.sh
 RUN_ENGINE=$TMP/run.engine.sh
 node "$JS" --run "$RUN_BASE"   --platform linux --version "$VERSION" --base "file://$DIST" --setup-key "$SETUP_KEY" || exit 1
@@ -142,6 +142,13 @@ printf 'stubd test\n  配置: %s\n  account: %s\n' "$CFG" "${acc:-（未设，�
 FAKESTUBD
 chmod 755 "$STAGE/$ROOTDIR/bin/stubd"
 ( cd "$STAGE" && tar czf "$DIST/$ROOTDIR.tar.gz" "$ROOTDIR" )
+# 再套上自解压外壳。页面上那一条命令跑的是外壳，不套壳测的就只是「解出来的 install.sh 能用」，
+# 而用户实际碰到的是外壳（验载荷 → 解包 → 把参数原样转交）：外壳把参数名写错照样装不上。
+bash "$ROOT/packaging/selfextract/make-selfextract.sh" \
+  --payload "$DIST/$ROOTDIR.tar.gz" --out "$DIST/$ROOTDIR-install.sh" \
+  --version "$VERSION" --target "linux-x86_64" --root "$ROOTDIR" >/dev/null \
+  || { echo "造不出自解压包" >&2; exit 1; }
+[ -s "$DIST/$ROOTDIR-install.sh" ] || { echo "自解压包没生成" >&2; exit 1; }
 cat >"$BIN/sudo" <<'SUDO'
 #!/bin/sh
 exec "$@"
@@ -159,21 +166,28 @@ run_page() {                      # $1 = 收集 out/err/rc 的目录；$2 = 要�
   local wd=$1 scr=$2
   mkdir -p "$wd"
   (
-    cd "$WORK" && rm -f "$ROOTDIR.tar.gz" && rm -rf "$ROOTDIR"
+    cd "$WORK" && rm -f "$ROOTDIR.tar.gz" "$ROOTDIR-install.sh" && rm -rf "$ROOTDIR"
     PATH="$BIN:$PATH" SYSTEMCTL_LOG="$wd/systemctl.log" bash "$scr"
   ) >"$wd/out" 2>"$wd/err"
   echo $? >"$wd/rc"
 }
+# 0.1.31 起 --engine-base / --api-key 落到 [[channels]] 段里。只看第一个 TOML 段之前的键会读到
+# 空，于是「页面写的引擎参数到底进没进 stubd 读的地方」这条判断假失败。
+# 取值顺序跟 stubd 一样：节点级优先，没有再看第一个 [[channels]] 段。
 get_cfg() {
   LC_ALL=C awk -v k="$1" '
     { l=$0; sub(/^[ \t\r]+/,"",l); sub(/[ \t\r]+$/,"",l) }
+    l ~ /^\[/ { section=1; inchan=(l ~ /^\[\[channels\]\]/) }
     l ~ /^#/ { next }
     l !~ "^" k "[ \t]*=" { next }
     { v=substr(l,index(l,"=")+1); sub(/^[ \t\r]+/,"",v)
       q=substr(v,1,1); sq=sprintf("%c",39)
-      if(q=="\""||q==sq){ p=index(substr(v,2),q); if(p>0) print substr(v,2,p-1) }
-      else print v
-      exit }' "$CFG" 2>/dev/null
+      if(q=="\""||q==sq){ p=index(substr(v,2),q); val=(p>0 ? substr(v,2,p-1) : "") }
+      else val=v
+      if (!section) { print val; exit }              # 节点级优先
+      if (inchan && !havelow) { low=val; havelow=1 } # 第一个 [[channels]] 段兜底
+    }
+    END { if (havelow) print low }' "$CFG" 2>/dev/null
 }
 # grep -c 没匹配时也打印 0 并以 1 退出，直接 `|| echo 0` 会输出两个 0，比较就永远不成立
 count_key() {
@@ -226,7 +240,9 @@ ck1 '既有 center_url 没被默认值盖掉' test "$(get_cfg center_url)" = "ws
 rm -rf /etc/stubd
 run_page "$d" "$RUN_ENGINE"
 ck1 '带引擎参数退出码 0' test "$(cat "$d/rc")" = 0
-ck1 'engine_base 落到 stubd 读的键' test "$(get_cfg engine_base)" = "http://127.0.0.1:8080"
+# 渠道段里的键叫 base（config.example.toml 的形状），engine_base 是节点级的老写法：
+# 页面传 --engine-base，落盘要落到 base 上，判据跟着写死的那个键名走才有意义。
+ck1 '引擎地址落到 stubd 读的键（渠道 base）' test "$(get_cfg base)" = "http://127.0.0.1:8080"
 ck1 'api_key 落到 stubd 读的键' test "$(get_cfg api_key)" = "$ENGINE_KEY"
 ck1 '只有一条 api_key' test "$(count_key api_key)" = 1
 ck1 '密钥没进服务命令行（unit 里不该出现）' notgrepF -- "$ENGINE_KEY" /etc/systemd/system/satnet-stubd.service
@@ -241,25 +257,42 @@ ck1 '重跑不带 --api-key：旧密钥还在' test "$(get_cfg api_key)" = "$ENG
 # ============ 5) 静态核对：三块命令与安装器口径一致 ============
 # 形态不用人在页面上选：0.1.21 起安装器自己挑（能装常驻服务就装，装不了退后台进程）。
 # 页面再写 --system，容器 / WSL 上照抄的人就又撞一次「没有跑着的 systemd」。
-ck1 'linux 块用 install.sh（不带 --system：形态由安装器自己选）' grepF "$DUMP_LINUX" "sudo ./install.sh --setup-key"
+# 0.1.31 起对外是一个自解压 .sh：页面上不该再有 tar xzf / cd 解出来的目录 / sudo ./install.sh。
+ck1 'linux 块一条命令跑自解压安装器（不带 --system：形态由安装器自己选）' grepF "$DUMP_LINUX" "bash ./stubd-"
+ck1 'linux 块不再让人自己解包' notgrepF -- 'tar xzf' "$DUMP_LINUX"
+ck1 'linux 块不再让人 cd 到解出来的目录' notgrepF -- "cd stubd-" "$DUMP_LINUX"
 ck1 'linux 块不再写 --system' notgrepF -- 'install.sh --system' "$DUMP_LINUX"
 ck1 'linux 块说了会自动退成后台进程' grepF "$DUMP_LINUX" 'falls back to a background process'
 ck1 'linux 块的 setup-key 占位符带引号（裸 < 会被 shell 当重定向）' grepF "$DUMP_LINUX" "--setup-key '<your center API key>'"
 ck1 'linux 块不再让人填账号名' notgrepF -- "--account" "$DUMP_LINUX"
 ck1 'linux 块写了引擎地址参数' grepF "$DUMP_LINUX" '--engine-base http://127.0.0.1:8080'
 ck1 'linux 块写了引擎密钥参数' grepF "$DUMP_LINUX" "--api-key '<engine key>'"
-ck1 'macos 块同样一条 install.sh（带 setup-key，不带 --system）' grepF "$DUMP_MACOS" "sudo ./install.sh --setup-key '<your center API key>'"
+ck1 'macos 块同样一条自解压安装器（带 setup-key，不带 --system）' grepF "$DUMP_MACOS" "bash ./stubd-"
+ck1 'macos 块也不再让人自己解包' notgrepF -- 'tar xzf' "$DUMP_MACOS"
 ck1 'macos 块也不写 --system' notgrepF -- 'install.sh --system' "$DUMP_MACOS"
 ck1 'macos 块也写了引擎参数' grepF "$DUMP_MACOS" "--api-key '<engine key>'"
-ck1 'windows 块写了 -EngineBase' grepF "$DUMP_WINDOWS" '-EngineBase http://127.0.0.1:8080'
-ck1 'windows 块写了 -ApiKey' grepF "$DUMP_WINDOWS" "-ApiKey '<engine key>'"
-ck1 'windows 块只让填 setup-key' grepF "$DUMP_WINDOWS" "-SetupKey '<your center API key>'"
+# Windows 的开关名跟 Linux 页对齐（--setup-key / --engine-base / --api-key），老的 -SetupKey
+# 拼法在包装器里仍然收，但页面上不该再出现两套名字——复制粘贴时最容易挑错那一套。
+ck1 'windows 块写了 --engine-base' grepF "$DUMP_WINDOWS" '--engine-base http://127.0.0.1:8080'
+ck1 'windows 块写了 --api-key' grepF "$DUMP_WINDOWS" "--api-key '<engine key>'"
+ck1 'windows 块只让填 setup-key' grepF "$DUMP_WINDOWS" "--setup-key '<your center API key>'"
+ck1 'windows 块是一条自解压 .ps1' grepF "$DUMP_WINDOWS" "-install.ps1 --setup-key"
+ck1 'windows 块不再教 Expand-Archive' notgrepF -- 'Expand-Archive' "$DUMP_WINDOWS"
 ck1 'windows 块不再让人填账号名' notgrepF -- "-Account" "$DUMP_WINDOWS"
 # 页面写的参数名必须在安装器里真存在（改名 = 首页命令装不上）
 ck1 'install.sh 认 --engine-base' grepF "$SRC_INSTALL" '--engine-base)'
 ck1 'install.sh 认 --api-key' grepF "$SRC_INSTALL" '--api-key)'
 ck1 'install.sh 认 --setup-key' grepF "$SRC_INSTALL" '--setup-key)'
 ck1 'install.sh 认 --no-start（只落文件、不起服务也不起进程）' grepF "$SRC_INSTALL" '--no-start)'
+ck1 'install.sh 认 --update（升级/重新上线一条命令，link_secret 不动）' grepF "$SRC_INSTALL" '--update)'
+# 自解压外壳自己也要认页面会传的那几个开关，并且裸调用只打印用法
+SE_WRAP=$ROOT/packaging/selfextract/unix-wrapper.sh
+SE_WIN=$ROOT/packaging/selfextract/win-wrapper.ps1
+ck1 '自解压外壳把参数原样转交里面的 install.sh' grepF "$SE_WRAP" '"$@"'
+ck1 '自解压外壳有 usage（裸调用只打印用法）' grepF "$SE_WRAP" 'usage()'
+ck1 '自解压外壳认 --verify-only / --unpack' grepF "$SE_WRAP" '--verify-only'
+ck1 'Windows 自解压外壳收 GNU 开关名' grepF "$SE_WIN" '"--setup-key"'
+ck1 'Windows 自解压外壳把 --update 翻成 -Update' grepF "$SE_WIN" '"--update"'
 ck1 'install.sh 把 setup-key 写成 stubd 认的 setup_key' grepF "$SRC_INSTALL" 'set_toml setup_key'
 ck1 'ps1 有 -SetupKey 参数' grepF "$PS1_SRC" '[string]$SetupKey'
 ck1 'ps1 把 setup-key 写成 stubd 认的 setup_key' grepF "$PS1_SRC" 'Set-TomlValue "setup_key"'
@@ -278,10 +311,12 @@ ck1 '默认命令不带 --center（自建房才自己加）' notgrepF -- '--cent
 # 首页的下载文件名前缀必须和 build.sh 产出一致，否则 curl 404
 grepE() { grep -qE -- "$2" "$1"; }
 # 包名由 build.sh 的 stubd-$VERSION-$target 决定；首页拼错就是 curl 404。
-ck1 'linux 包名跟着版本走且 target 是 linux-x86_64' grepE "$DUMP_LINUX" "stubd-[0-9][^ ]*-linux-x86_64\.tar\.gz"
-ck1 'macos 包名跟着版本走且 target 是 macos-arm64' grepE "$DUMP_MACOS" "stubd-[0-9][^ ]*-macos-arm64\.tar\.gz"
-ck1 'windows 包名跟着版本走且 target 是 windows-x86_64' grepE "$DUMP_WINDOWS" "stubd-[0-9][^ ]*-windows-x86_64\.zip"
-ck1 '解压后那层目录名和包里的一致（页面 cd 的那一层）' test -x "$WORK/$ROOTDIR/install.sh"
+ck1 'linux 产物名跟着版本走且 target 是 linux-x86_64' grepE "$DUMP_LINUX" "stubd-[0-9][^ ]*-linux-x86_64-install\.sh"
+ck1 'macos 产物名跟着版本走且 target 是 macos-arm64' grepE "$DUMP_MACOS" "stubd-[0-9][^ ]*-macos-arm64-install\.sh"
+ck1 'windows 产物名跟着版本走且 target 是 windows-x86_64' grepE "$DUMP_WINDOWS" "stubd-[0-9][^ ]*-windows-x86_64-install\.ps1"
+# 外壳解出来的那层目录名要跟 build.sh 打进去的一致（外壳靠它定位里面的 install.sh）
+ck1 '外壳 --unpack 出来的根里有 install.sh' bash "$DIST/$ROOTDIR-install.sh" --unpack "$TMP/unpack"
+ck1 '外壳 --unpack 出来的根里有可执行 install.sh' test -x "$TMP/unpack/install.sh"
 
 # 这两条只能静态核对，写清楚，别假装跑过。
 sk 'macOS 实机（launchctl bootstrap / kickstart / Gatekeeper 拦截）：这台 Linux 上没有 launchd'

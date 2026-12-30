@@ -204,6 +204,10 @@ if ($Account) { Set-TomlValue "account" $Account }      # 显式给了才写：�
 if ($SetupKey) { Set-TomlValue "setup_key" $SetupKey }  # 登记凭据，桩首次启动登记成功后会被桩删掉（用后即焚）
 Set-TomlValue "link_secret" $Secret
 if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
+# Windows 这边 0.1.31 仍然写节点级老键（一路引擎的单一形状），不写 [[channels]]：
+# 这台机器上没有 pwsh，改 PS 的 TOML 写入只能靠肉眼验，而「装不上 / 装错形状」正是首页命令
+# 最贵的失败方式。桩读老键，行为不变（0.1.31 起只有 kind 没有 base 时不再合成幽灵渠道）。
+# 要多路就在 config.toml 里照着 config.example.toml 手写 [[channels]]。
 if ($EngineBase) { Set-TomlValue "engine_base" $EngineBase }
 if ($ApiKey) { Set-TomlValue "api_key" $ApiKey }        # 只用于「桩 → 引擎」这一跳
 if ($Name) { Set-TomlValue "name" $Name }

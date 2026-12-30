@@ -63,9 +63,13 @@ for line in open(os.path.join(pkg_dir, sums_name), encoding="utf-8"):
     got = h.hexdigest()
     if got != want:
         errs.append(f"{fname}: SHA 不一致（SUMS={want[:12]}… 实算={got[:12]}…）"); continue
-    tm = re.fullmatch(r'stubd-(.+?)-(linux|macos|windows)-(arm64|x86_64)\.(tar\.gz|zip)', fname)
+    # 两种命名都收：自解压（-install.sh / -install.ps1）和历史 tar.gz/zip/deb/rpm。
+    tm = re.fullmatch(
+        r'stubd-(.+?)-(linux|macos|windows)-(arm64|x86_64)'
+        r'(?:-install\.(?:sh|ps1)|\.(?:tar\.gz|zip|deb|rpm))', fname)
     if not tm:
-        errs.append(f"{fname}: 文件名认不出平台（应该是 stubd-<ver>-<os>-<arch>.tar.gz|.zip）"); continue
+        errs.append(f"{fname}: 文件名认不出平台（应该是 stubd-<ver>-<os>-<arch>-install.sh"
+                    f" / -install.ps1，或历史的 .tar.gz/.zip）"); continue
     artifacts.append({"target": f"{tm.group(2)}-{tm.group(3)}", "file": fname, "sha256": got,
                       "bytes": os.path.getsize(path)})
 
