@@ -61,5 +61,5 @@ grep -q 'PkgFmt = "@FMT@"' "$SE_DIR/win-wrapper.ps1" && ok "win 外壳声明载�
   || bad "win 外壳没有 PkgFmt"
 
 echo
-echo "通过 $PASS，失败 $FAIL，跳过 $SKIP"
+echo "通过 ${PASS}，失败 ${FAIL}，跳过 ${SKIP}"
 [ "$FAIL" = 0 ]

@@ -317,7 +317,7 @@ for f in stubd-*; do
         # 就死在这，见 §29），所以这一层必须扫「包里的这份脚本」，不是仓库里的。
         # 用 bash 显式调：这个仓库 core.fileMode=false，新加的脚本 chmod +x 不进 index，
         # 干净检出后直接执行会 Permission denied —— 0.1.6 第一次 CI 就是这么红的。
-        pkgver=$(printf '%s' "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
+        pkgver=$(basename "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
         if bash "$HERE/bash32-lint.sh" "$s"; then
           ok "$f install.sh 兼容 macOS 自带的 bash 3.2"
         elif [ "$pkgver" = "$NEWEST_VER" ]; then
@@ -376,7 +376,7 @@ PY
       # 当字符串定界符 —— 于是一路吞掉后面的 ) } <。0.1.6 的用户首装就是这副死法（§31）。
       # 和 macOS 的 bash 3.2 那条一样：扫「包里的这一份」，本机 PowerShell 不存在也没关系，
       # 门禁自己模拟那次误读（packaging/ps1-lint.sh）。历史镜像包只 note 不 bad。
-      pkgver=$(printf '%s' "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
+      pkgver=$(basename "$f" | sed -n 's/^stubd-\([^-]*\)-.*/\1/p')
       wtmp=$(mktemp -d)
       # zip 必须是**平的**（根层直接是 bin/ etc/ share/ *.ps1 *.cmd）：Windows 资源管理器
       # 「全部提取」会按 zip 名先建一层目录，包内再自带一层就是用户实测的那个
