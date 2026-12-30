@@ -17,6 +17,11 @@
 - 频道名称与 logo 可用环境变量覆盖：`CHANNEL_INF3_NAME`、`CHANNEL_INF3_NAME_EN`、
   `CHANNEL_INF3_LOGO`、`CHANNEL_AGENTSVC_NAME`、`CHANNEL_AGENTSVC_NAME_EN`、`CHANNEL_AGENTSVC_LOGO`。
   增删频道改 `server.mjs` 顶部的 `CHANNELS` 数组即可。
+- 顶栏另有两条外链，排在颜色（主题）切换按钮之前，新窗口打开：
+  「无问西东 - 算力置换，昼夜相援」→ `https://x.ei.ac.cn/`，
+  「玲珑AgentService - 一处推理，处处执行」→ `https://github.com/mz24cn/agents`。
+  用 `BRAND_LINKS` / `BRAND_LINKS_EN` 覆盖，格式 `名称 - 副标语|URL;名称 - 副标语|URL`
+  （「 - 副标语」可省；URL 非 http(s) 的条目直接丢弃）。窄屏（≤760px）只留名称。
 
 ## 功能
 
@@ -79,6 +84,9 @@ MAX_IMAGES_PER_MESSAGE=6
 CHANNEL_AGENTSVC_NAME=玲珑
 CHANNEL_AGENTSVC_NAME_EN=Linglong
 CHANNEL_AGENTSVC_LOGO=💎
+# 顶栏外链（不写就用内置的无问西东 / 玲珑AgentService 两条）
+# BRAND_LINKS=无问西东 - 算力置换，昼夜相援|https://x.ei.ac.cn/;玲珑AgentService - 一处推理，处处执行|https://github.com/mz24cn/agents
+# BRAND_LINKS_EN=Wuwenxidong - swap compute, day aids night|https://x.ei.ac.cn/;Linglong AgentService - infer once, run anywhere|https://github.com/mz24cn/agents
 ```
 
 会话保存在进程内存中，重启后需要重新登录。

@@ -87,6 +87,65 @@ function boardNav(activeChannelId, lang) {
   return `<div class="boards" role="navigation" aria-label="${attr('boards')}">${CHANNELS.map((channel) => channelLink(channel.id, active, lang)).join('')}</div>`;
 }
 
+/* --------------------------------------------------------------------------
+ * 顶栏外链：排在颜色切换按钮之前的两条链接（站名 + 副标语）。
+ * BRAND_LINKS / BRAND_LINKS_EN 用 `名称 - 副标语|URL;名称 - 副标语|URL` 覆盖，
+ * 「 - 副标语」可以省掉（整段当站名）；URL 必须是 http(s)。
+ * ------------------------------------------------------------------------ */
+const DEFAULT_BRAND_LINKS = [
+  {
+    label: '无问西东 - 算力置换，昼夜相援',
+    labelEn: 'Wuwenxidong - swap compute, day aids night',
+    url: 'https://x.ei.ac.cn/',
+  },
+  {
+    label: '玲珑AgentService - 一处推理，处处执行',
+    labelEn: 'Linglong AgentService - infer once, run anywhere',
+    url: 'https://github.com/mz24cn/agents',
+  },
+];
+
+function parseBrandLinks(raw) {
+  const links = [];
+  for (const piece of String(raw || '').split(';')) {
+    const item = piece.trim();
+    const at = item.lastIndexOf('|');
+    if (at <= 0) continue;
+    const label = item.slice(0, at).trim();
+    const url = item.slice(at + 1).trim();
+    if (!label || !/^https?:\/\//i.test(url)) continue;
+    links.push({ label, url });
+  }
+  return links;
+}
+
+const BRAND_LINKS = process.env.BRAND_LINKS
+  ? parseBrandLinks(process.env.BRAND_LINKS)
+  : DEFAULT_BRAND_LINKS;
+const BRAND_LINKS_EN = parseBrandLinks(process.env.BRAND_LINKS_EN);
+
+function brandLinksFor(lang) {
+  if (lang === 'en' && BRAND_LINKS_EN.length) return BRAND_LINKS_EN;
+  return BRAND_LINKS;
+}
+
+function brandLinkLabel(link, lang) {
+  if (lang === 'en' && !BRAND_LINKS_EN.length && link.labelEn) return link.labelEn;
+  return link.label;
+}
+
+function brandLinksHtml(lang) {
+  const items = brandLinksFor(lang).map((link) => {
+    const label = brandLinkLabel(link, lang);
+    const at = label.indexOf(' - ');
+    const name = at > 0 ? label.slice(0, at) : label;
+    const tag = at > 0 ? label.slice(at + 3) : '';
+    return `<a class="ext" href="${attr(link.url)}" target="_blank" rel="noopener noreferrer" title="${attr(label)}">`
+      + `<span class="ext-name">${esc(name)}</span>${tag ? `<span class="ext-tag">${esc(tag)}</span>` : ''}</a>`;
+  });
+  return `<nav class="ext-links" aria-label="${attr(t(lang, 'ext_links'))}">${items.join('')}</nav>`;
+}
+
 const CONTACT_FIELDS = [
   { name: 'email', input: 'contact_email', max: 160, re: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
   { name: 'phone', input: 'contact_phone', max: 40, re: /^[+]?[0-9()\- ]{5,40}$/ },
@@ -741,6 +800,7 @@ async function purgeMessageUploads(message) {
 const I18N = {
   zh: {
     board_subtitle: '留言板',
+    ext_links: '相关链接',
     admin: '管理员',
     admin_title: '管理',
     admin_login: '管理员登录',
@@ -827,6 +887,7 @@ const I18N = {
   },
   en: {
     board_subtitle: 'Message Board',
+    ext_links: 'Related links',
     admin: 'Admin',
     admin_title: 'Admin',
     admin_login: 'Admin sign in',
@@ -1033,6 +1094,12 @@ h3 { margin:0; font-size:.98rem; font-weight:720; }
 .board-logo { font-size:1rem; line-height:1; }
 .board-name { white-space:nowrap; }
 .controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.ext-links { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.ext { display:inline-flex; align-items:baseline; padding:5px 10px; border:1px solid var(--line); border-radius:999px; background:var(--surface2); color:var(--text); font-size:.8rem; font-weight:700; white-space:nowrap; }
+.ext:hover { border-color:var(--accent); color:var(--accent); text-decoration:none; }
+.ext-tag { font-size:.74rem; font-weight:600; color:var(--muted); }
+.ext-tag::before { content:" · "; color:var(--line2); }
+.ext:hover .ext-tag { color:var(--accent); }
 .segment { display:inline-flex; border:1px solid var(--line); background:var(--pill); border-radius:999px; overflow:hidden; }
 .segment button { min-width:36px; border:0; background:transparent; color:var(--muted); font:inherit; font-size:12px; padding:5px 8px; cursor:pointer; }
 .segment button.active { background:var(--accent); color:var(--surface); font-weight:700; }
@@ -1079,7 +1146,7 @@ form { margin:0; }
 .contact-group .label-line { color:var(--muted); font-size:.78rem; font-weight:700; }
 .trace { color:var(--muted); font-size:.78rem; line-height:1.45; overflow-wrap:anywhere; }
 .trace code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.76rem; }
-@media (max-width:760px) { .row2 { grid-template-columns:1fr; } .contact-grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr); } }
+@media (max-width:760px) { .row2 { grid-template-columns:1fr; } .contact-grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr); } .ext-tag { display:none; } }
 label { display:block; color:var(--muted); font-size:.78rem; font-weight:700; margin-bottom:3px; }
 input[type="text"], input[type="password"], textarea, select { width:100%; min-width:0; min-height:31px; padding:7px 9px; border:1px solid var(--input-line); border-radius:6px; background:var(--input-bg); color:var(--text); font:inherit; font-size:.95rem; }
 textarea { min-height:122px; resize:vertical; }
@@ -1392,6 +1459,7 @@ ${CLIENT_JS}
 
 function pageControls(lang) {
   return `
+${brandLinksHtml(lang)}
 <div class="segment" role="group" aria-label="${attr(t(lang, 'theme'))}">
   <button type="button" data-theme="auto">${esc(t(lang, 'theme_auto'))}</button>
   <button type="button" data-theme="light">${esc(t(lang, 'theme_light'))}</button>
