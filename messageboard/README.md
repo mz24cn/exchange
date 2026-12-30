@@ -92,6 +92,17 @@ CHANNEL_AGENTSVC_LOGO=💎
 
 `disc.ei.ac.cn` 已改给 Discourse-RS（`127.0.0.1:8080`），留言板入口是 `https://b.ei.ac.cn/`。
 
+无问西东首页顶栏也挂着这条「留言板」。它的地址不是写死在前端，而是中心 `/api/status` 下发的
+`message_board_url`（设置项 `MessageBoardUrl`）：
+
+```bash
+curl -X PUT https://x.ei.ac.cn/api/option/ -H "Authorization: <access_token>" -H "New-Api-User: <uid>" \
+  -H 'Content-Type: application/json' -d '{"key":"MessageBoardUrl","value":"https://b.ei.ac.cn/"}'
+```
+
+置空即顶栏不显示这一条；填成中文词或相对地址会被中心挡下。详见 new-api
+`docs/07-satnet-center-deploy.md` §33。
+
 ## 常用命令
 
 ```bash
