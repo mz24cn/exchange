@@ -21,6 +21,7 @@ $ErrorActionPreference = "Stop"
 $PkgName = "@PKG@"
 $PkgVer = "@VER@"
 $PkgTarget = "@TARGET@"
+$PkgFmt = "@FMT@"      # 这个外壳只会解 zip（tar.gz 走 unix-wrapper.sh）
 $PkgBytes = "@BYTES@"
 $PkgSha = "@SHA@"
 $PkgRoot = "@ROOT@"
@@ -159,6 +160,13 @@ try {
         throw "载荷 SHA-256 不符`n      期望 $PkgSha`n      实际 $gotSha"
     }
     Write-Host "      载荷 $actualBytes 字节  SHA-256 一致"
+
+    # 外壳与载荷的格式必须对上：这个 .ps1 只会 Expand-Archive，喂它 tar.gz 得到的是
+    # 一句看不懂的解压异常，用户会以为是包坏了。make-selfextract 那边有同名闸门，
+    # 这里是第二道 —— 手工拼出来的外壳也拦得住。
+    if ($PkgFmt -ne "zip") {
+        throw "载荷格式是 $PkgFmt，但这个 .ps1 外壳只会解 zip 载荷 —— 外壳与载荷配错了，不装"
+    }
 
     if ($verifyOnly) {
         Write-Host "==> 载荷校验通过（--verify-only，没有安装任何东西）"
