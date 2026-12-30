@@ -50,6 +50,9 @@ OUT="$ROOT/dist/$VERSION"
 # 0.1.18，dist/VERSION 还停在 0.1.16，publish-manifest-from-github.sh 于是去 GitHub 找
 # v0.1.16 的校验和（404），或者更糟——把上一版验过体检当这一版发出去。这里每次覆盖，
 # 记号就永远跟着真正构建的那一版走。
+# dist/ 也得先有：CI 的干净工作区里没有 dist/，重定向会直接报
+# 「dist/VERSION: No such file or directory」（这一行跑在 mkdir $OUT 之前）。
+mkdir -p "$ROOT/dist"
 printf '%s\n' "$VERSION" > "$ROOT/dist/VERSION"
 
 # 暂存树放真实文件系统：仓库所在挂载点常忽略 chmod（目录一律 777），
@@ -333,7 +336,6 @@ EOF
     esac
   done
   artifacts="$new_arts"
-  rmdir "$OUT/payload" 2>/dev/null || true
 
   echo "  $name: OK（${rt}）"
   for a in $artifacts; do
@@ -341,6 +343,11 @@ EOF
 "
   done
 done <<< "$TARGETS"
+# payload/ 收掉必须在**所有目标跑完**之后：这条原来写在循环里，第一个平台（x86_64）
+# 包完就把目录 rmdir 了，下一个平台（arm64）的 tar czf 找不到目录，报的是
+# 「payload/stubd-<ver>-linux-arm64.tar.gz: Cannot open」—— 看着像载荷丢了，其实是目录先没了。
+# CI 上只有交叉平台会走到这条（本机 arm64 链不动 ring，压根没跑到这一步）。
+rmdir "$OUT/payload" 2>/dev/null || true
 
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
 # 对外的只有 -install.sh / -install.ps1（以及可选 .deb）。payload/ 里的中间产物
