@@ -45,6 +45,20 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 # 绝不写一份点了才 404 的清单。
 ```
 
+**换包格式的那一次不能只换清单**（0.1.31 就是这种：`.tar.gz`/`.zip` → 自解压 `.sh`/`.ps1`）。
+首页那段安装说明是前端按清单里的**文件名**拼出来的，那段渲染编译在中心镜像里；清单先换到自解压版、
+镜像里还是旧前端，页面就会给用户拼一条 `tar xzf stubd-0.1.31-*.tar.gz` —— 这个名字已经不发出去了，
+点了 404。所以顺序是：**先出带新说明的中心镜像，再换清单**。往后只是版本号变（包格式不变）才真的
+「换清单不换中心」。判断规则在中心 `docs/07-satnet-center-deploy.md` §1.2。
+
+从这台机器直连 `github.com` 拉 release 资产会在 15s 左右超时（API 元数据倒是通）。两种走法：
+
+```sh
+https_proxy=http://172.28.99.99:9999 ./packaging/publish-manifest-from-github.sh
+# 或者先把 release 资产落到本地目录，再用离线入口跑同一个脚本（哈希照旧逐条重算）：
+STUB_GH_OFFLINE_DIR=/tmp/ghrel ./packaging/publish-manifest-from-github.sh
+```
+
 ### 发布这一步的四个卡点（0.1.1 这天全踩了一遍）
 
 1. **push 到 main 只出 artifact，不出 release**。要 release 必须打 tag：
@@ -100,7 +114,7 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 首页的安装命令就是用它拼的；**清单缺失时首页也回落到同一个地址**，不会给出
 `<wss://your-center/satnet/tunnel>` 这种贴上去必然失败的占位符（自建中心仍自己传
 `--center`）。中心跑起来后有一条只读校验：`bash packaging/tests/manifest-serve.sh`
-（`STUB_CENTER_URL` 默认 `http://127.0.0.1:3002`）——清单 200 + 有效 JSON + 五个平台、
+（`STUB_SITE_URL` 默认 `http://127.0.0.1:3002`）——清单 200 + 有效 JSON + 五个平台、
 清单里每个包的 URL 与 `/satnet-stub-dist/` 镜像都拿到 2xx、页面上的命令带的是出厂中心地址。
 
 中心二进制自己带包（`STUB_PUBLISH_DIST=1 ./packaging/publish-manifest.sh`）保留为**镜像**

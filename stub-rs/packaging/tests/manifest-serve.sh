@@ -6,7 +6,12 @@
 TMPD=$(mktemp -d -t manifest-serve.XXXXXX)
 export TMPD
 trap 'rm -rf "$TMPD"' EXIT
-BASE="${STUB_CENTER_URL:-http://127.0.0.1:3002}"
+# 站点基址（清单和镜像都在这个 host 上）。别复用 STUB_CENTER_URL：那个名字在
+# build.rs / publish-manifest*.sh 里是**烘进桩二进制/写进清单的 wss:// 中心地址**，
+# 在这里却是 https 站点根 —— 同名两义，export 一次就会让 manifest-offline 抱怨
+# 「default_center_url 不像 ws(s)」，更糟的是 build.rs 认这个变量，将来 cargo 重建时
+# 会把一条 https 站点地址烘成默认中心。
+BASE="${STUB_SITE_URL:-http://127.0.0.1:3002}"
 WEB="${STUB_WEB_DIR:-$(cd "$(dirname "$0")/../../../new-api/web" && pwd)}"
 fails="$TMPD/fails"
 : > "$fails"
@@ -122,14 +127,16 @@ fi
 #   2) 前端产物里不再自己写死中心地址 —— 两处各写一遍迟早对不上。
 # （以前这里查的是「首页那个 chunk 带 wss://x.ei.ac.cn/satnet/tunnel」，那是命令块里
 #   每次都拼 --center 的副产品；命令块简化后那条断言就不再是需求了。）
-rm -rf "$TMPD/pkgx"; mkdir -p "$TMPD/pkgx"
+rm -rf "$TMPD/pkgx"
 # 自解压 .sh 不是 tar，`tar xzf` 打不开它（报的不是「没烘中心地址」而是「不像 gzip」，
 # 容易把人带偏）；外壳自己有 --unpack，就用它，顺带真的验了一次外壳能解包。
+# 注意别提前 mkdir：外壳对**已存在**的目标目录是直接拒的（防止把包混进用户已有目录），
+# 测试先把目录建出来就会吃到「目标目录已存在」，看着像发布坏了、其实是测试自己指的。
 case "$first" in
   *-install.sh) bash "$TMPD/pkg" --unpack "$TMPD/pkgx" >/dev/null 2>&1 \
                   || { echo "  （自解压外壳 --unpack 失败：${first}）" >&2; } ;;
-  *.zip) unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;;
-  *) tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;;
+  *.zip) mkdir -p "$TMPD/pkgx"; unzip -qq -o "$TMPD/pkg" -d "$TMPD/pkgx" ;;
+  *) mkdir -p "$TMPD/pkgx"; tar xzf "$TMPD/pkg" -C "$TMPD/pkgx" ;;
 esac
 if grep -arl 'x\.ei\.ac\.cn/satnet/tunnel' "$TMPD/pkgx" >/dev/null 2>&1; then
   say_ok "下载的包里烘着出厂中心地址（${first}），首页可以不带 --center"
