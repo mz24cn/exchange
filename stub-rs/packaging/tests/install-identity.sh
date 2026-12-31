@@ -106,7 +106,7 @@ done
 # 安装器把键补进渠道段这类缺陷就永远测不出来（2026-12-30 真实翻车正是这一条）。
 sec=$(LC_ALL=C awk '
   { line = $0; sub(/^[ \t\r]+/, "", line) }
-  !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
+  !sec && line ~ /^#?[[:space:]]*\[/ { sec = 1 }
   line ~ "^#" { next }
   !sec && match(line, "^link_secret[[:space:]]*=[[:space:]]*\"") {
     t = substr(line, RSTART + RLENGTH); q = index(t, "\"")
@@ -115,8 +115,8 @@ sec=$(LC_ALL=C awk '
 ' "$cfg")
 inchan=$(LC_ALL=C awk '
   { line = $0; sub(/^[ \t\r]+/, "", line) }
-  line ~ "^#?[[:space:]]*\[\[" { inch = 1 }
-  line ~ "^#?[[:space:]]*\[" { insec = 1 }
+  line ~ /^#?[[:space:]]*\[\[/ { inch = 1 }
+  line ~ /^#?[[:space:]]*\[/ { insec = 1 }
   inch && line ~ "^(link_secret|setup_key)[[:space:]]*=" { n++ }
   END { print n + 0 }
 ' "$cfg")

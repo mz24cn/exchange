@@ -431,7 +431,13 @@ if is_placeholder_secret "$CFG_SECRET"; then CFG_SECRET=""; fi
 COMMENTED_SECRET=$(LC_ALL=C awk -v sq="'" '
     { line = $0; sub(/^[ \t\r]+/, "", line) }
     # 只看节点级那一段：段头（含注释里的）之后的 #link_secret 是某条渠道自己的注释。
-    !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
+    # 这条写成**正则字面量**是有原因的：先前写的是字符串 "^#?[[:space:]]*\["，那个 \[
+    # 在 awk 字符串里是未定义转义 —— gawk 警告一声当成 [ ，于是动态正则里剩下一个**没闭合的
+    # 字符类**：gawk 直接 fatal、busybox awk 报 bad regex，只有 mawk 宽容放过。
+    # 2026-12-31 gpu-dev（Ubuntu，awk = gawk 5.2.1）实测：装到改配置那步整个中断，
+    # 报的是「[err] 读 ~/.config/stubd/config.toml 失败（权限 / 磁盘）」，其实是 awk 死了。
+    # 这里不插值变量，写正则字面量零代价。packaging/tests/awk-flavour.sh 三种 awk 各跑一遍。
+    !sec && line ~ /^#?[[:space:]]*\[/ { sec = 1 }
     sec { next }
     line ~ "^#[[:space:]]*link_secret[[:space:]]*=" {
       v = line; sub(/^#[[:space:]]*link_secret[[:space:]]*=[[:space:]]*/, "", v)
@@ -742,7 +748,13 @@ set_toml() {
   key_lines=$(LC_ALL=C awk -v key="$st_key" '
     { line = $0; sub(/^[ \t\r]+/, "", line) }
     # 第一个段头（包括注释里的）标志着节点级那一段结束：之后的同名键不是这一个。
-    !sec && line ~ "^#?[[:space:]]*\[" { sec = 1 }
+    # 这条写成**正则字面量**是有原因的：先前写的是字符串 "^#?[[:space:]]*\["，那个 \[
+    # 在 awk 字符串里是未定义转义 —— gawk 警告一声当成 [ ，于是动态正则里剩下一个**没闭合的
+    # 字符类**：gawk 直接 fatal、busybox awk 报 bad regex，只有 mawk 宽容放过。
+    # 2026-12-31 gpu-dev（Ubuntu，awk = gawk 5.2.1）实测：装到改配置那步整个中断，
+    # 报的是「[err] 读 ~/.config/stubd/config.toml 失败（权限 / 磁盘）」，其实是 awk 死了。
+    # 这里不插值变量，写正则字面量零代价。packaging/tests/awk-flavour.sh 三种 awk 各跑一遍。
+    !sec && line ~ /^#?[[:space:]]*\[/ { sec = 1 }
     line ~ "^#" { next }
     !sec && line ~ ("^" key "[[:space:]]*=") { n++ }
     END { print n + 0 }

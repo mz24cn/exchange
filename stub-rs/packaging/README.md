@@ -197,6 +197,13 @@ bash ./stubd-<ver>-linux-x86_64-install.sh --uninstall   # 停服/停后台进�
 - 只给当前用户装、又不想起进程：`./install.sh --no-start --setup-key <sk-…>` →
   `~/.local/bin/stubd` + `~/.config/stubd/config.toml`（0600）。root + 有 systemd 的机器上
   不带参数会装成系统级服务，想留在用户级就显式加 `--run` 或 `--no-start`。
+- `install.sh` 里的 awk 一律用**正则字面量**，别用双引号字符串拼带反斜杠的动态正则：脚本叫的是
+  `awk`，而这个 `awk` 是谁看发行版（Ubuntu 默认 mawk、装了 gawk 的机器是 gawk、Alpine/容器是
+  busybox awk），三派对字符串里 `"\["` 这种未定义转义不一样——gawk 警告后当 `[`，动态正则里剩一个
+  没闭合的字符类，**直接 fatal**，busybox 报 bad regex，mawk 也死。0.1.31（1e672f8 起 install.sh
+  随自解压包对外发）就这么在改配置那步中断，报的还是「读 config.toml 失败（权限 / 磁盘）」，
+  看着像权限问题。要插值变量才不得不动态拼时，反斜杠写成 `"\\["`。守卫：
+  `packaging/tests/awk-flavour.sh`（每种 awk 各跑一遍真安装 + 静态扫写法）。
 - musl 的已知差异：不读 `nsswitch.conf`（`myhostname`/mdns 不生效）、`resolv.conf`
   只取前 3 个 ns。对只出站连中心的桩没有实质影响；IPv6 坏的网络里最多首次连接慢几秒。
 - 别改链接方式：glibc 静态链接会让 `getaddrinfo` 加载不了 NSS 模块，DNS 会以更隐蔽的
@@ -371,7 +378,8 @@ bash ./stubd-<新ver>-linux-x86_64-install.sh --update --setup-key <中心「API
 ```sh
 sh   packaging/tests/install-identity.sh    # 安装器的身份规则：缺 account、生成/保留 token、引号矩阵、权限、回滚
 bash packaging/tests/home-install-flow.sh   # 首页那几行命令逐字跑：假包 + curl/tar/cd/install --system 全走一遍
-bash packaging/tests/install-block.sh       # 清单里的 install 块：生成物 + 喂给前端解析器跑一遍（16 条）
+sh   packaging/tests/awk-flavour.sh         # 装机脚本里那几段 awk：机器上每种 awk 各跑一遍真安装 + 静态扫写法
+bash packaging/tests/install-block.sh       # 清单里的 install 块：生成物 + 喂给前端解析器跑一遍（19 条）
 bash packaging/tests/prune-dist.sh          # dist 只留最新两个版本，清单在用的那版绝不删（11 条）
 sh   packaging/tests/manifest-serve.sh      # 中心清单与镜像可达（要在跑起来的中心上）
 bash packaging/verify.sh                    # 真发布物：五平台包、sha256、qemu 跑通 --version
