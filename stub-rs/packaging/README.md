@@ -371,9 +371,16 @@ bash ./stubd-<新ver>-linux-x86_64-install.sh --update --setup-key <中心「API
 ```sh
 sh   packaging/tests/install-identity.sh    # 安装器的身份规则：缺 account、生成/保留 token、引号矩阵、权限、回滚
 bash packaging/tests/home-install-flow.sh   # 首页那几行命令逐字跑：假包 + curl/tar/cd/install --system 全走一遍
+bash packaging/tests/install-block.sh       # 清单里的 install 块：生成物 + 喂给前端解析器跑一遍（16 条）
+bash packaging/tests/prune-dist.sh          # dist 只留最新两个版本，清单在用的那版绝不删（11 条）
 sh   packaging/tests/manifest-serve.sh      # 中心清单与镜像可达（要在跑起来的中心上）
 bash packaging/verify.sh                    # 真发布物：五平台包、sha256、qemu 跑通 --version
 ```
+
+**这两个要在本机编 Rust，9p 挂载上跑不了**：`channels-config.sh` 和 `engines-config.sh` 第 45 行是
+`cargo build --offline --quiet`，没有 `target/debug/stubd` 就现编。这台开发机的 stub-rs 在 9p 共享盘上，
+`cargo build` 会在编 `ring` 时让 `ar` 直接 SIGSEGV —— 不是回归，是环境。要跑它们就换本地盘的检出，
+或者看 CI（172.28.70.13:3000/zhanghua/satnet-rs）。别为此把 `target/` 留在共享盘（3.0G）。
 
 `home-install-flow.sh` 的命令不是手抄的，是 `tests/home_install_commands.js` 从
 `new-api/web/.../home/components/sections/stub.tsx` 里切出 `installCommands` 求值后原样执行的；
