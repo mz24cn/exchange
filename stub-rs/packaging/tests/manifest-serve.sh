@@ -17,6 +17,9 @@ fails="$TMPD/fails"
 : > "$fails"
 say_ok() { printf '  ok   %s\n' "$1"; }
 say_no() { printf '  FAIL %s\n' "$1"; echo x >> "$fails"; }
+skips="$TMPD/skips"
+: > "$skips"
+say_skip() { printf '  skip %s\n' "$1"; echo x >> "$skips"; }
 
 code=$(curl -s -o "$TMPD/m.json" -w '%{http_code}' "$BASE/satnet-stub-manifest.json")
 [ "$code" = 200 ] && say_ok "清单 HTTP 200" || say_no "清单 HTTP $code"
@@ -37,10 +40,40 @@ for s in d.get('not_buildable_here', []):
     assert (s.get('reason') or '').strip(), f'{s.get("target")} 被跳过却没写原因'
 assert all(a.get('sha256') and a.get('bytes', 0) > 0 for a in arts), '缺 sha256/bytes'
 assert d.get('default_center_url') == 'wss://x.ei.ac.cn/satnet/tunnel', d.get('default_center_url')
+
+# 安装说明也搬到清单里了，那就得**在线**验它自己：说明里点了个不存在的包名、或者
+# 某个有包的平台压根没说明，前端都会照常渲染出一段装不上的命令 —— 而这份清单是
+# 不用重新出镜像就能换的，比编译进前端的兜底少了一道「镜像里就是对的」保证。
+base = (d.get('download_base') or '').rstrip('/')
+assert base.startswith('https://') or base.startswith('http://'), f'download_base 不是 URL: {base}'
+ins = d.get('install') or {}
+assert set(ins) <= {'linux', 'macos', 'windows'}, f'install 里有不认识的键: {sorted(set(ins) - {"linux","macos","windows"})}'
+for plat, blk in ins.items():
+    lines = blk.get('lines') or []
+    assert 0 < len(lines) <= 60, f'{plat} 的 install 行数异常: {len(lines)}'
+    assert all(0 < len(l) <= 400 for l in lines), f'{plat} 的 install 有超长行'
+    # 行里是 {{base}} / {{center}} 占位符，**不写死域名**：换中心域名时只改清单顶层那两个
+    # 字段（download_base / default_center_url），文案不用跟着改，也不会漏改一处。
+    assert any('{{base}}' in l for l in lines), f'{plat} 的 install 没有从 {{{{base}}}} 下载的行'
+if ins:
+    for a in arts:
+        plat = a['target'].split('-')[0]
+        blk = ins.get(plat)
+        assert blk, f'{a["target"]} 有包但 install 里没有 {plat}'
+        assert any(a['file'] in l for l in blk['lines']), f'install({plat}) 里没有 {a["file"]}'
+else:
+    # 没有 install 键**不算坏**：0.1.30 及以前的清单就是这个形状，首页用的是编译进前端的
+    # 那套命令。但那条路只对「镜像认识这种包格式」成立 —— 回滚到旧清单时正好是这种状态
+    # （旧清单 + 新镜像，或新清单 + 旧镜像都可能对不上），所以这里明着喊一声，
+    # 让跑测试的人自己去核对镜像里那套说明认不认这些包名。
+    print('NOTE-NO-INSTALL')
 print('OKJSON')
 for a in arts:
     print(a['target'], a['file'])
 PY
+if grep -q '^NOTE-NO-INSTALL$' "$TMPD/urls.txt"; then
+  say_skip "这份清单没有 install 键：首页那几行命令来自镜像编译时那套，本测试证不了它认这批包名"
+fi
 if grep -q '^OKJSON$' "$TMPD/urls.txt"; then
   say_ok "JSON 有效、五个平台要么有包要么在 not_buildable_here 里写明、sha256/bytes 齐全、default_center_url 正确"
 else
@@ -76,7 +109,22 @@ while read -r tgt f; do
     done
   fi
   l=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -r 0-0 "$BASE/satnet-stub-dist/$f")
-  case "$g" in skip) say_ok "release 资产 ${tgt}（STUB_SKIP_GH=1 跳过）";; 200|206|301|302) say_ok "release 资产可达 $tgt ($g)";; *) say_no "release 资产 $tgt -> $g";; esac
+  # GitHub 那条要分清两种「没拿到」：**404/403 是真缺资产**（这个 release 里没有它），
+  # 而 000 只是这台开发机到 objects.githubusercontent.com 够不着 —— 中心镜像那份可达时，
+  # 用户装的是镜像那份，GitHub 通不通不该把整条链判死（这台机器实测同一 URL 会 206/000 交替）。
+  # 但也不能一声不吭：跳过的条数最后要打印出来，全跳过了还「0 失败」是自欺。
+  case "$g" in
+    skip) say_ok "release 资产 ${tgt}（STUB_SKIP_GH=1 跳过）";;
+    200|206|301|302) say_ok "release 资产可达 $tgt ($g)";;
+    403|404) say_no "release 资产 ${tgt} -> ${g}：这个 release 里没有这个资产";;
+    *)
+      case "$l" in
+        200|206) say_skip "release 资产 ${tgt} 这台机器够不着（${g}）；中心镜像那份可达 (${l})，字节由下面的 sha 复核兜"
+          ;;
+        *) say_no "release 资产 ${tgt} -> ${g}，中心镜像也不可达（${l}）：两头都没包";;
+      esac
+      ;;
+  esac
   case "$l" in 200|206) say_ok "中心镜像可达 $tgt ($l)";; *) say_no "中心镜像 $tgt -> $l";; esac
 done < "$TMPD/pairs.txt"
 
@@ -152,5 +200,6 @@ printf '%s' "$echunk" | grep -q '<wss://your-center' && say_no "服务端产物�
   || say_ok "服务端产物（${entry}）里没有 <wss://your-center 占位符"
 
 n=$(wc -l < "$fails" | tr -d ' ')
-printf '\n检查失败: %s\n' "$n"
+s=$(wc -l < "$skips" | tr -d ' ')
+printf '\n检查失败: %s，跳过: %s\n' "$n" "$s"
 [ "$n" = 0 ]

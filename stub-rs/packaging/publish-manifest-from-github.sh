@@ -50,7 +50,7 @@ DEST="${STUB_MANIFEST_DEST:-$WEB_PUBLIC/satnet-stub-manifest.json}"
 # 故意不写「<wss://your-center/...>」这种占位符：照抄就连不上，看起来却像能跑。
 CENTER_URL="${STUB_CENTER_URL-wss://x.ei.ac.cn/satnet/tunnel}"
 
-python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" "$CENTER_URL" "$WEB_PUBLIC" "${STUB_GH_FETCH:-0}" <<'PY'
+STUB_PKG_DIR="$HERE" python3 - "$REPO" "$TAG" "$VERSION" "$DEST" "${STUB_GH_VERIFY_DOWNLOAD:-0}" "$CENTER_URL" "$WEB_PUBLIC" "${STUB_GH_FETCH:-0}" <<'PY'
 import hashlib, json, os, re, shutil, sys, tempfile, time, urllib.error, urllib.request
 
 repo, tag, version, dest, verify, center, web_public, fetch = sys.argv[1:9]
@@ -167,6 +167,13 @@ out = {
     "not_buildable_here": [{"target": t, "reason": "这次 release 里没有这个包"} for t in missing],
 }
 os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+# 安装说明也写进清单（packaging/install-block.py 生成，前端只渲染）：版本、下载路径、
+# 命令文案同一份数据、同一次原子换，以后换格式不用重新出中心镜像。
+sys.path.insert(0, os.environ.get("STUB_PKG_DIR", ""))
+import importlib
+install = importlib.import_module("install-block").block(out)
+out["install"] = install
+
 with open(dest, "w", encoding="utf-8") as fh:
     json.dump(out, fh, ensure_ascii=False, indent=2)
     fh.write("\n")

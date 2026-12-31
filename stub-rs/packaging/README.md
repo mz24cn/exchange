@@ -45,11 +45,20 @@ sha256sum -c stubd-0.1.0-SHA256SUMS.txt --ignore-missing   # 下载回来先验�
 # 绝不写一份点了才 404 的清单。
 ```
 
-**换包格式的那一次不能只换清单**（0.1.31 就是这种：`.tar.gz`/`.zip` → 自解压 `.sh`/`.ps1`）。
-首页那段安装说明是前端按清单里的**文件名**拼出来的，那段渲染编译在中心镜像里；清单先换到自解压版、
-镜像里还是旧前端，页面就会给用户拼一条 `tar xzf stubd-0.1.31-*.tar.gz` —— 这个名字已经不发出去了，
-点了 404。所以顺序是：**先出带新说明的中心镜像，再换清单**。往后只是版本号变（包格式不变）才真的
-「换清单不换中心」。判断规则在中心 `docs/07-satnet-center-deploy.md` §1.2。
+清单里除了包名/sha/字节数，还带一段 **`install`**：每个平台一段首页要显示的安装命令
+（`short` + `title` + `lines`，行里用 `{{base}}` / `{{center}}` / `{{version}}` 占位符）。它由
+`packaging/install-block.py` 从**同一份清单**算出来，`publish-manifest.sh`、
+`publish-manifest-from-github.sh`、`mirror-manifest-to-center.sh` 都会调 —— 所以改首页文案是改这个
+生成器 + 换那份 JSON，**不用重出中心镜像**；手改 JSON 会被下一次发布覆盖，别那么干。对照测试：
+`./packaging/tests/install-block.sh`（把生成物喂给前端解析器，还把 `home_install_commands.js
+--from-manifest` 取到的命令逐行对上，两边必须是同一份文案）。
+
+**只有「换成一种老镜像不认识的包格式」那一次仍要先出镜像再换清单**（0.1.31 就是这种：
+`.tar.gz`/`.zip` → 自解压 `.sh`/`.ps1`）。那次实际踩了：中心镜像（satnet-63）里没有读 `install` 的
+代码，只会按版本号自己拼 `<ver>-<平台>.tar.gz`，而清单已经指向 `-install.sh`，于是线上首页给出
+`curl -LO .../stubd-0.1.31-linux-x86_64.tar.gz` —— 那个名字不再发布，点了 404。判断某个镜像认不认识
+清单里的说明：`grep -aoc -- '{{base}}' <中心二进制>`（那条占位符是解析器里的字面量，编译后就嵌在那儿）。
+规则与那次的回滚记录在中心 `docs/07-satnet-center-deploy.md` §1.2 / §40。
 
 从这台机器直连 `github.com` 拉 release 资产会在 15s 左右超时（API 元数据倒是通）。两种走法：
 
@@ -98,6 +107,12 @@ STUB_GH_OFFLINE_DIR=/tmp/ghrel ./packaging/publish-manifest-from-github.sh
    `/opt/new-api/data/satnet-stub`。那台机的 sshd 对新连接限速：别用 rsync、别并发开会话，
    见 `new-api/docs/07` §2.1。历史文档/旧 ssh 别名里那个 `172.x` 内网地址属于**已停用旧机**，
    别再往配置、命令或证书 SAN 里抄。）
+
+6. **`dist/` 只留最近两版**：`prune-dist.sh`（`mirror-manifest-to-center.sh` 收尾自动调一次）。
+   只删 `stubd-<版本>-*` 这种带版本号的包名，清单正在用的那一版脚本自己保住，
+   `STUB_PRUNE_KEEP=0` 是预演只打印。代价也写清楚：**回滚窗口只剩一版** —— 更早那些
+   `.prev-` / `.bak-` 清单换回去就是 404，指向已删包的备份该一起删。中心那条从 0.1.3 攒到
+   22 版 287M、根分区 90%；2026-12-31 清成两版剩 36M。
 
    首页上本来就没有版本号（它读清单），所以不必把 URL 写成 `latest`：清单就是那个 latest 指针，
    包名仍带版本、sha256 仍跟包绑定，旧版本的包留在目录里旧链接也照用。脚本按「先包后清单」写，

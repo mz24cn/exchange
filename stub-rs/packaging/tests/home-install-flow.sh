@@ -254,7 +254,56 @@ ck1 '引擎密钥那条只说长度、不说值' grep -qF '个字符，值不回
 run_page "$d" "$RUN_BASE"
 ck1 '重跑不带 --api-key：旧密钥还在' test "$(get_cfg api_key)" = "$ENGINE_KEY"
 
-# ============ 5) 静态核对：三块命令与安装器口径一致 ============
+# ============ 5) 清单里那几段：线上真正渲出来的那份也照字跑一遍 ============
+# 上面四段跑的是**前端内置**那套命令。首页现在优先渲的是清单里的 install 块
+# （install-block.py 生成、跟包一起落在中心的数据目录里），那才是用户实际粘的一份：
+# 它要是指着一个不存在的包、或者参数名写错，只有照字跑一遍才会红。
+# 内置那套留在 1)~4) 里跑，是因为老清单（没有 install 键）还在中心上躺着。
+MANI=$TMP/manifest.json
+cat >"$TMP/manifest.src.json" <<JSON
+{
+  "version": "$VERSION",
+  "download_base": "file://$DIST",
+  "default_center_url": "wss://center.test/satnet/tunnel",
+  "artifacts": [
+    {"target": "linux-x86_64", "file": "$ROOTDIR-install.sh"}
+  ]
+}
+JSON
+ROOT="$ROOT" python3 - "$TMP/manifest.src.json" "$MANI" <<'PY' || { echo "造不出带 install 的清单" >&2; exit 1; }
+import json, os, subprocess, sys
+src, dst = sys.argv[1], sys.argv[2]
+gen = os.path.join(os.environ["ROOT"], "packaging", "install-block.py")
+mf = json.load(open(src, encoding="utf-8"))
+mf["install"] = json.loads(subprocess.check_output(["python3", gen, src]))
+json.dump(mf, open(dst, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+ck1 '清单里有 linux 的 install 块（生成器接上了）' test -s "$MANI"
+ck1 '清单文案下载的就是这个假包' grepF "$MANI" "$ROOTDIR-install.sh"
+RUN_MANI=$TMP/run.manifest.sh
+RUN_MANI_ENG=$TMP/run.manifest.engine.sh
+node "$JS" --run "$RUN_MANI" --platform linux --from-manifest "$MANI" --setup-key "$SETUP_KEY" \
+  || { echo "清单里那段命令取不出来" >&2; exit 1; }
+node "$JS" --run "$RUN_MANI_ENG" --platform linux --from-manifest "$MANI" \
+             --setup-key "$SETUP_KEY" --engine --key "$ENGINE_KEY" \
+  || { echo "清单里那段（带引擎参数）取不出来" >&2; exit 1; }
+ck1 '清单文案语法过得去' bash -n "$RUN_MANI"
+ck1 '清单文案也不再教人自己解包' notgrepF -- 'tar xzf' "$RUN_MANI"
+d=$TMP/c5
+rm -rf /etc/stubd
+run_page "$d" "$RUN_MANI"
+ck1 '清单那几行在全新机器上退出码 0' test "$(cat "$d/rc")" = 0
+ck1 '清单那几行装完有配置文件' test -f "$CFG"
+S5=$(get_cfg link_secret)
+ck1 '清单那几行也生成了 link_secret' test -n "$S5"
+ck1 '清单那几行没回显 setup-key' notgrepF -- "$SETUP_KEY" "$d/out"
+ck1 '清单那几行默认不写 center_url（出厂中心在包里）' test "$(count_key center_url)" = 0
+run_page "$d" "$RUN_MANI_ENG"
+ck1 '清单注释里的引擎参数也真能被安装器吃下' test "$(get_cfg base)" = "http://127.0.0.1:8080"
+ck1 '清单那版引擎密钥落到 api_key' test "$(get_cfg api_key)" = "$ENGINE_KEY"
+ck1 '清单那几行重跑一遍身份不变' test "$(get_cfg link_secret)" = "$S5"
+
+# ============ 6) 静态核对：三块命令与安装器口径一致 ============
 # 形态不用人在页面上选：0.1.21 起安装器自己挑（能装常驻服务就装，装不了退后台进程）。
 # 页面再写 --system，容器 / WSL 上照抄的人就又撞一次「没有跑着的 systemd」。
 # 0.1.31 起对外是一个自解压 .sh：页面上不该再有 tar xzf / cd 解出来的目录 / sudo ./install.sh。

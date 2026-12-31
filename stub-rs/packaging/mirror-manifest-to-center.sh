@@ -76,7 +76,7 @@ if [ -n "$BASE" ] && ! printf '%s' "$BASE" | grep -Eq '^https?://'; then
   exit 1
 fi
 
-python3 - "$MANIFEST" "$MIRROR" "$BASE" <<'PY'
+STUB_PKG_DIR="$HERE" python3 - "$MANIFEST" "$MIRROR" "$BASE" <<'PY'
 import hashlib, json, os, sys, time
 
 manifest_path, mirror, base = sys.argv[1], sys.argv[2], sys.argv[3].strip()
@@ -114,6 +114,13 @@ if bad:
 
 before = m.get("download_base", "")
 m["download_base"] = base
+# 安装说明也写进清单（packaging/install-block.py 生成，前端只渲染）：版本、下载路径、
+# 命令文案同一份数据、同一次原子换，以后换格式不用重新出中心镜像。
+sys.path.insert(0, os.environ.get("STUB_PKG_DIR", ""))
+import importlib
+install = importlib.import_module("install-block").block(m)
+m["install"] = install  # 老清单没有这段就地补上；有就按当前产物重算
+
 m["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 tmp = manifest_path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
@@ -161,4 +168,11 @@ for a in (m.get('artifacts') or m.get('targets') or []):
   echo "  原地换版目录: ${LIVE}（$copied 个包，版本 ${mver}）"
   echo "     上线：把 $LIVE/ 同步到中心 SATNET_STUB_DIR 指向的目录（清单要最后落）"
   echo "     中心：SATNET_STUB_DIR 只需设一次，且必须在卷上（中心 docs/07 §1.2、§2.1 有实际路径）"
+  # 换完版顺手清老包：中心那个 dist/ 从 0.1.3 攒到过 287M，中心机根分区 90%。
+  # 放在清单落盘**之后**：prune 会读清单把在用的版本永远留着，顺序反了也不会把
+  # 当前版删掉，但先换清单能让「留最近两版」按新版算。
+  bash "$HERE/prune-dist.sh" "$LIVE/dist" "$LIVE/satnet-stub-manifest.json"
 fi
+
+# 仓库里的镜像目录同样清（它是下次中心镜像里带的那批包；不清就会一路攒到几百 M）。
+bash "$HERE/prune-dist.sh" "$MIRROR" "$MANIFEST"

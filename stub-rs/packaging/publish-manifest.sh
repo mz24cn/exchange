@@ -107,7 +107,7 @@ if bad:
 PYM
 fi
 
-python3 - "$SRC" "$DEST" "$BASE" "$CENTER_URL" <<'PY'
+STUB_PKG_DIR="$HERE" python3 - "$SRC" "$DEST" "$BASE" "$CENTER_URL" <<'PY'
 import json, os, sys, time
 src, dst, base, center = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4]
 m = json.load(open(src, encoding="utf-8"))
@@ -125,6 +125,13 @@ if skipped and not os.environ.get("STUB_PUBLISH_PARTIAL"):
     )
 m["download_base"] = base
 m["default_center_url"] = center
+# 安装说明也写进清单（packaging/install-block.py 生成，前端只渲染）：版本、下载路径、
+# 命令文案同一份数据、同一次原子换，以后换格式不用重新出中心镜像。
+sys.path.insert(0, os.environ.get("STUB_PKG_DIR", ""))
+import importlib
+install = importlib.import_module("install-block").block(m)
+m["install"] = install
+
 m["generated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 os.makedirs(os.path.dirname(dst), exist_ok=True)
 with open(dst, "w", encoding="utf-8") as f:

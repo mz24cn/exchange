@@ -20,20 +20,28 @@ const WEB = path.join(__dirname, '..', '..', '..', 'new-api', 'web', 'src', 'fea
 const STUB_TSX = path.join(WEB, 'components', 'sections', 'stub.tsx')
 const RELEASE_TS = path.join(WEB, 'lib', 'stub-release.ts')
 
-// 切一个顶层声明：从锚点起到第一个「顶格的 }」为止。锚点找不到就非 0 退出，
-// 绝不退回去测一段旧代码。
-function slice(src, anchor, file) {
+// 切一个顶层声明：从锚点起「到结尾标记为止」。锚点找不到就非 0 退出，绝不退回去测一段旧代码。
+//
+// 结尾标记必须跟着声明的写法走：`(v, base) => { return [...] }` 的结尾是顶格的 `}`，
+// 直接返回数组的 `(v, base) => [...]` 结尾是 `])`。上一版只认 `\n}\n`，页面把
+// installCommands 改成不带 return 的写法后，这个锚点一路撞进下一个函数里，eval 到
+// `export function StubIntro()` 才炸 —— 报错点离真因隔了两个函数，所以这里把
+// 「按什么收尾」显式写出来，并且撞不到时报出它在找什么。
+function slice(src, anchor, file, endAnchor) {
   const i = src.indexOf(anchor)
   if (i < 0) {
     console.error(`anchor not found in ${file}: ${anchor}`)
     process.exit(2)
   }
-  const j = src.indexOf('\n}\n', i)
+  const end = endAnchor || '\n}\n'
+  const j = src.indexOf(end, i)
   if (j < 0) {
-    console.error(`end of body after anchor not found in ${file}: ${anchor}`)
+    console.error(
+      `end of body after anchor not found in ${file}: ${anchor} (looking for ${JSON.stringify(end)})`
+    )
     process.exit(2)
   }
-  return src.slice(i, j + 3)
+  return src.slice(i, j + end.length)
 }
 
 // 只去掉类型标注；出现别的 TS 语法就让 new Function 抛出来，宁可报错也不悄悄跑旧逻辑。
@@ -90,19 +98,43 @@ const base = opts.base === undefined ? '' : opts.base
 const setupKey = opts['setup-key'] || 'sk-HOMETESTSETUPKEY0000'
 const engineKey = opts.key || 'sk-TESTKEY-0123456789'
 
-const found = blocks(version, base).find((b) => b.id === platform)
-if (!found) {
-  console.error(`no install block for platform '${platform}' on the homepage`)
-  process.exit(2)
+let lines
+if (opts['from-manifest']) {
+  // 清单里的 install 块：这是 stub-rs 生成、中心分发、首页原样渲染的那份文案。
+  // 占位符按前端同一套规则填（{{base}} / {{center}} / {{version}}），填完就该能跑。
+  const mf = JSON.parse(fs.readFileSync(opts['from-manifest'], 'utf8'))
+  const raw = (mf.install || {})[platform]
+  if (!raw || !Array.isArray(raw.lines) || raw.lines.length === 0) {
+    console.error(`清单 ${opts['from-manifest']} 里没有 ${platform} 的 install 块`)
+    process.exit(2)
+  }
+  const vals = {
+    base: mf.download_base || '',
+    center: mf.default_center_url || '',
+    version: mf.version || '',
+  }
+  lines = raw.lines
+    .map((l) =>
+      String(l)
+        .split('{{base}}').join(vals.base)
+        .split('{{center}}').join(vals.center)
+        .split('{{version}}').join(vals.version)
+    )
+    .filter((l) => l.trim() !== '')
+} else {
+  const found = blocks(version, base).find((b) => b.id === platform)
+  if (!found) {
+    console.error(`no install block for platform '${platform}' on the homepage`)
+    process.exit(2)
+  }
+  lines = found.lines.slice()
 }
-
-let lines = found.lines.slice()
 if (opts.dump) {
   fs.writeFileSync(opts.dump, lines.join('\n') + '\n')
   process.exit(0)
 }
 if (!opts.run) {
-  console.error('usage: --dump <out> --platform p | --run <out.sh> [--platform p] [--engine]')
+  console.error('usage: --dump <out> --platform p | --run <out.sh> [--platform p] [--engine] [--from-manifest f]')
   process.exit(2)
 }
 

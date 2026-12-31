@@ -43,3 +43,7 @@ scripts/__pycache__/
 design/pasted-text-*.txt
 design/satnet-flows-sequence-*.svg
 design/satnet-inventory-glossary-*.md
+
+# 任何位置的 Python 字节码缓存（packaging/install-block.py 被 publish/mirror 脚本 import 时生成）
+__pycache__/
+*.pyc
