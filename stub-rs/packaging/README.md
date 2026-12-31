@@ -194,6 +194,10 @@ bash ./stubd-<ver>-linux-x86_64-install.sh --uninstall   # 停服/停后台进�
   「有 systemd」判断的是 **systemd 真在跑**（`/run/systemd/system` 在），不是机器上有没有
   `systemctl` 这个二进制：很多容器里有 `systemctl` 但没有跑着的 init，光看命令会认错的。
   容器里想开机自启，别用 `--run`，把桩写进容器 CMD：`CMD ["stubd", "--config", "/etc/stubd/config.toml"]`。
+  退成后台进程时那句提示必须**说中卡住的那一条**（「不是 root」还是「这台没有跑着的 systemd」）：
+  两条出路不同，前者 `sudo` 重跑就把现在这条 `link_secret` 接过去（不现生第二条身份），后者得先
+  启用 systemd 或改成容器 CMD。合成一句「没有 systemd 或不是 root」在一台有 systemd 的机器上读着
+  像骗人——gpu-dev 上就是这么被问的（那边 PID 1 就是 systemd，缺的只是 sudo）。
 - 只给当前用户装、又不想起进程：`./install.sh --no-start --setup-key <sk-…>` →
   `~/.local/bin/stubd` + `~/.config/stubd/config.toml`（0600）。root + 有 systemd 的机器上
   不带参数会装成系统级服务，想留在用户级就显式加 `--run` 或 `--no-start`。

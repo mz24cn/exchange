@@ -203,6 +203,37 @@ service_possible() {
   esac
 }
 
+# 「给不了常驻服务」得说中这台机器卡在哪一条：两种原因出路完全不同（加 sudo / 先启用 systemd），
+# 合成一句「没有跑着的 systemd/launchd，或不是 root」两头都占。gpu-dev 上就是这么露馅的：那台
+# PID 1 就是 systemd，用户看得见，读到的却是「这台机器撑不起开机常驻服务」，既不知道真正原因是
+# 没加 sudo，也怀疑脚本在骗人。后面 service_failed() 那句「原因见上」也指着这儿。
+SERVICE_WHY=""
+SERVICE_WAY=""
+service_reason() {
+  case "$(uname -s)" in
+    Darwin)
+      if [ "$(id -u)" = "0" ]; then
+        SERVICE_WHY="launchd 单元模板没随包发（不是权限问题）"
+        SERVICE_WAY="换 Linux / WSL 装，或按文档手写 /Library/LaunchDaemons/satnet.stubd.plist"
+      else
+        SERVICE_WHY="不是 root（launchd 在跑，但写不动 /Library/LaunchDaemons）"
+        SERVICE_WAY="sudo 重跑本脚本（把现在这份配置里那条 link_secret 接过去，不现生第二条身份）"
+      fi ;;
+    Linux)
+      if ! have_systemd; then
+        SERVICE_WHY="这台没有跑着的 systemd（容器 / 没开 systemd 的 WSL / init 不是 systemd）"
+        SERVICE_WAY="想让重启后自己起，先给这台启用 systemd 再 sudo 重跑；容器里更稳的是把桩写成容器 CMD"
+      elif [ "$(id -u)" != "0" ]; then
+        SERVICE_WHY="不是 root（systemd 在跑，但写不动 /etc 与 /usr/local/bin）"
+        SERVICE_WAY="sudo 重跑本脚本（把现在这份配置里那条 link_secret 接过去，不现生第二条身份）"
+      else
+        return 1
+      fi ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
 # 用户级配置的位置（root 也可能有一份：以前不带 --system 装过、或直接前台跑过 stubd）。
 # 下面挑形态、以及「系统级装但要沿用已有 link_secret」都用它，两边必须是同一个算法。
 USER_CFG="${XDG_CONFIG_HOME:-${HOME:-}/.config}/stubd/config.toml"
@@ -225,8 +256,9 @@ else
   else
     RUN=1
     MODE_NOTE="后台进程（本次自动选的：这台机器给不了开机常驻服务）"
-    echo "[i ] 这台机器撑不起开机常驻服务（没有跑着的 systemd/launchd，或不是 root）：本次退成后台进程。"
-    echo "[i ] 想要开机自启：在有 systemd 的机器上 sudo 重跑本脚本；容器里更稳的是把桩写成容器 CMD。"
+    service_reason || true
+    echo "[i ] 这台机器这次给不了开机常驻服务，原因：${SERVICE_WHY:-服务管理器不可用}。本次退成后台进程。"
+    echo "[i ] 要开机常驻：${SERVICE_WAY:-在有 systemd 的机器上 sudo 重跑本脚本}。"
   fi
 fi
 if [ "$NO_START" = "1" ]; then
@@ -1168,7 +1200,14 @@ service_failed() {
   # 「容器就这一条」写的就是 --system --run）。只给 --system 的人要的是硬失败。
   if [ "$MODE_EXPLICIT" = "1" ] && [ "$RUN" = "0" ]; then return 1; fi
   echo "[warn] 常驻服务这条路在这台机器上没走通（原因见上）：本次改走后台进程，桩照样跑起来。" >&2
-  echo "[warn] 这不是开机自启：机器或容器重启后得再拉一次；想要开机自启就在有 systemd 的机器上 sudo 重跑。" >&2
+  if have_systemd; then
+    # 到这儿还能走到 service_failed，说明这台**有** systemd（service_possible 才选的这条路），
+    # 再劝人「去有 systemd 的机器上 sudo 重跑」就是废话，得指回上面那条 systemctl 报错。
+    echo "[warn] 这不是开机自启：机器或容器重启后得再拉一次。上面那条报错修好再 sudo 重跑本脚本，" >&2
+    echo "[warn]   就是开机自启 + 崩溃自拉起（这台有 systemd，缺的不是 sudo 也不是 systemd）。" >&2
+  else
+    echo "[warn] 这不是开机自启：机器或容器重启后得再拉一次；想要开机自启就在有 systemd 的机器上 sudo 重跑。" >&2
+  fi
   return 0
 }
 if [ "$SYSTEM" = "1" ] && [ "$NO_START" = "1" ]; then
@@ -1302,8 +1341,12 @@ if [ "$INSTALLED" = "1" ]; then
     echo "[!] 用户级安装：没有注册任何服务，也没有起后台进程（本次按 --no-start 只落文件）。"
     echo "[!] 前台试跑（看日志最直接，Ctrl-C 就停）：$DEST_BIN --config $CFG"
     echo "[!] 本次就要它在后台跑：去掉 --no-start 重跑（默认形态会自动选服务或后台进程）"
-    echo "[!] 开机常驻：在有 systemd 的机器上 sudo $HERE/install.sh --setup-key <中心 API 密钥>"
-    echo "[!] 没有 systemd 的机器（容器常见）：直接重跑本脚本就会退成后台进程；更稳的是让容器把桩当 CMD"
+    if [ -n "$SERVICE_WHY" ]; then
+      echo "[!] 开机常驻：${SERVICE_WAY}（这次没走服务，原因：${SERVICE_WHY}）"
+    else
+      echo "[!] 开机常驻：在有 systemd 的机器上 sudo $HERE/install.sh --setup-key <中心 API 密钥>"
+      echo "[!] 没有 systemd 的机器（容器常见）：直接重跑本脚本就会退成后台进程；更稳的是让容器把桩当 CMD"
+    fi
   fi
   # 配置文件已被真二进制验过：改动前那份就没必要留着（留着只会让人分不清现在生效的是哪份）。
   [ -n "$CFG_BAK" ] && rm -f "$CFG_BAK"

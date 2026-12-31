@@ -718,6 +718,29 @@ has "已后台启动"
 has "没有注册任何服务"
 hasnt "[err]"
 hasnt "--account"
+# 退成后台进程的**原因**要说中这台机器的实情。两种原因出路完全不同（加 sudo / 先给这台启用
+# systemd），以前写成「没有跑着的 systemd/launchd，或不是 root」两头都占：gpu-dev 那台 PID 1
+# 就是 systemd，用户看得见，读到那句只会认为脚本在骗人，也不知道该 sudo 重跑。
+# 这条断言跟着机器走：有 systemd 的机器上不许说「没有跑着的 systemd」，反过来也一样。
+if [ "$(uname -s)" = "Linux" ]; then
+  # 口径要和 install.sh 的 have_systemd 一样：它也看 /run/systemd/system + PATH 里有没有
+  # systemctl，而测试给它的 PATH 里塞了 fakebin（假 systemctl）。测试进程自己查 PATH 会看不到，
+  # 两边判的就不是同一台机器了。
+  if [ -d /run/systemd/system ] && PATH="$WORK/fakebin:$PATH" command -v systemctl >/dev/null 2>&1; then
+    t "这台有 systemd：原因只说「不是 root」，不许说「没有跑着的 systemd」"
+    if [ "$(id -u)" != "0" ]; then
+      has "原因：不是 root"
+      has "sudo 重跑本脚本"
+    else
+      skip "有 systemd 且是 root：这一台本来就该走服务形态，退不到这条" ""
+    fi
+    hasnt "这台没有跑着的 systemd"
+  else
+    t "这台没有跑着的 systemd：原因说这一条，不许甩锅给 root"
+    has "原因：这台没有跑着的 systemd"
+    hasnt "原因：不是 root"
+  fi
+fi
 if [ -f "$WORK/home/.local/share/stubd/stubd.pid" ] && kill -0 "$(cat "$WORK/home/.local/share/stubd/stubd.pid" 2>/dev/null)" 2>/dev/null; then
   ok "进程真的在跑（pid 文件里那个还活着）"
 else
