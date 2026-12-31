@@ -30,11 +30,14 @@ EXAMPLE_SRC="$ROOT/packaging/config.example.toml"
 [ -f "$SRC_INSTALL" ] || { echo "找不到 $SRC_INSTALL" >&2; exit 2; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/stubd-takeover.XXXXXX")"
-HOME="$WORK/home"; export HOME
 SYSR="$WORK/sysroot"
-CFG_USER="$WORK/home/.config/stubd/config.toml"
-BIN_USER="$WORK/home/.local/bin/stubd"
-STATE_USER="$WORK/home/.local/share/stubd"
+# 用户级那套坐标放在前缀**里面**（$SYSR/home）：--root-prefix 的接管范围就是「这一个根」，
+# 宿主的 ~/.config 在前缀外，本来不该被读、更不该被接管（见 install.sh 里 SCOPED_BY_PREFIX）。
+# 要测「跨形态接管」就得让另一份也在同一个根里——所以 HOME 挪进前缀，宿主那台彻底出局。
+HOME="$SYSR/home"; export HOME
+CFG_USER="$HOME/.config/stubd/config.toml"
+BIN_USER="$HOME/.local/bin/stubd"
+STATE_USER="$HOME/.local/share/stubd"
 CFG_SYS="$SYSR/etc/stubd/config.toml"
 BIN_SYS="$SYSR/usr/local/bin/stubd"
 STATE_SYS="$SYSR/var/lib/stubd"
@@ -169,7 +172,10 @@ run_install() {          # 每一趟都带 --root-prefix（见文件头）
   CODE=$?
   host_guard
 }
-sys_reset() { rm -rf "$SYSR"; mkdir -p "$SYSR/etc/stubd" "$SYSR/usr/local/bin" "$SYSR/var/lib/stubd"; }
+sys_reset() { rm -rf "$SYSR"; mkdir -p "$SYSR"; }
+# 不预建 $SYSR/etc/stubd、$SYSR/usr/local/bin、$SYSR/var/lib/stubd：让安装器自己建。
+# 预建就等于把「--root-prefix 落到空前缀时它得把目录建出来」这条测试吃掉了
+# （0.1.32 那版系统级分支只建了配置那个目录，二进制那一步 install 直接扑空）。
 home_reset() {
   for _p in $RUNNING_PIDS; do kill -9 "$_p" 2>/dev/null || true; done
   RUNNING_PIDS=""
@@ -329,6 +335,30 @@ run_install --uninstall --run
 code_is 0
 has "还有一份系统级的桩没动"
 exists "$BIN_SYS" "系统级可执行文件（本次没动）"
+
+echo "== 8. --root-prefix 只看前缀里那一份：不把前缀外的身份抄进来，也不靠宿主目录已存在"
+sys_reset
+# HOME 指到前缀**外**的一个目录：那就是真机上「构建机 / 开发机上那位用户自己的桩」。
+# 它必须既不被读（不抄身份）、也不被接管（不动文件）——SCOPED_BY_PREFIX 就管这件事。
+OUTR="$WORK/outside"; OUT_CFG="$OUTR/.config/stubd/config.toml"; OUT_BIN="$OUTR/.local/bin/stubd"
+HOST_SEC=$(rand64)
+mkdir -p "$(dirname "$OUT_CFG")"; mk_cfg "$OUT_CFG" "$HOST_SEC"
+put_bin "$OUT_BIN"
+t "空前缀 + 前缀外有一份身份：目录自己建、secret 现生成、前缀外一个字不碰"
+HOME="$OUTR" run_install --system --setup-key "$TEST_SK" --name PX
+code_is 0
+host_guard
+exists "$CFG_SYS" "前缀里的配置文件（早先 mkdir 写死 /etc/stubd，install 就在这一步扑空）"
+exists "$BIN_SYS" "前缀里的可执行（可执行那个目录也得安装器自己建出来）"
+if [ -n "$(cfg_secret "$CFG_SYS")" ] && [ "$(cfg_secret "$CFG_SYS")" != "$HOST_SEC" ]; then
+  ok "前缀里那枚 link_secret 是现生成的，不是前缀外那枚"
+else
+  bad "前缀里那枚 link_secret 与前缀外那枚相同（或为空）——构建机的身份会被烤进每一份镜像"
+fi
+has "不读也不接管前缀外的桩" "不在本次根"
+exists "$OUT_CFG" "前缀外那份配置还在（本次没动它）"
+exists "$OUT_BIN" "前缀外那个可执行没被动"
+grep -q "$HOST_SEC" "$OUT_CFG" && ok "前缀外那份配置一个字没改" || bad "前缀外那份被改了：$OUT_CFG"
 
 printf '\n== 小结：通过 %s，失败 %s，跳过 %s\n' "$PASS" "$FAIL" "$SKIP"
 [ "$FAIL" = "0" ] || exit 1

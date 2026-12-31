@@ -443,6 +443,13 @@ USR_BIN="$HOME/.local/bin/stubd"
 # 跟 0) 里用户态 STATE_DIR 同一个算法，两边不能各写一份。
 USR_STATE="${XDG_STATE_HOME:-$HOME/.local/share}/stubd"
 
+# --root-prefix 是给「往镜像里落文件」和测试用的：那时候这台要装的东西 = 那个前缀。
+# 这时候**不许**去读或接管宿主自己的另一形态坐标：否则在一台装着桩的机器上构建镜像，
+# 探测会发现「宿主用户级那枚有身份」，于是把**构建机那枚 link_secret** 采纳进镜像——
+# 一台机器一枚的凭证被烤进 N 份镜像，中心那边就成了 N 台身份相同的机器。
+SCOPED_BY_PREFIX=0
+if [ -n "$ROOT_PREFIX" ]; then SCOPED_BY_PREFIX=1; fi
+
 # 卸载不需要身份：account / link_secret 那一两行坏没坏，都不该妨碍把服务停掉、把单元删掉。
 # （反过来才要紧：装东西之前必须先把身份读明白，见下面第 1 步。）配置和状态目录是故意留着的，
 # 这台机器在中心的身份就在配置文件里那行 link_secret，删了它等于抹掉这台机器的历史。
@@ -510,11 +517,28 @@ else
   TGT_SCOPE="用户级"; OTH_SCOPE="系统级"
   OTH_CFG="$SYS_CFG"; OTH_BIN="$SYS_BIN"; OTH_STATE="$SYS_STATE"; OTH_UNIT="$INST_UNIT"
 fi
+if [ "$SCOPED_BY_PREFIX" = "1" ]; then
+  # 前缀模式下只认「同一个根里」的另一形态：另一形态的配置要是落在前缀里面，那是这台要装的东西
+  # 自己的另一份，接管照做；落在前缀外面（宿主自己的 ~/.config），就不读也不动。
+  # 真实场景：在装着桩的机器上 `--root-prefix` 造镜像时，宿主那枚 link_secret 会被采纳进镜像——
+  # 一台机器一枚的凭证被烤进 N 份镜像，中心那边就成了 N 台身份相同的机器。
+  case "$OTH_CFG" in
+    "$ROOT_PREFIX"/*) : ;;
+    *)
+      OTH_SCOPE=""; OTH_CFG=""; OTH_BIN=""; OTH_STATE=""; OTH_UNIT=""
+      printf '[i ] --root-prefix=%s：只看这个前缀里的桩，不读也不接管前缀外的桩\n' "$ROOT_PREFIX"
+      printf '     （前缀外那枚 link_secret 一旦被采纳，构建机上这一枚凭证就变成镜像里 N 台同名机器）\n'
+      ;;
+  esac
+fi
 
 # 某一份的桩进程：pid 文件那条 + 命令行那条，去重。systemd 起的那条也带
 # --config <路径>，所以命令行这条对两种形态都管用（没 pgrep 的机器只看 pid 文件）。
 pids_of() { # $1=配置文件 $2=状态目录
   _c="$1"; _s="$2"; _list=""; _seen=" "
+  # 坐标为空（--root-prefix 时「另一形态」就是不成立）就直接返回：
+  # 空串会让模式变成 "stubd --config "，那会命中**所有**桩进程，等于把宿主那台当成对象。
+  if [ -z "$_c" ]; then return 0; fi
   if [ -f "$_s/stubd.pid" ]; then
     _p=$(LC_ALL=C tr -dc '0-9' < "$_s/stubd.pid" 2>/dev/null || true)
     if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then _list="$_list $_p"; fi
@@ -869,7 +893,8 @@ fi
 # 把那条接过来，绝不在新位置现生成第二条。中心认的是 link_secret 本身，不是文件在
 # 哪儿 —— 现生成等于这台机器在中心那边多出一台节点，旧档案的渠道、历史结算、健康
 # 记录全接不上（以前「先在容器里用户级跑、后来想装成服务」就是这么堆出重复节点的）。
-if [ -z "$SECRET" ] && [ -z "$CFG_SECRET" ] && [ "$SYSTEM" = "1" ] && [ "$CFG" != "$USER_CFG" ] && [ -f "$USER_CFG" ]; then
+if [ -z "$SECRET" ] && [ -z "$CFG_SECRET" ] && [ "$SYSTEM" = "1" ] && [ "$CFG" != "$USER_CFG" ] && [ -f "$USER_CFG" ] \
+   && { [ "$SCOPED_BY_PREFIX" = "0" ] || case "$USER_CFG" in "$ROOT_PREFIX"/*) true ;; *) false ;; esac; }; then
   _uc_st=0
   toml_get link_secret "$USER_CFG" || _uc_st=$TOML_ST
   case "$_uc_st" in
@@ -1004,7 +1029,12 @@ trap cleanup_tmp EXIT INT TERM
 # ---------------- 3) 参数齐了才装文件 ----------------
 if [ "$SYSTEM" = "1" ]; then
   if [ "$(id -u)" != "0" ]; then echo "[err] --system 需要 root（要装系统级单元）。改用不带 --system 的用户级安装，或 sudo" >&2; exit 1; fi
-  mkdir -p /etc/stubd
+  # 用 dirname "$CFG" 而不是写死 /etc/stubd：--root-prefix 时配置落在
+  # $ROOT_PREFIX/etc/stubd/config.toml，写死就等于「只建了宿主的目录，然后 install 扑空」。
+  mkdir -p "$(dirname "$CFG")" "$(dirname "$DEST_BIN")"
+  # 上一行顺手把可执行那个目录也建了：真机上 /usr/local/bin 当然在，可 --root-prefix
+  # 落到一个空前缀时它就**不在**——0.1.32 之前这里就是「配置建好了、二进制 install 扑空」，
+  # 报的还是一句「磁盘满？只读挂载？」。
   ensure_user() {
     # 专用用户 + 配置目录组可读：root 写的 0600 配置才能让服务进程读到，
     # 同时不放空成 0644（含令牌，别的本地用户不该读得到）。
@@ -1023,7 +1053,13 @@ if [ "$SYSTEM" = "1" ]; then
       fi
     fi
   }
-  ensure_user
+  if [ "$SCOPED_BY_PREFIX" = "1" ]; then
+    # --root-prefix 是往镜像里落文件：useradd 改的是**宿主**的 /etc/passwd，
+    # 而镜像里那个 stubd 用户该由镜像自己建。这里不建，只把为什么不建说出口。
+    printf '[i ] --root-prefix：不在宿主上建 stubd 用户（镜像里的账户由镜像自己建）\n'
+  else
+    ensure_user
+  fi
   own_path() {
     # $1 = owner:group，$2 = 组存在时的 mode，$3 = 组不存在时的降级 mode，$4 = 路径。
     # 为什么不直接 chown：脚本开头是 set -eu，chown 非 0 退出会把整个安装打死在这一行。
@@ -1044,9 +1080,9 @@ if [ "$SYSTEM" = "1" ]; then
     # 看不出真正原因是目录权限 —— 所以这里显式钉死 0750 root:stubd。
     # （脚本开头 umask 077，mkdir 出来的正是 0700，不钉就一定踩。）
     if id stubd >/dev/null 2>&1; then
-      own_path root:stubd 0750 0700 /etc/stubd
+      own_path root:stubd 0750 0700 "$PROTECT_DIR"
     else
-      chmod 0700 /etc/stubd   # 没有 stubd 用户：配置只能 root:root 0600，服务得以 root 跑
+      chmod 0700 "$PROTECT_DIR"   # 没有 stubd 用户：配置只能 root:root 0600，服务得以 root 跑
     fi
   }
   ensure_config_dir
@@ -1442,8 +1478,8 @@ if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && [ -z "$ROOT_PREFIX" ] && id st
     echo "[err] 以服务账号 stubd 自检失败（systemd 单元里就是用它跑的）：" >&2
     su -s /bin/sh stubd -c "\"$DEST_BIN\" --config \"$CFG\" --print-paths" 2>&1 | sed 's/^/[err]   /' >&2
     echo "[err] 权限先照这个修（目录本身要能让属组进入，只改文件不够）：" >&2
-    echo "[err]   chown root:stubd /etc/stubd && chmod 750 /etc/stubd" >&2
-    echo "[err]   当前：$(ls -ld /etc/stubd 2>/dev/null | awk '{print $1, $3, $4}') / $(ls -l "$CFG" 2>/dev/null | awk '{print $1, $3, $4}')" >&2
+    echo "[err]   chown root:stubd $PROTECT_DIR && chmod 750 $PROTECT_DIR" >&2
+    echo "[err]   当前：$(ls -ld "$PROTECT_DIR" 2>/dev/null | awk '{print $1, $3, $4}') / $(ls -l "$CFG" 2>/dev/null | awk '{print $1, $3, $4}')" >&2
     echo "[err] 没有 enable、没有启动服务。" >&2
     exit 1
   fi
