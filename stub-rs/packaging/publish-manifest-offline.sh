@@ -89,7 +89,7 @@ manifest = {
     "source": f"https://github.com/mz24cn/exchange/releases/tag/v{version}",
     "generated_by": f"offline from {sums_name}（每个包整份重算并比对）",
     "artifacts": sorted(artifacts, key=lambda a: a["target"]),
-    "download_base": base, "default_center_url": center,
+    "download_base": (base or "").rstrip("/"), "default_center_url": center,
     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "not_buildable_here": [],
 }

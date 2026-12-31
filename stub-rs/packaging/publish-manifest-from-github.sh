@@ -161,7 +161,7 @@ out = {
     "source": f"https://github.com/{repo}/releases/tag/{tag}",
     "generated_by": "packaging/publish-manifest-from-github.sh",
     "artifacts": artifacts,
-    "download_base": base,
+    "download_base": (base or "").rstrip("/"),
     "default_center_url": center,
     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "not_buildable_here": [{"target": t, "reason": "这次 release 里没有这个包"} for t in missing],

@@ -125,6 +125,40 @@ echo '{"version":"1.0.0","artifacts":[{"target":"linux-x86_64","file":"stubd-1.0
 [ "$(python3 "$GEN" "$TMP/onlysums.json")" = "{}" ] \
   && say_ok "只有校验和文件时生成空块（不给用户一段没有包的命令）" \
   || say_no "只有 SHA256SUMS 的清单也生成了 install 块"
+# 3b) 尾斜杠：这条不是为好看。清单里 download_base 带不带尾斜杠，抄出来的命令不一样——
+# 前端 parseStubInstall 会 rstrip（a20f75b 起，配了测试），所以带斜杠**在线上不会坏**；
+# 但任何照抄文案的脚本 / 运维手工拼串都会拼出 //。于是把 base 定成不带尾斜杠，
+# 并在生成处钉一条：占位符后面出现两个斜杠就是写错了，别让它进清单。
+cat > "$TMP/slash.py" <<'PYS'
+import json, sys, importlib, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(os.environ["GEN"])))
+ib = importlib.import_module("install-block")
+base = {"version": "1.2.3",
+        "artifacts": [{"target": "linux-x86_64",
+                       "file": "stubd-1.2.3-linux-x86_64-install.sh",
+                       "sha256": "x", "bytes": 1}]}
+# 生成处正常一份，再改一行文案模拟写错占位符
+good = ib.block(dict(base, download_base="https://d.test/stub-dist"))
+if "//" in good["linux"]["lines"][0].replace("https://", ""):
+    print("GOOD_HAS_SLASH2"); raise SystemExit(0)
+ib.selfextract_lines_orig = ib.selfextract_lines
+def broken(p, main, other, _o=ib.selfextract_lines_orig):
+    ls = _o(p, main, other); ls[0] = "curl -LO {{base}}//" + main; return ls
+ib.selfextract_lines = broken
+try:
+    ib.block(dict(base, download_base="https://d.test/stub-dist"))
+    print("BAD_NOT_CAUGHT")
+except AssertionError:
+    print("BAD_CAUGHT")
+# 尾斜杠的 base 不该被误杀（前端会去斜杠，这里也 rstrip 过再代）
+ib.selfextract_lines = ib.selfextract_lines_orig
+tail = ib.block(dict(base, download_base="https://d.test/stub-dist/"))
+print("TAIL_OK" if "{{base}}/" in tail["linux"]["lines"][0] else "TAIL_BROKE")
+PYS
+python3 "$TMP/slash.py" > "$TMP/slash.out" 2>"$TMP/slash.err" || cat "$TMP/slash.err"
+grep -q BAD_CAUGHT "$TMP/slash.out"   && say_ok "占位符后两个斜杠：生成处直接拒绝（这条断言不是摆设）"   || say_no "占位符后两个斜杠没被拦下：$TMP/slash.out"
+grep -q TAIL_OK "$TMP/slash.out"   && say_ok "download_base 带尾斜杠：不误杀生成（前端 rstrip，数据侧由 mirror 去掉）"   || say_no "带尾斜杠的 base 把生成搞挂了"
+
 
 # ---------------------------------------------------------------------------
 # 4) 前端那侧：占位符填对、坏数据按规则裁、老清单走内置兜底

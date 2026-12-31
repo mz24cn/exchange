@@ -80,6 +80,8 @@ STUB_PKG_DIR="$HERE" python3 - "$MANIFEST" "$MIRROR" "$BASE" <<'PY'
 import hashlib, json, os, sys, time
 
 manifest_path, mirror, base = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+# 尾斜杠必须去掉：install 块里是 {{base}}/<文件名>，留着斜杠就渲染成
+base = base.rstrip("/")   # 这里才是最终值：install 行写的是 {{base}}/<文件名>
 m = json.load(open(manifest_path, encoding="utf-8"))
 arts = m.get("artifacts") or m.get("targets") or []
 if not arts:

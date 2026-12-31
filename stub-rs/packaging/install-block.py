@@ -78,6 +78,21 @@ def block(manifest):
                  else legacy_lines(p, main, other_file))
         if not lines:
             continue
+        # 文案里不许出现连着两个占位符斜杠（{{base}}//x）：这类只有代完值才显形，
+        # 而代值这步在生成处就能做一次（base 用清单里当前那份，没设就用空串）。
+        # 注意：**尾斜杠不在这儿管** —— download_base 是 mirror 脚本事后改写的，生成时
+        # 看到的还不是最终值；那条钉在 mirror/publish 写 download_base 的地方，线上那条
+        # 钉在 manifest-serve.sh。前端 parseStubInstall 也会自己 rstrip（有测试）。
+        probe = (manifest.get("download_base") or "").rstrip("/")
+        for l in lines:
+            if "{{base}}//" in l or "{{center}}//" in l:
+                raise AssertionError("%s 的 install 行占位符后有两个斜杠：%s" % (p, l))
+            filled = l.replace("{{base}}", probe).replace("{{center}}",
+                          (manifest.get("default_center_url") or "").rstrip("/"))
+            tail = filled.split("://", 1)[-1] if "://" in filled else filled
+            if "//" in tail:
+                raise AssertionError(
+                    "%s 的 install 行代完值出现两斜杠：%s（base=%r）" % (p, filled, probe))
         short, title = TITLES[p]
         out[p] = {"short": short, "title": title, "lines": lines}
     return out

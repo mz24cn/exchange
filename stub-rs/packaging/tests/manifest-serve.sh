@@ -55,6 +55,15 @@ for plat, blk in ins.items():
     # 行里是 {{base}} / {{center}} 占位符，**不写死域名**：换中心域名时只改清单顶层那两个
     # 字段（download_base / default_center_url），文案不用跟着改，也不会漏改一处。
     assert any('{{base}}' in l for l in lines), f'{plat} 的 install 没有从 {{{{base}}}} 下载的行'
+    # 代一遍值再看：base 带尾斜杠时 {{base}}/<文件> 就是 //。前端 parseStubInstall 自己
+    # 会 rstrip（线上不会坏），但这份清单同时被人抄进脚本、贴进文档 —— 数据本身该是
+    # 不带尾斜杠的那份。这条查的是**线上这份**，不是生成处（生成处由 install-block.sh 查）。
+    dbase = d.get('download_base') or ''
+    assert not dbase.endswith('/'), f'download_base 带尾斜杠（{dbase!r}）：抄出来的命令会是 //'
+    for l in lines:
+        filled = l.replace('{{base}}', dbase).replace('{{center}}', d.get('default_center_url') or '')
+        tail = filled.split('://', 1)[-1] if '://' in filled else filled
+        assert '//' not in tail, f'{plat} 的 install 行代完值出现两斜杠: {l}'
 if ins:
     for a in arts:
         plat = a['target'].split('-')[0]

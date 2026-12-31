@@ -123,7 +123,7 @@ if skipped and not os.environ.get("STUB_PUBLISH_PARTIAL"):
         + dst + "\n  出全量用 packaging/publish-manifest-from-github.sh（从 GitHub release 拼）；"
         "\n  只想发子集就 STUB_PUBLISH_PARTIAL=1 重跑（首页会缺这些平台）。"
     )
-m["download_base"] = base
+m["download_base"] = (base or "").rstrip("/")   # 尾斜杠去掉：install 块是 {{base}}/<文件>
 m["default_center_url"] = center
 # 安装说明也写进清单（packaging/install-block.py 生成，前端只渲染）：版本、下载路径、
 # 命令文案同一份数据、同一次原子换，以后换格式不用重新出中心镜像。
