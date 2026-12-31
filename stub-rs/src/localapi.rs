@@ -1024,6 +1024,9 @@ struct Packed {
     last_err: Option<(u16, String)>,
     /// 已经给调用方发过状态行/字节 = 这一单只能这么跑完了。
     committed: bool,
+    /// 上游给过 `resp_head` = 状态码是上游给的，桩不许替它改（见 `session.rs` 同一段注释）。
+    /// 没给过 = 这一单**根本没到上游**（连不上、地址端口写错），此时 200 是桩自己编的。
+    head_seen: bool,
 }
 
 /// 把 resp_head / resp_body / resp_end / err 渲染成给本机应用的 HTTP。
@@ -1041,12 +1044,14 @@ where
         buffered: Vec::new(),
         last_err: None,
         committed: false,
+        head_seen: false,
     };
     while let Some(v) = rx.recv().await {
         let kind = v.get("t").and_then(|t| t.as_str()).unwrap_or("");
         match kind {
             "resp_head" => {
                 p.status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
+                p.head_seen = true;
                 p.content_type = v
                     .get("headers")
                     .and_then(|h| h.get("Content-Type"))
@@ -1109,6 +1114,35 @@ where
                 if end_status != 0 {
                     p.status = end_status;
                 }
+                // 桩自己的 Sessions 在「引擎压根没接上」这类结局里也是用 resp_end 收尾的
+                // （`session.rs` 的 Done 分支：status 沿用 head_status，没有 head 就是 200，
+                // 真正的死因放在 err_code/message 里）。这里只读 status 就等于把
+                // 「连接 127.0.0.1:8080 失败」洗成「上游没有返回内容」，还顺手把状态码留成 200 ——
+                // 调用方拿到一个没有 choices 的 200，看起来就是「返回空」。
+                //
+                // 卫星侧对同一组帧早就是这么判的（`satnetd/src/consumer.rs`：end_err 且没 head ⇒ 502）。
+                // 本机口和隧道口必须是同一套判定，否则同一台桩、同一笔失败，两条路给出两种答案。
+                let code = v
+                    .get("err_code")
+                    .and_then(|c| c.as_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(code) = code {
+                    if !p.committed && p.buffered.is_empty() {
+                        // 没 head = 没到上游，200 是桩编的，改 502；有 head = 上游给的状态码，不改。
+                        let st = if p.head_seen { p.status } else { 502 };
+                        p.status = st;
+                        let msg = v
+                            .get("message")
+                            .filter(|m| m.is_string() && !m.as_str().unwrap_or("").is_empty())
+                            .and_then(|m| m.as_str())
+                            .unwrap_or(code);
+                        p.last_err = Some((
+                            st,
+                            json!({"error":{"message":msg,"type":"stub_error","code":code}})
+                                .to_string(),
+                        ));
+                    }
+                }
                 break;
             }
             _ => {}
@@ -1137,9 +1171,12 @@ where
     } else if let Some((_, body)) = &p.last_err {
         let _ = write_plain(&mut io, p.status, body, "application/json").await;
     } else {
+        // 一个字节都没回来，就不能报成功：`200 + 没有 choices` 在调用方那里等于「返回空」，
+        // 而这不是一个可以重试或报警的信号。上游真给了 4xx（比如卫星回 404 没有货）就保留它。
+        let st = if p.status < 400 { 502 } else { p.status };
         let _ = write_plain(
             &mut io,
-            p.status,
+            st,
             &json!({"error":{"message":"上游没有返回内容","type":"stub_error","code":"empty_upstream"}}).to_string(),
             "application/json",
         )
@@ -1380,5 +1417,120 @@ mod tests {
         assert_eq!(status_text(429), "Too Many Requests");
         assert_eq!(status_text(401), "Unauthorized");
         assert_eq!(status_text(404), "Not Found");
+        assert_eq!(status_text(502), "Bad Gateway");
+    }
+
+    // ---- 桩自己这一侧怎么把「失败」写回调用方 ------------------------------------------
+    //
+    // 现场事故形状：`[[channels]] base = "http://127.0.0.1:8080/v1"` 而本机跑的是
+    // ollama:11434 —— 连不上，桩回 `HTTP/1.1 200` + `{"code":"empty_upstream"}`。
+    // 调用方看到的是「200 但没有 choices」，也就是「返回空」；而同一笔走卫星 https 口
+    // 拿到的是 502 + 「连接 127.0.0.1:8080 失败」。同一台桩两条路两种答案。
+    //
+    /// 喂一帧一帧的产出，拿回桩写给本机应用的**原始 HTTP 报文**。
+    async fn render(frames: Vec<Value>, wants_stream: bool) -> String {
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let h = tokio::spawn(async move {
+            let mut server = server;
+            let mut rx = rx;
+            let p = pump(&mut server, &mut rx, wants_stream).await;
+            finish(&mut server, p).await;
+            let _ = server.flush().await;
+            // 关掉写半边，client 才能读到 EOF
+            drop(server);
+        });
+        for f in frames {
+            tx.send(f).expect("帧发得出");
+        }
+        drop(tx);
+        let mut out = Vec::new();
+        client
+            .read_to_end(&mut out)
+            .await
+            .expect("读到 EOF");
+        h.await.expect("渲染任务不 panic");
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_was_never_reached_is_a_502_with_the_real_reason() {
+        let reason = "连接 127.0.0.1:8080 失败（对端没起、地址或端口写错、或中间设备拦了，都走到这句）";
+        // 桩的 Sessions 对「连不上」就是这么发帧的：没有 head（head_status 停在 200），
+        // 死因在 err_code/message 里 —— 见 session.rs 的 Done 分支。
+        let out = render(
+            vec![json!({"t":"resp_end","sid":"s1","seq":0,"status":200,
+                        "err_code":reason,"message":reason})],
+            false,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 502"), "没到上游不能报成功：{out}");
+        assert!(out.contains("127.0.0.1:8080"), "死因被丢了：{out}");
+        assert!(
+            !out.contains("empty_upstream"),
+            "「上游没有返回内容」是假原因：{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_answer_keeps_its_own_status() {
+        // 上游答了（有 head）= 状态码是上游给的，桩不许替它改成 5xx（卫星侧同一套规则）。
+        let out = render(
+            vec![
+                json!({"t":"resp_head","sid":"s1","seq":0,"status":401,
+                       "headers":{"Content-Type":"application/json"}}),
+                json!({"t":"resp_end","sid":"s1","seq":1,"status":401,
+                       "err_code":"key quota exhausted","message":"key quota exhausted"}),
+            ],
+            false,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 401"), "上游的状态码被改了：{out}");
+        assert!(out.contains("quota exhausted"), "死因被丢了：{out}");
+    }
+
+    #[tokio::test]
+    async fn a_200_that_carries_no_bytes_is_not_reported_as_success() {
+        let out = render(
+            vec![
+                json!({"t":"resp_head","sid":"s1","seq":0,"status":200,
+                       "headers":{"Content-Type":"application/json"}}),
+                json!({"t":"resp_end","sid":"s1","seq":1,"status":200,"err_code":""}),
+            ],
+            false,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 502"), "200 且一个字节都没有：{out}");
+        assert!(out.contains("empty_upstream"), "原因还是空的：{out}");
+    }
+
+    #[tokio::test]
+    async fn a_real_body_still_passes_through_verbatim() {
+        // 反过来：真有正文就必须原样交出去，err_code 是空串（成功单也带这个字段）。
+        let body = r#"{"choices":[{"message":{"content":"PONG"}}]}"#;
+        let out = render(
+            vec![
+                json!({"t":"resp_head","sid":"s1","seq":0,"status":200,
+                       "headers":{"Content-Type":"application/json"}}),
+                json!({"t":"resp_body","sid":"s1","seq":1,"b64":B64.encode(body.as_bytes())}),
+                json!({"t":"resp_end","sid":"s1","seq":2,"status":200,"err_code":""}),
+            ],
+            false,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 200"), "成功单被改状态码：{out}");
+        assert!(out.contains("PONG"), "正文被吃了：{out}");
+    }
+
+    #[tokio::test]
+    async fn a_no_route_404_keeps_404_instead_of_becoming_502() {
+        // 卫星「没有货」那一类：状态码要留着，调用方才知道是路由问题不是引擎故障。
+        let out = render(
+            vec![json!({"t":"resp_end","sid":"s1","seq":0,"status":404})],
+            false,
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 404"), "404 被改成 502：{out}");
+        assert!(out.contains("empty_upstream"), "{out}");
     }
 }
