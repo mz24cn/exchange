@@ -108,9 +108,15 @@ if (opts['from-manifest']) {
     console.error(`清单 ${opts['from-manifest']} 里没有 ${platform} 的 install 块`)
     process.exit(2)
   }
+  // 代入规则必须和前端 parseStubInstall 一字不差：那边把 base / center 的**尾斜杠去掉**
+  // 再填（{{base}}/<文件名> 里那个斜杠是文案自带的）。这个 harness 以前照抄了占位符、
+  // 漏了去斜杠，于是它生成的脚本里是 .../satnet-stub-dist//stubd-... —— 页面不是这样。
+  // 下载照样通（Go 的 FileServer 归一化重复斜杠），所以这条错只会以「测试跑的 URL
+  // 和用户抄到的 URL 不是同一个」的形式暴露，2026-12-31 查另一件事时撞见。
+  const rstrip = (v) => String(v || '').replace(/\/+$/, '')
   const vals = {
-    base: mf.download_base || '',
-    center: mf.default_center_url || '',
+    base: rstrip(mf.download_base),
+    center: rstrip(mf.default_center_url),
     version: mf.version || '',
   }
   lines = raw.lines

@@ -253,7 +253,9 @@ if [ -f "$LIVE" ] && [ -f "$HARNESS" ]; then
 import json, os, subprocess, sys
 mf, dumped = sys.argv[1], sys.argv[2]
 block = json.loads(subprocess.check_output(["python3", os.environ["GEN"], mf]))["linux"]["lines"]
-base = json.load(open(mf, encoding="utf-8")).get("download_base", "")
+base = json.load(open(mf, encoding="utf-8")).get("download_base", "").rstrip("/")
+# 期望值也按前端那条规则去尾斜杠 —— 不这么写的话，清单里多个尾斜杠就会变成
+# 「harness 与生成物不一致」这种看不出所以然的失败
 want = [l.replace("{{base}}", base) for l in block]
 got = open(dumped, encoding="utf-8").read().rstrip("\n").split("\n")
 if got != want:
@@ -264,6 +266,26 @@ if got != want:
       && say_ok "harness --from-manifest 取到的 = install-block.py 的生成物（同一份文案）" \
       || say_no "harness 取到的文案与生成物不一致"
     say_ok "home_install_commands.js 能从清单取 linux 那段"
+    # harness 的**代入规则**也得和前端一致：parseStubInstall 填 {{base}} 前会去尾斜杠
+    # （stub-release.ts:150，配了测试）。harness 以前只照抄了占位符、漏了这条，
+    # 于是它装的脚本里是 //，而用户抄到的是一条斜杠 —— 测的 URL 和用的 URL 不是一个。
+    python3 - "$LIVE" "$TMP/slash-mf.json" "$TMP/slash-h.sh" "$HARNESS" <<'PYS'
+import json, os, subprocess, sys
+live, mfout, dumpout, harness = sys.argv[1:5]
+mf = json.load(open(live, encoding="utf-8"))
+mf["download_base"] = (mf.get("download_base") or "").rstrip("/") + "/"
+json.dump(mf, open(mfout, "w", encoding="utf-8"), ensure_ascii=False)
+subprocess.check_call(["node", harness, "--dump", dumpout, "--platform", "linux",
+                       "--from-manifest", mfout])
+body = open(dumpout, encoding="utf-8").read()
+bad = [l for l in body.splitlines() if "//" in l.split("://", 1)[-1]]
+if bad:
+    for l in bad[:3]:
+        print("  .. 带尾斜杠的 base 让 harness 拼出两斜杠: %s" % l)
+    sys.exit(1)
+PYS
+    [ $? -eq 0 ] && say_ok "harness 代入规则跟前端一致：base 带尾斜杠也拼不出 //" \
+      || say_no "harness 的代入规则和前端不一样（尾斜杠）：测的 URL 不是用户抄的那条"
   else
     say_no "harness --from-manifest 取不到 linux 段：$(head -2 "$TMP/harness.err")"
   fi
