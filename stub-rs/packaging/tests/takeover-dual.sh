@@ -205,6 +205,12 @@ mkdir -p "$(dirname "$UNIT_SYS")"; cp "$UNIT_SRC" "$UNIT_SYS"
 mkdir -p "$STATE_SYS"; printf '老账本\n' > "$STATE_SYS/ledger.jsonl"
 put_bin "$BIN_USER"
 mk_cfg "$CFG_USER" "$SEC_LIVE"
+# gpu-dev 那种真实配置：用户级那份里除了 link_secret 还有 name 和 [[channels]]（上游引擎）。
+cat >> "$CFG_USER" <<'CFGX'
+name = "27-4U"
+[[channels]]
+base = "http://localhost:18080/v1"
+CFGX
 mkdir -p "$STATE_USER"; printf '新账本\n' > "$STATE_USER/ledger.jsonl"
 LIVE_PID=$(start_stub "$BIN_USER" "$CFG_USER" "$STATE_USER")
 t "系统级装：两份各一枚 link_secret"
@@ -222,6 +228,16 @@ if kill -0 "$LIVE_PID" 2>/dev/null; then bad "用户级那个桩没被停（pid 
 absent "$BIN_USER" "用户级可执行文件"
 _M=$(moved_cfg "$CFG_USER"); [ -n "$_M" ] && ok "用户级配置挪成 config.toml.takeover-*（没删）" || bad "没找到 config.toml.takeover-*"
 [ -n "$_M" ] && [ "$(cfg_secret "$_M")" = "$SEC_LIVE" ] && ok "挪走的那份里 link_secret 还在" || bad "挪走时把 link_secret 弄丢了"
+# 这次目标位置本来就有配置，所以是「挪开」而不是「整体搬进来」——那份里的 [[channels]] 不会
+# 自动跟过来，但必须说出来并给一条抄过去的命令，不能让用户第二天发现引擎没了。
+case "$OUT" in *"[[channels]]"*"抄过去"*) ok "把抄 [[channels]] 的话说出口了" ;; *) bad "没提那份里的 [[channels]] 该怎么办" ;; esac
+case "$OUT" in *"sed -n"*) ok "顺手给了抄过去的命令" ;; *) bad "没给抄过去的命令" ;; esac
+# 那条命令不是给人看的装饰——照抄一遍，它得真的能把 [[channels]] 补进新配置。
+_SEDLINE=$(printf '%s\n' "$OUT" | grep -m1 'sed -n')
+[ -n "$_SEDLINE" ] && eval "$(printf '%s' "$_SEDLINE" | sed 's/^ *//')"
+grep -q '^\[\[channels\]\]' "$CFG_SYS" \
+  && ok "照抄那条命令真的把 [[channels]] 补进了新配置" \
+  || bad "抄过去没生效：$CFG_SYS 里没有 [[channels]]（给的命令是「${_SEDLINE}」）"
 absent "$CFG_USER" "用户级配置本体"
 exists "$STATE_SYS/ledger.jsonl" "系统级状态目录里的账本"
 exists "$STATE_USER/ledger.jsonl" "用户级状态目录里的账本"
@@ -252,6 +268,10 @@ echo "== 3. 用户级装、只有系统级那枚有身份：沿用那枚身份�
 sys_reset; home_reset
 SEC_SYS3=$(rand64)
 mk_cfg "$CFG_SYS" "$SEC_SYS3"
+cat >> "$CFG_SYS" <<'CFGX'
+[[channels]]
+base = "http://localhost:18081/v1"
+CFGX
 put_bin "$BIN_SYS"
 mkdir -p "$(dirname "$UNIT_SYS")"; cp "$UNIT_SRC" "$UNIT_SYS"
 t "root + 用户级装（系统级那枚带身份）"
@@ -267,6 +287,9 @@ inlog "disable --now satnet-stubd"
 absent "$BIN_SYS" "系统级可执行文件"
 absent "$UNIT_SYS" "systemd 单元"
 _M=$(moved_cfg "$CFG_SYS"); [ -n "$_M" ] && ok "系统级配置挪成 takeover-*" || bad "系统级配置没挪开"
+# 接管**不整份搬配置**：只接手 link_secret，其余（[[channels]] 之类）明说并给抄过去的命令。
+# 悄悄把另一形态的配置移植过来更危险——里面可能写着上一形态的 state / 日志路径。
+case "$OUT" in *"[[channels]]"*"抄过去"*) ok "那份里的 [[channels]] 说了、给了抄过去的命令" ;; *) bad "没提那份里的 [[channels]]" ;; esac
 _NEW=$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)
 [ -n "$_NEW" ] && kill -0 "$_NEW" 2>/dev/null && ok "这台最终只有一个桩在跑（pid ${_NEW}）" || bad "用户级桩没起来"
 

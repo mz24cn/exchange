@@ -599,7 +599,8 @@ fi
 case "$_pr_st" in 2|3) PRB_SECRET="" ;; esac
 unset _pr_st
 
-SAME_IDENTITY=0; DUAL_CONFLICT=0; KEEP_SECRET=""; KEEP_WHY=""; LOSE_SECRET=""
+SAME_IDENTITY=0; DUAL_CONFLICT=0; KEEP_SECRET=""; KEEP_WHY=""
+LOSE_SECRET=""
 OTH_PIDS=$(scope_pids "$OTH_CFG" "$OTH_STATE")
 TGT_PIDS=$(scope_pids "$CFG" "$STATE_DIR")
 if [ "$OTH_PRESENT" = "1" ]; then
@@ -719,6 +720,15 @@ takeover_apply() {
       _moved="$OTH_CFG.takeover-$(date +%Y%m%d-%H%M%S)"
       if mv "$OTH_CFG" "$_moved" 2>/dev/null; then
         printf '[i ] 那份配置挪开了（没删，里面那条 link_secret 还在）：%s\n' "$_moved"
+        # 挪开的是**整份**配置：link_secret 我们已经接手，但 [[channels]]（引擎 base + key）、
+        # name、models 这些本次新写的配置里没有。不吭声就等于让用户第二天发现「引擎没了」。
+        if grep -q '^\[\[channels\]\]' "$_moved" 2>/dev/null \
+           && ! { [ -f "$CFG" ] && grep -q '^\[\[channels\]\]' "$CFG"; }; then
+          printf '[i ] 那份里还有 [[channels]]（上游引擎那条），本次写的配置里没有 —— 照这条抄过去：\n'
+          # sed 那段程序文本走参数，不走格式串：写在一起时单引号提前闭合，$p 就被当成变量
+          # （set -u 底下直接 p: parameter not set，整条安装在接管中途 exit 2）。
+          printf "     sed -n '%s' %s >> %s\n" '/^\[\[channels\]\]/,$p' "$_moved" "$CFG"
+        fi
       else
         printf '[!] 那份配置挪不动：%s —— 本次仍以%s的配置为准；要清就手动 mv 它。\n' "$OTH_CFG" "$CFG" >&2
       fi
