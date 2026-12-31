@@ -93,10 +93,14 @@ run "备好原地换版目录" env STUB_WEB_DIST="$web" STUB_SKIP_VERIFY=1 \
     bash "$PKG/mirror-manifest-to-center.sh"
 
 # 清单：下载基址换到中心，版本号不变。
+# 喂进去带尾斜杠、落到清单里必须不带尾斜杠（9e15b0b 定的写法：install 块写的是
+# `{{base}}/<文件名>`，清单里留着斜杠就渲染成 `…dist//stubd-…`）。这里曾经按
+# 带斜杠断言，脚本早已 rstrip —— 门禁红在测试这一侧，不是发布这一侧。
 python3 - "$web/satnet-stub-manifest.json" <<'PY' || exit 1
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-assert m["download_base"] == "https://center.example.test/satnet-stub-dist/", m["download_base"]
+assert m["download_base"] == "https://center.example.test/satnet-stub-dist", m["download_base"]
+assert not m["download_base"].endswith("/")
 assert m["version"] == "9.9.9"
 PY
 assert "清单已改指中心" $?
