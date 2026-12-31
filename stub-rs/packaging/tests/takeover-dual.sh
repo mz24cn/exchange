@@ -212,7 +212,7 @@ has "会留在离线节点里"
 [ "$(cfg_secret "$CFG_SYS")" = "$SEC_LIVE" ] \
   && ok "写进系统级配置的是正在跑那枚（不是旧那枚）" \
   || bad "身份挑错了：落盘的是 $(pfx "$(cfg_secret "$CFG_SYS")")…，应为 $(pfx "$SEC_LIVE")…"
-if kill -0 "$LIVE_PID" 2>/dev/null; then bad "用户级那个桩没被停（pid $LIVE_PID）"; else ok "用户级那个桩被停掉了"; fi
+if kill -0 "$LIVE_PID" 2>/dev/null; then bad "用户级那个桩没被停（pid ${LIVE_PID}）"; else ok "用户级那个桩被停掉了"; fi
 absent "$BIN_USER" "用户级可执行文件"
 _M=$(moved_cfg "$CFG_USER"); [ -n "$_M" ] && ok "用户级配置挪成 config.toml.takeover-*（没删）" || bad "没找到 config.toml.takeover-*"
 [ -n "$_M" ] && [ "$(cfg_secret "$_M")" = "$SEC_LIVE" ] && ok "挪走的那份里 link_secret 还在" || bad "挪走时把 link_secret 弄丢了"
@@ -262,7 +262,7 @@ absent "$BIN_SYS" "系统级可执行文件"
 absent "$UNIT_SYS" "systemd 单元"
 _M=$(moved_cfg "$CFG_SYS"); [ -n "$_M" ] && ok "系统级配置挪成 takeover-*" || bad "系统级配置没挪开"
 _NEW=$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)
-[ -n "$_NEW" ] && kill -0 "$_NEW" 2>/dev/null && ok "这台最终只有一个桩在跑（pid $_NEW）" || bad "用户级桩没起来"
+[ -n "$_NEW" ] && kill -0 "$_NEW" 2>/dev/null && ok "这台最终只有一个桩在跑（pid ${_NEW}）" || bad "用户级桩没起来"
 
 echo "== 4. --no-takeover：照装，但另一形态那份留着且把话说清楚"
 sys_reset; home_reset
@@ -292,9 +292,9 @@ t "后台进程形态重装（换二进制）"
 run_install --run --setup-key "$TEST_SK"
 code_is 0
 has "停掉本形态还在跑的桩进程"
-if kill -0 "$OLD_PID" 2>/dev/null; then bad "老进程还在（pid $OLD_PID）——磁盘新的、进程旧的"; else ok "老进程被停掉"; fi
+if kill -0 "$OLD_PID" 2>/dev/null; then bad "老进程还在（pid ${OLD_PID}）——磁盘新的、进程旧的"; else ok "老进程被停掉"; fi
 NEW_PID=$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)
-[ -n "$NEW_PID" ] && kill -0 "$NEW_PID" 2>/dev/null && ok "新进程起来了（pid $NEW_PID）" || bad "新进程没起来"
+[ -n "$NEW_PID" ] && kill -0 "$NEW_PID" 2>/dev/null && ok "新进程起来了（pid ${NEW_PID}）" || bad "新进程没起来"
 [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && ok "换的是新进程" || bad "pid 没变，等于没重启"
 
 echo "== 6. --no-start：只落文件，不动还在跑的进程，但要说出口"

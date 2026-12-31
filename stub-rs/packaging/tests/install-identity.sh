@@ -686,8 +686,8 @@ OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/
 code_is 0
 has "停掉本形态还在跑的桩进程"
 UPID2="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
-if [ -n "$UPID2" ] && kill -0 "$UPID2" 2>/dev/null; then ok "换成了新进程（pid $UPID2 活着）"; else bad "新进程没起来（pid 文件：$UPID2）：$(printf '%s' "$OUT" | tail -3 | tr '\n' ' ')"; fi
-if [ -n "$UPID" ] && kill -0 "$UPID" 2>/dev/null; then bad "老进程还在（pid $UPID）——这台同时跑着两个桩"; else ok "老进程被停掉了"; fi
+if [ -n "$UPID2" ] && kill -0 "$UPID2" 2>/dev/null; then ok "换成了新进程（pid $UPID2 活着）"; else bad "新进程没起来（pid 文件：${UPID2}）：$(printf '%s' "$OUT" | tail -3 | tr '\n' ' ')"; fi
+if [ -n "$UPID" ] && kill -0 "$UPID" 2>/dev/null; then bad "老进程还在（pid ${UPID}）——这台同时跑着两个桩"; else ok "老进程被停掉了"; fi
 [ -n "$UPID2" ] && kill "$UPID2" 2>/dev/null || true
 sleep 1
 t "进程起来又退：--run 必须失败、贴日志尾巴、不留 pid 文件"
