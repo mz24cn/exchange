@@ -44,7 +44,9 @@ dest, d, ver = sys.argv[1:4]
 m = json.load(open(dest, encoding="utf-8"))
 errs = []
 if m.get("version") != ver: errs.append(f"version={m.get('version')}")
-if m.get("download_base") != "https://c.example/dist/": errs.append(f"download_base={m.get('download_base')}")
+# 传进来带尾斜杠，出去必须不带（9e15b0b 那次归一化的一条）：抄命令那条路只有安装器会剥斜杠，
+# download_base 带斜杠 + 代码里写 "{{base}}/stubd-..." 就是 //stubd-...，用户抄下来不好认。
+if m.get("download_base") != "https://c.example/dist": errs.append(f"download_base={m.get('download_base')}")
 if not m.get("default_center_url", "").startswith(("wss://", "ws://")): errs.append("default_center_url 不像 ws(s)")
 tg = {a["target"] for a in m.get("artifacts", [])}
 need = {"linux-arm64","linux-x86_64","macos-arm64","macos-x86_64","windows-x86_64"}

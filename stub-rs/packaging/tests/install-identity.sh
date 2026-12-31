@@ -677,12 +677,18 @@ case "$OUT" in *"--account"*) bad "提示里还出现废弃参数 --account" ;; 
 UPID="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
 if [ -n "$UPID" ] && kill -0 "$UPID" 2>/dev/null; then ok "pid $UPID 活着"; else bad "pid 文件里的进程不在"; fi
 [ -s "$STATE_USER/stubd.log" ] && ok "日志写进状态目录" || bad "日志没写"
-t "同一台再跑一次 --run：不拉第二个进程"
-OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
-case "$OUT" in *"已经在跑"*) ok "含「已经在跑」" ;; *) bad "没有识别出已在运行：$OUT" ;; esac
+t "同一台再跑一次 --run：一台只留一个进程（换完二进制重新起）"
+# 0.1.32 起这条改了：以前 start_background 看见 pid 文件就报「已经在跑」直接返回，于是升级
+# 完跑着的还是换掉之前那份二进制 —— 磁盘新的、进程旧的，最容易被当成「升级没用」。
+# 现在先把本形态那个停掉再拉新的。这里钉的是：老进程没了、最终只有一个活着的进程
+# （pid 该变，因为那是新起的一个，不是「拉了第二个」）。
+OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run 2>&1); CODE=$?
+code_is 0
+has "停掉本形态还在跑的桩进程"
 UPID2="$(cat "$STATE_USER/stubd.pid" 2>/dev/null || true)"
-[ "$UPID2" = "$UPID" ] && ok "pid 没变（没拉第二个）" || bad "拉了第二个进程：$UPID → $UPID2"
-[ -n "$UPID" ] && kill "$UPID" 2>/dev/null || true
+if [ -n "$UPID2" ] && kill -0 "$UPID2" 2>/dev/null; then ok "换成了新进程（pid $UPID2 活着）"; else bad "新进程没起来（pid 文件：$UPID2）：$(printf '%s' "$OUT" | tail -3 | tr '\n' ' ')"; fi
+if [ -n "$UPID" ] && kill -0 "$UPID" 2>/dev/null; then bad "老进程还在（pid $UPID）——这台同时跑着两个桩"; else ok "老进程被停掉了"; fi
+[ -n "$UPID2" ] && kill "$UPID2" 2>/dev/null || true
 sleep 1
 t "进程起来又退：--run 必须失败、贴日志尾巴、不留 pid 文件"
 home_reset
@@ -806,12 +812,20 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   OUT=$(PATH="$WORK/fakebin:$PATH" HOME="$WORK/home" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
   code_is 0
   has "本次形态：常驻服务（本次自动选的"
-  has "把它接到 /etc/stubd/config.toml"
+  has "只有另一形态那枚有身份"
   exists "/etc/stubd/config.toml" "系统级配置"
   [ "$(cfg_get link_secret /etc/stubd/config.toml)" = "$KEEP" ] \
     && ok "系统级配置里就是原来那条 link_secret（中心那边还是同一个节点）" \
     || bad "系统级配置里的 secret 不是原来那条：$(cfg_get link_secret /etc/stubd/config.toml)"
-  [ "$(cfg_get link_secret "$CFG_USER")" = "$KEEP" ] && ok "用户级那份照旧留着（同一条，不拆成两台）" || bad "用户级那份被动过"
+  # 0.1.32 起这里不再是「两边都留着同一条」：另一形态那份当场停掉、可执行摘掉、配置挪成
+  # config.toml.takeover-*（不删，那枚 secret 还在里面）。留着它 = 第二台还在原地，能被启动、
+  # 能连中心，中心那边同一个节点接两次。
+  [ ! -e "$CFG_USER" ] && ok "用户级那份不在原地了（挪成 takeover-*）" || bad "用户级那份还在原地（一台不留两份）"
+  _mv=""
+  for _f in "$CFG_USER".takeover-*; do [ -e "$_f" ] && _mv="$_f"; done
+  [ -n "$_mv" ] && [ "$(cfg_get link_secret "$_mv")" = "$KEEP" ] \
+    && ok "挪走的那份里 link_secret 还在（没删）" || bad "没找到挪走的那份，或里面的 secret 丢了"
+  [ ! -x "$WORK/home/.local/bin/stubd" ] && ok "用户级那个可执行被摘掉了" || bad "用户级可执行还在（一台两个桩）"
   grep -q '本机生成' /dev/null || true
   hasnt "已现场生成 link_secret" "没有偷偷生成第二条身份"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi

@@ -71,6 +71,15 @@
 #              旧档案（渠道行、历史结算、逐模型的供给选择）接不上。第一次装请去掉
 #              --update 并带 --setup-key。节点在中心被删过也要原身份回来就用它 ——
 #              中心认的是 link_secret 本身，删过的档案也会被接回去。
+#   --no-takeover  明知这台还有另一形态的桩（用户级 / 系统级各一份）也照装，不停不挪。
+#              默认行为是反的：装之前先认出另一份，停掉它的进程、摘掉它的服务单元、
+#              删掉它的可执行文件、把那份配置挪成 config.toml.takeover-<时间戳>，
+#              两条 link_secret 不一样时留「正在跑的那一条」（中心认的就是它）。
+#              状态目录（账本）永远不删。不加这个参数就不用管 —— 装完只有一份。
+#   --root-prefix 只给造镜像 / 测试用：把系统级那套落到 <前缀> 下面（<前缀>/etc/stubd、
+#              <前缀>/usr/local/bin/stubd、<前缀>/var/lib/stubd、
+#              <前缀>/etc/systemd/system/satnet-stubd.service），且不 enable、不启动 ——
+#              那个前缀是「将来才会成为根」的目录，现在碰它的服务管理器没有意义。
 #   --account  已废弃（以前靠账号名定归属，中心会把节点挂到默认账号头上）。带上不报错，
 #              只提示忽略；归属现在只由 --setup-key 决定，改它换不了归属。
 #   macOS 怎么拿包：curl -LO <install.sh 地址>，然后 bash ./<那个文件> —— 跟 Linux 一样，
@@ -131,7 +140,7 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
-SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0; NEW_IDENTITY=0; UPDATE=0
+SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0; NEW_IDENTITY=0; UPDATE=0; NO_TAKEOVER=0; ADOPTED=0; ROOT_PREFIX=""
 # 带没带过参数？只在「一个参数都没有」时打印说明（见下面 SEEN_ARG 那段）。用「循环前
 # 看一眼 $#」而不是「循环里置位」：--secret 这类分支自己会 shift，置位点会漏。
 # 用 if 而不是 `[ $# -gt 0 ] && SEEN_ARG=1`：脚本开头是 set -eu，条件不成立时这条顶层
@@ -162,6 +171,17 @@ while [ $# -gt 0 ]; do
     --name) [ $# -ge 2 ] || { echo "[err] --name 后面要跟值" >&2; exit 2; }; NAME="$2"; shift ;;
     --device) [ $# -ge 2 ] || { echo "[err] --device 后面要跟值" >&2; exit 2; }; DEVICE="$2"; shift ;;
     --uninstall) UNINSTALL=1 ;;
+    # 见头部 --no-takeover：默认会停掉并挪走另一形态那份，这个参数是「我知道，别动它」。
+    --no-takeover) NO_TAKEOVER=1 ;;
+    # 见头部 --root-prefix：只落文件到某个前缀（造镜像 / 测试用），不碰服务管理器。
+    --root-prefix)
+      [ $# -ge 2 ] || { echo "[err] --root-prefix 后面要跟目录" >&2; exit 2; }
+      case "$2" in
+        /*) : ;;
+        *) echo "[err] --root-prefix 要的是绝对路径（它就是那台机器将来的根），现在给的是 $2" >&2; exit 2 ;;
+      esac
+      ROOT_PREFIX="${2%/}"
+      shift ;;
     # --no-start 是「形态」之外的修饰：照样决定装到哪（有 systemd 就还是 /etc + 单元文件），
     # 只是不 enable、不启动。给「自己拼镜像、想让桩当容器 PID 1」的人留一条不落半注册状态的路。
     --no-start) NO_START=1 ;;
@@ -173,6 +193,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# --root-prefix 定的是「系统级那一套住在哪个前缀下」，跟本次装哪一层是两件事：
+#   --root-prefix X                → 顺带按 --system 装（只落文件，将来的根不 enable 不启动）
+#   --root-prefix X --run          → 本次装用户级，但系统级那一份住在 X 下（接管/清理照旧）
+# 前缀里的那个根还没成为根，现在这台机器的 systemd 不会去跑那个目录里的单元。
+if [ -n "$ROOT_PREFIX" ] && [ "$RUN" != "1" ] && [ "$SYSTEM" != "1" ]; then
+  SYSTEM=1
+fi
 
 # 什么都不带 = 打印参数说明，不是硬装。自解压外壳也走这一条：外层解完包把参数原样
 # 转交进来，用户少打一个 --setup-key 就会在这里停住，而不是当场生成一枚新 link_secret
@@ -269,9 +297,18 @@ fi
 # 用户态走 stubd 自己的默认路径（XDG_CONFIG_HOME 优先，否则 ~/.config/stubd）；
 # 只有 --system 才用 /etc/stubd（systemd 单元 / launchd plist 里写死的就是它）。
 : "${HOME:?HOME 未设置，无法定位配置与状态目录（--system 也要用它兜底）}"
+if [ -n "$ROOT_PREFIX" ]; then
+  [ -d "$ROOT_PREFIX" ] || { echo "[err] --root-prefix 指向的目录不存在：$ROOT_PREFIX" >&2; exit 2; }
+  if [ "$SYSTEM" = "1" ]; then
+    # 前缀是「将来才成为根」的目录：这一趟只落文件。enable / 启动都算越界 ——
+    # 现在这台机器的 systemd 不会去跑那个目录里的单元。
+    NO_START=1
+    MODE_NOTE="只落文件（--root-prefix ${ROOT_PREFIX}，不 enable、不启动）"
+  fi
+fi
 if [ "$SYSTEM" = "1" ]; then
-  CFG="/etc/stubd/config.toml"; DEST_BIN="/usr/local/bin/stubd"
-  STATE_DIR="/var/lib/stubd"; PROTECT_DIR="/etc/stubd"
+  CFG="$ROOT_PREFIX/etc/stubd/config.toml"; DEST_BIN="$ROOT_PREFIX/usr/local/bin/stubd"
+  STATE_DIR="$ROOT_PREFIX/var/lib/stubd"; PROTECT_DIR="$ROOT_PREFIX/etc/stubd"
 else
   CFG="${XDG_CONFIG_HOME:-$HOME/.config}/stubd/config.toml"; DEST_BIN="$HOME/.local/bin/stubd"
   # 状态目录跟 stubd 自己的口径一致（XDG_STATE_HOME 优先，否则 ~/.local/share），
@@ -395,13 +432,24 @@ for _pair in "account=${ACCOUNT:-}" "setup-key=${SETUP_KEY:-}" "secret=${SECRET:
 done
 unset _pair _value
 
+# 两份各自的坐标（--root-prefix 只挪系统级那三个 + 单元文件）。这一段排在卸载分支之前，
+# 因为 --uninstall 也要用它们：只本次这一份被摘，另一形态那份要当场说出口。
+INST_UNIT="$ROOT_PREFIX/etc/systemd/system/satnet-stubd.service"
+INST_PLIST="$ROOT_PREFIX/Library/LaunchDaemons/com.satnet.stubd.plist"
+SYS_CFG="$ROOT_PREFIX/etc/stubd/config.toml"
+SYS_BIN="$ROOT_PREFIX/usr/local/bin/stubd"
+SYS_STATE="$ROOT_PREFIX/var/lib/stubd"
+USR_BIN="$HOME/.local/bin/stubd"
+# 跟 0) 里用户态 STATE_DIR 同一个算法，两边不能各写一份。
+USR_STATE="${XDG_STATE_HOME:-$HOME/.local/share}/stubd"
+
 # 卸载不需要身份：account / link_secret 那一两行坏没坏，都不该妨碍把服务停掉、把单元删掉。
 # （反过来才要紧：装东西之前必须先把身份读明白，见下面第 1 步。）配置和状态目录是故意留着的，
 # 这台机器在中心的身份就在配置文件里那行 link_secret，删了它等于抹掉这台机器的历史。
 if [ "$UNINSTALL" = "1" ]; then
   # 先停 --run 起的后台进程：卸载脚本删的是二进制与单元，进程还活着就会一直握着旧配置跑。
-  for _pf in "/var/lib/stubd/stubd.pid" "${HOME%/}/.local/share/stubd/stubd.pid" \
-             "${HOME%/}/.local/state/stubd/stubd.pid"; do
+  for _pf in "$SYS_STATE/stubd.pid" "${HOME%/}/.local/share/stubd/stubd.pid" \
+             "${HOME%/}/.local/state/stubd/stubd.pid" "$USR_STATE/stubd.pid"; do
     if [ -f "$_pf" ]; then
       _pid="$(cat "$_pf" 2>/dev/null || true)"
       if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
@@ -416,19 +464,288 @@ if [ "$UNINSTALL" = "1" ]; then
   unset _pf _pid
   if have_systemd; then
     systemctl disable --now satnet-stubd 2>/dev/null || true
-    rm -f /etc/systemd/system/satnet-stubd.service
+    rm -f "$INST_UNIT"
     systemctl daemon-reload 2>/dev/null || true
     echo "[ok] 已移除 systemd 单元（$CFG 与 $STATE_DIR 保留）"
   fi
-  if [ "$(uname -s)" = "Darwin" ] && [ -f /Library/LaunchDaemons/com.satnet.stubd.plist ]; then
+  if [ "$(uname -s)" = "Darwin" ] && [ -f "$INST_PLIST" ]; then
     launchctl bootout system/com.satnet.stubd 2>/dev/null || launchctl remove com.satnet.stubd 2>/dev/null || true
-    rm -f /Library/LaunchDaemons/com.satnet.stubd.plist
+    rm -f "$INST_PLIST"
     echo "[ok] 已移除 LaunchDaemon（$CFG 与 $STATE_DIR 保留）"
   fi
   echo "[next] 配置和状态目录是故意留着的：$PROTECT_DIR / $STATE_DIR"
   echo "[next] 这台机器在中心的身份就是配置里的 link_secret（本机没有单独的 identity 文件）"
   echo "[next] 真要彻底清除：rm -rf $PROTECT_DIR ${STATE_DIR}（先确认中心侧历史结算不再需要它）"
+  # 只本次这一份被摘了。另一形态那份还在的话必须当场说：否则「卸了一次、还剩一台在跑」
+  # 是最难查的一种残留（中心那边它照样在线、照样出结算行）。
+  if [ "$SYSTEM" = "1" ] && { [ -f "$USER_CFG" ] || [ -x "$USR_BIN" ]; }; then
+    echo "[!] 这台还有一份用户级的桩没动：$USR_BIN / $USER_CFG" >&2
+    echo "[!]    要一并卸掉：不带 --system 重跑本脚本加 --uninstall（在它那个账号下跑）" >&2
+  elif [ "$SYSTEM" != "1" ] && { [ -f "$SYS_CFG" ] || [ -x "$SYS_BIN" ] || [ -f "$INST_UNIT" ]; }; then
+    echo "[!] 这台还有一份系统级的桩没动：$SYS_BIN / $SYS_CFG / $INST_UNIT" >&2
+    echo "[!]    要一并卸掉：sudo $0 --uninstall --system" >&2
+  fi
   exit 0
+fi
+
+# ---------------- 0.5) 这台已经有桩了吗：先认出来，再决定停谁 ----------------
+# 只有一种形状会出事：用户级和系统级各装了一份。同一形态重装不会重复（同一个可执行
+# 文件、同一个配置文件，所以正常升级本来就只有一份）。gpu-dev 2026-12-31 那次是：
+# 先不带 sudo 装成用户级（~/.config/stubd + ~/.local/bin，注册成一条 link_secret），
+# 后来带 sudo 装系统级 —— /etc/stubd 里还躺着 0.1.25 那条 link_secret。中心按
+# link_secret 认节点，于是这台在中心那边是**两台**：一台在线、一台永远离线
+# （node-308b6c9f4f6e 留了 751 行结算但 payout=0），而操作者只记得自己「装了一次」。
+#
+# 所以这里把「已有桩」当一等输入：认出来 → 挑该留的那条身份 → 停掉并挪走另一份。
+# 分两步走是有原因的：probe 只读，排在身份闸门之前（缺 setup-key 时必须零副作用，
+# 但「这台会有两台」这种话要当场说出口，该硬停的当场硬停）；apply 排在落盘之前，
+# 真停进程 / 摘单元 / 挪配置都在那儿做。
+# 状态目录（账本、链路证据）永远不删，只报路径 —— 那是钱的历史。
+# 两份各自的坐标（INST_UNIT / SYS_* / USR_*）在上面 --uninstall 分支之前就已经定好了。
+
+if [ "$SYSTEM" = "1" ]; then
+  TGT_SCOPE="系统级"; OTH_SCOPE="用户级"
+  OTH_CFG="$USER_CFG"; OTH_BIN="$USR_BIN"; OTH_STATE="$USR_STATE"; OTH_UNIT=""
+else
+  TGT_SCOPE="用户级"; OTH_SCOPE="系统级"
+  OTH_CFG="$SYS_CFG"; OTH_BIN="$SYS_BIN"; OTH_STATE="$SYS_STATE"; OTH_UNIT="$INST_UNIT"
+fi
+
+# 某一份的桩进程：pid 文件那条 + 命令行那条，去重。systemd 起的那条也带
+# --config <路径>，所以命令行这条对两种形态都管用（没 pgrep 的机器只看 pid 文件）。
+pids_of() { # $1=配置文件 $2=状态目录
+  _c="$1"; _s="$2"; _list=""; _seen=" "
+  if [ -f "$_s/stubd.pid" ]; then
+    _p=$(LC_ALL=C tr -dc '0-9' < "$_s/stubd.pid" 2>/dev/null || true)
+    if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then _list="$_list $_p"; fi
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    for _p in $(pgrep -f "stubd --config $_c" 2>/dev/null || true); do
+      if [ "$_p" = "$$" ]; then continue; fi
+      if kill -0 "$_p" 2>/dev/null; then _list="$_list $_p"; fi
+    done
+  fi
+  for _p in $_list; do
+    case "$_seen" in *" $_p "*) continue ;; esac
+    _seen="$_seen $_p "
+    printf '%s\n' "$_p"
+  done
+  return 0
+}
+scope_pids() { pids_of "$1" "$2" | tr '\n' ' ' | sed 's/[[:space:]]*$//'; }
+alive_desc() {
+  _ap=$(scope_pids "$1" "$2")
+  if [ -n "$_ap" ]; then printf '在跑（pid %s）' "$(printf '%s' "$_ap" | tr ' ' ',')"; else printf '没在跑'; fi
+  return 0
+}
+sec_prefix() { printf '%s' "$1" | cut -c1-8; }
+
+OTH_PRESENT=0
+for _f in "$OTH_CFG" "$OTH_BIN" "$OTH_UNIT"; do
+  if [ -e "$_f" ]; then OTH_PRESENT=1; fi
+done
+if [ "$(uname -s)" = "Darwin" ] && [ -e "$INST_PLIST" ] && [ "$SYSTEM" != "1" ]; then
+  OTH_PRESENT=1
+fi
+
+OTH_SECRET=""; OTH_SECRET_ST=1
+if [ "$OTH_PRESENT" = "1" ]; then
+  toml_get link_secret "$OTH_CFG" || OTH_SECRET_ST=$?
+  OTH_SECRET="$TOML_VAL"
+  if is_placeholder_secret "$OTH_SECRET"; then OTH_SECRET=""; fi
+  case "$OTH_SECRET_ST" in
+    2) die_value "另一形态那份配置（${OTH_CFG}）里有不止一条 link_secret：哪条生效判定不了，也不会挑一条搬进 ${CFG}。先删掉重复的那行再装（本次没装、没改任何文件）。" ;;
+    3) die_value "另一形态那份配置（${OTH_CFG}）里有 link_secret 这行但读不出取值（没引号 / 引号没闭合 / 引号后还有别的东西）。不猜、也不挪 —— 猜错等于这台换了身份。先修好那个文件（本次没装、没改任何文件）。" ;;
+    *) : ;;
+  esac
+fi
+
+# 该留哪条身份：正在跑的那一份赢（中心认的就是它，历史结算也接在它身上）；
+# 都没跑就看配置文件谁新近改过；再平手就留目标形态这条。
+# 目标那一份的 link_secret 要在这里自己读一遍，不能等下面第 1 步：第 1 步排在 0.5) 后面，
+# 到那一步 CFG_SECRET 才被填上，probe 拿到的一直是空值 —— 于是「两份各有一枚、挑该留的那枚」
+# 这条判断根本走不到，留下的会是另一形态那条（gpu-dev 那种：把 0.1.25 的旧身份留下、把正在跑的
+# 那条扔了，正好反了）。读不出 / 重复留给第 1 步去 die（那边话术完整），这里只当「认不出」。
+PRB_SECRET=""; _pr_st=1
+if [ -f "$CFG" ]; then
+  toml_get link_secret "$CFG" || _pr_st=$?
+  PRB_SECRET="$TOML_VAL"
+  if is_placeholder_secret "$PRB_SECRET"; then PRB_SECRET=""; fi
+fi
+case "$_pr_st" in 2|3) PRB_SECRET="" ;; esac
+unset _pr_st
+
+SAME_IDENTITY=0; DUAL_CONFLICT=0; KEEP_SECRET=""; KEEP_WHY=""; LOSE_SECRET=""
+OTH_PIDS=$(scope_pids "$OTH_CFG" "$OTH_STATE")
+TGT_PIDS=$(scope_pids "$CFG" "$STATE_DIR")
+if [ "$OTH_PRESENT" = "1" ]; then
+  if [ -n "$PRB_SECRET" ] && [ -n "$OTH_SECRET" ]; then
+    if [ "$PRB_SECRET" = "$OTH_SECRET" ]; then
+      SAME_IDENTITY=1
+    else
+      DUAL_CONFLICT=1
+      if [ -n "$OTH_PIDS" ] && [ -z "$TGT_PIDS" ]; then
+        KEEP_SECRET="$OTH_SECRET"; KEEP_WHY="正在跑的那一份（另一形态）"
+      elif [ -n "$TGT_PIDS" ] && [ -z "$OTH_PIDS" ]; then
+        KEEP_SECRET="$CFG_SECRET"; KEEP_WHY="正在跑的那一份（本次要装的位置）"
+      elif [ "$OTH_CFG" -nt "$CFG" ]; then
+        KEEP_SECRET="$OTH_SECRET"; KEEP_WHY="配置文件更新近的一份（两边都没在跑）"
+      else
+        KEEP_SECRET="$PRB_SECRET"; KEEP_WHY="配置文件更新近的一份（两边都没在跑）"
+      fi
+      if [ "$KEEP_SECRET" = "$OTH_SECRET" ]; then LOSE_SECRET="$PRB_SECRET"; else LOSE_SECRET="$OTH_SECRET"; fi
+    fi
+  elif [ -z "$PRB_SECRET" ] && [ -n "$OTH_SECRET" ]; then
+    KEEP_SECRET="$OTH_SECRET"; KEEP_WHY="只有另一形态那份有身份"
+  fi
+fi
+
+if [ "$OTH_PRESENT" = "1" ]; then
+  {
+    printf '[!!] 这台已经有桩了：%s 形态装过一份，本次要装的是%s形态。\n' "$OTH_SCOPE" "$TGT_SCOPE"
+    printf '     %s：可执行 %s，配置 %s（%s）\n' "$OTH_SCOPE" "$OTH_BIN" "$OTH_CFG" "$(alive_desc "$OTH_CFG" "$OTH_STATE")"
+    if [ -n "$OTH_UNIT" ] && [ -f "$OTH_UNIT" ]; then
+      printf '       还挂着服务单元：%s\n' "$OTH_UNIT"
+    fi
+    printf '     %s：可执行 %s，配置 %s（%s）\n' "$TGT_SCOPE" "$DEST_BIN" "$CFG" "$(alive_desc "$CFG" "$STATE_DIR")"
+  }
+  if [ "$DUAL_CONFLICT" = "1" ]; then
+    {
+      printf '[!!] 两份的 link_secret 不是同一条 —— 中心那边这就是两台机器。\n'
+      printf '     %s那条开头 %s…，%s那条开头 %s…\n' "$OTH_SCOPE" "$(sec_prefix "$OTH_SECRET")" "$TGT_SCOPE" "$(sec_prefix "$PRB_SECRET")"
+      printf '     留的是开头 %s… 那条，判据：%s。\n' "$(sec_prefix "$KEEP_SECRET")" "$KEEP_WHY"
+      printf '     另一条（开头 %s…）在中心那边会留在离线节点里：要清就在中心的节点页删掉它，\n' "$(sec_prefix "$LOSE_SECRET")"
+      printf '     留着也只是历史记录，不会再有结算（它不再连中心）。\n'
+    } >&2
+  elif [ "$SAME_IDENTITY" = "1" ]; then
+    printf '[i ] 另一形态那份用的是同一条 link_secret（同一个节点）：停掉它、挪走它的可执行文件与单元，不留两个进程。\n'
+  elif [ -z "$PRB_SECRET" ] && [ -n "$OTH_SECRET" ]; then
+    # 本次这个位置全新、身份在另一形态那儿：沿用那枚，不在新位置现生成第二枚。
+    # 现生成的后果是中心那边多一台（旧那份的渠道、历史结算、逐模型供给选择全接不上）。
+    printf '[i ] 只有另一形态那枚有身份：本次沿用开头 %s… 那条，不在新位置现生成第二枚。\n' "$(sec_prefix "$OTH_SECRET")"
+  elif [ -z "$OTH_SECRET" ]; then
+    printf '[i ] 另一形态那份没有 link_secret（没登记过的残留）：一并停掉挪走。\n'
+  fi
+fi
+
+# 非 root 撞上「另一形态是系统级、这份没登记过」：这份要现生成一枚 link_secret，
+# 中心那边就会多出一台机器，而系统级那份还带着它自己的身份在跑 —— 这时候装成功
+# 比装失败更坏。硬停，给出路。
+if [ "$OTH_PRESENT" = "1" ] && [ "$NO_TAKEOVER" = "0" ] && [ "$OTH_SCOPE" = "系统级" ] && [ "$(id -u)" != "0" ]; then
+  {
+    printf '[err] 这台已经有系统级的桩（%s / %s），而这次不带 root：那一份摘不掉。\n' "$OTH_CFG" "$SYS_BIN" >&2
+    printf '      接着装下去 = 中心那边多出一台机器（两份各自一枚 link_secret），所以本次停手。\n' >&2
+    printf '      要把它接过来（沿用它那枚 link_secret，只换程序）：sudo 重跑本脚本，不带 --run。\n' >&2
+    printf '      确实要两台并存（少见）：再加 --no-takeover。\n' >&2
+    printf '      本次没装、没改任何文件。\n' >&2
+  }
+  exit 2
+fi
+
+# 只读探测到此为止。真动手（停进程 / 摘单元 / 挪配置）在 5) 落盘之前，见 takeover_apply。
+takeover_apply() {
+  if [ "$OTH_PRESENT" = "1" ] && [ "$NO_TAKEOVER" = "0" ]; then
+    _op=$(scope_pids "$OTH_CFG" "$OTH_STATE")
+    if [ -n "$_op" ]; then
+      printf '[i ] 先停掉%s形态还在跑的桩进程：%s\n' "$OTH_SCOPE" "$(printf '%s' "$_op" | tr ' ' ',')"
+      for _p in $_op; do kill "$_p" 2>/dev/null || true; done
+      _i=0
+      while [ "$_i" -lt 5 ]; do
+        _i=$((_i + 1)); _left=""
+        for _p in $_op; do
+          if kill -0 "$_p" 2>/dev/null; then _left="$_left $_p"; fi
+        done
+        if [ -z "$_left" ]; then break; fi
+        sleep 1
+      done
+      if [ -n "$_left" ]; then
+        printf '[!] 收到 TERM 还没退的：%s —— 本次对它 kill -9。\n' "$(printf '%s' "$_left" | tr ' ' ',')" >&2
+        for _p in $_left; do kill -9 "$_p" 2>/dev/null || true; done
+      fi
+    fi
+    if [ "$OTH_SCOPE" = "系统级" ] && [ "$(id -u)" = "0" ]; then
+      if have_systemd; then
+        systemctl disable --now satnet-stubd >/dev/null 2>&1 || true
+        rm -f "$INST_UNIT" 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        printf '[i ] 已摘掉系统级单元（%s）。\n' "$INST_UNIT"
+        if [ -d "$ROOT_PREFIX/etc/systemd/system/satnet-stubd.service.d" ]; then
+          printf '[!] 还有个 drop-in 目录没动：%s（要留就留着，要清就 rm -rf 它）\n' "$ROOT_PREFIX/etc/systemd/system/satnet-stubd.service.d" >&2
+        fi
+      elif [ "$(uname -s)" = "Darwin" ] && [ -e "$INST_PLIST" ]; then
+        launchctl bootout system/com.satnet.stubd 2>/dev/null || launchctl remove com.satnet.stubd 2>/dev/null || true
+        rm -f "$INST_PLIST" 2>/dev/null || true
+        printf '[i ] 已摘掉 LaunchDaemon（%s）。\n' "$INST_PLIST"
+      fi
+      rm -f "$SYS_BIN" 2>/dev/null || true
+      printf '[i ] 已删掉%s的可执行文件：%s\n' "$OTH_SCOPE" "$SYS_BIN"
+    elif [ "$OTH_SCOPE" = "系统级" ]; then
+      printf '[!] 摘不掉系统级那一份（不是 root）：%s / %s —— 手动：sudo systemctl disable --now satnet-stubd && sudo rm -f %s %s\n' "$OTH_CFG" "$SYS_BIN" "$INST_UNIT" "$SYS_BIN" >&2
+    else
+      if [ -e "$OTH_BIN" ]; then
+        if rm -f "$OTH_BIN" 2>/dev/null; then
+          printf '[i ] 已删掉%s的可执行文件：%s\n' "$OTH_SCOPE" "$OTH_BIN"
+        else
+          printf '[!] 删不掉 %s（不是这个目录的主人？）：sudo rm -f %s\n' "$OTH_BIN" "$OTH_BIN" >&2
+        fi
+      fi
+    fi
+    rm -f "$OTH_STATE/stubd.pid" 2>/dev/null || true
+    if [ -f "$OTH_CFG" ]; then
+      _moved="$OTH_CFG.takeover-$(date +%Y%m%d-%H%M%S)"
+      if mv "$OTH_CFG" "$_moved" 2>/dev/null; then
+        printf '[i ] 那份配置挪开了（没删，里面那条 link_secret 还在）：%s\n' "$_moved"
+      else
+        printf '[!] 那份配置挪不动：%s —— 本次仍以%s的配置为准；要清就手动 mv 它。\n' "$OTH_CFG" "$CFG" >&2
+      fi
+    fi
+    printf '[i ] 两边的状态目录都留着（账本与链路证据在这儿）：%s / %s\n' "$OTH_STATE" "$STATE_DIR"
+  elif [ "$OTH_PRESENT" = "1" ]; then
+    {
+      printf '[!] --no-takeover：%s形态那份没动（%s / %s）。\n' "$OTH_SCOPE" "$OTH_CFG" "$OTH_BIN" >&2
+      if [ -n "$OTH_SECRET" ]; then
+        printf '[!]   本次这份沿用的是它那枚 link_secret（开头 %s…）：两边同一枚 = 中心那边同一个节点接两次，\n' "$(sec_prefix "$OTH_SECRET")" >&2
+        printf '[!]   只能有一份在跑。真要两台并存，本次这份得带自己的 --secret（中心那边先给这台建好档案）。\n' >&2
+      else
+        printf '[!]   那份没有 link_secret（没登记过的残留），中心那边看不到它；留着只是一份没人用的文件。\n' >&2
+      fi
+    }
+  fi
+  # 同一形态的后台进程也要停：start_background 看见 pid 文件在就直接报「已经在跑」，
+  # 于是升级完跑着的还是旧二进制 —— 磁盘新的、进程旧的，这种最容易被当成「升级没用」。
+  if [ "$RUN" = "1" ] && [ "$NO_START" = "0" ] && [ "$SYSTEM" != "1" ]; then
+    _tp=$(scope_pids "$CFG" "$STATE_DIR")
+    if [ -n "$_tp" ]; then
+      printf '[i ] 停掉本形态还在跑的桩进程（换完二进制重新起）：%s\n' "$(printf '%s' "$_tp" | tr ' ' ',')"
+      for _p in $_tp; do kill "$_p" 2>/dev/null || true; done
+      _i=0
+      while [ "$_i" -lt 5 ]; do
+        _i=$((_i + 1)); _left=""
+        for _p in $_tp; do
+          if kill -0 "$_p" 2>/dev/null; then _left="$_left $_p"; fi
+        done
+        if [ -z "$_left" ]; then break; fi
+        sleep 1
+      done
+      if [ -n "$_left" ]; then
+        for _p in $_left; do kill -9 "$_p" 2>/dev/null || true; done
+      fi
+      rm -f "$STATE_DIR/stubd.pid" 2>/dev/null || true
+    fi
+  elif [ "$NO_START" = "1" ]; then
+    _tp=$(scope_pids "$CFG" "$STATE_DIR")
+    if [ -n "$_tp" ]; then
+      printf '[i ] --no-start：只落文件，没停还在跑的桩（pid %s）—— 进程里跑的还是换掉之前那份二进制。\n' "$(printf '%s' "$_tp" | tr ' ' ',')"
+    fi
+  fi
+  return 0
+}
+
+# 沿用另一形态那条身份：下面 1) 里的 SECRET 走这条路，不现生成第二枚。
+if [ -n "$KEEP_SECRET" ] && [ "$KEEP_SECRET" != "$PRB_SECRET" ]; then
+  SECRET="$KEEP_SECRET"
+  ADOPTED=1
+  SECRET_SRC="沿用另一形态那条身份（${OTH_CFG}，${KEEP_WHY}）"
 fi
 
 # ---------------- 1) 先把身份凑齐：account + link_secret ----------------
@@ -572,13 +889,15 @@ if [ -z "$SECRET" ] && [ -z "$CFG_SECRET" ] && [ "$SYSTEM" = "1" ] && [ "$CFG" !
   unset _uc_st
 fi
 
-SECRET_SRC="命令行"
+# 来源标签：0.5) 里沿用另一形态那条身份时已经写好了，别在这儿盖成「命令行」——
+# 结尾那句「link_secret 来源：…」是排查「这台怎么换了身份」的第一条线索。
+if [ "$ADOPTED" != "1" ]; then SECRET_SRC="命令行"; else SECRET_SRC="${SECRET_SRC:-沿用另一形态那条身份}"; fi
 if [ -z "$SECRET" ]; then
   # 只有「配置文件里确实没有可用的 link_secret」才走下面的现场生成；
   # 读不出 / 重复已经在上面非 0 退出了，不会掉到这里。
   SECRET="$CFG_SECRET"
   if [ -n "$SECRET" ]; then SECRET_SRC="已有配置"; fi
-elif [ -n "$CFG_SECRET" ] && [ "$SECRET" != "$CFG_SECRET" ]; then
+elif [ "$ADOPTED" != "1" ] && [ -n "$CFG_SECRET" ] && [ "$SECRET" != "$CFG_SECRET" ]; then
   # 显式传了不同的令牌：只有「中心侧给同一节点 rotate 过令牌」这种情形是对的。
   # 若这个新令牌是中心签给别的账号的，中心按 token 归属会拒掉握手。不猜、不拦，
   # 但把后果说清楚：覆盖之后本机不留旧令牌副本，除非你自己备份过这个文件。
@@ -1101,6 +1420,10 @@ else
   echo "[warn] 读不出包内二进制版本（$BIN --print-paths 没输出）：不挡安装，但版本得自己核。" >&2
 fi
 
+# 到这儿才开始动这台机器：停掉另一形态那份、摘它的单元、挪它的配置，然后把二进制换掉。
+# 放在身份闸门之后是有意的 —— 缺 setup-key / secret 读不出那类情况必须「本次没装、没改任何文件」。
+takeover_apply
+
 # 先删再装：直接覆盖正在运行的文件会 ETXTBSY（装一半失败），而重装本来就该是安全的。
 rm -f "$DEST_BIN" 2>/dev/null || true
 if ! install -m 755 "$BIN" "$DEST_BIN"; then
@@ -1114,7 +1437,7 @@ fi
 # 用「服务真正会用的那个账号」再自检一遍：root 装的时候什么都读得到，User=stubd 起不来
 # 只有这一步才暴露（实测 /etc/stubd 被 umask 077 建成 0700 root:root，服务一直重启）。
 # 放在 enable/start 之前 —— 失败就不留一个开机自启的坏服务；配置与二进制都已落盘，修好重跑即可。
-if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && id stubd >/dev/null 2>&1; then
+if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && [ -z "$ROOT_PREFIX" ] && id stubd >/dev/null 2>&1; then
   if ! su -s /bin/sh stubd -c "\"$DEST_BIN\" --config \"$CFG\" --print-paths" >/dev/null 2>&1; then
     echo "[err] 以服务账号 stubd 自检失败（systemd 单元里就是用它跑的）：" >&2
     su -s /bin/sh stubd -c "\"$DEST_BIN\" --config \"$CFG\" --print-paths" 2>&1 | sed 's/^/[err]   /' >&2
@@ -1127,19 +1450,23 @@ if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && id stubd >/dev/null 2>&1; then
 fi
 if [ "$SYSTEM" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
   if [ -f "$PLIST" ]; then
-    install -m 644 "$PLIST" /Library/LaunchDaemons/com.satnet.stubd.plist
-    echo "[ok] 已安装 LaunchDaemon 到 /Library/LaunchDaemons/com.satnet.stubd.plist"
+    mkdir -p "$(dirname "$INST_PLIST")" 2>/dev/null || true
+    install -m 644 "$PLIST" "$INST_PLIST"
+    echo "[ok] 已安装 LaunchDaemon 到 $INST_PLIST"
   fi
 elif [ "$SYSTEM" = "1" ] && [ -f "$UNIT" ]; then
-  install -m 644 "$UNIT" /etc/systemd/system/satnet-stubd.service
-  if [ -f /etc/systemd/system/satnet-stubd.service.d/local.conf ]; then
-    echo "[i ] 检测到 drop-in 覆盖：/etc/systemd/system/satnet-stubd.service.d/local.conf"
+  mkdir -p "$(dirname "$INST_UNIT")" 2>/dev/null || true
+  install -m 644 "$UNIT" "$INST_UNIT"
+  if [ -f "$INST_UNIT.d/local.conf" ]; then
+    echo "[i ] 检测到 drop-in 覆盖：$INST_UNIT.d/local.conf"
   fi
   # daemon-reload 只在真有 systemd 在跑时调：没有 systemd 的机器上这条命令必然失败，
   # 失败信息还会把上面「文件已就位」的说明盖掉，让人以为装坏了。
-  if have_systemd; then
+  if [ -n "$ROOT_PREFIX" ]; then
+    echo "[ok] systemd 单元已落到 ${INST_UNIT}（--root-prefix：不 daemon-reload、不 enable、不启动 —— 那个前缀是将来才成为根的目录）"
+  elif have_systemd; then
     systemctl daemon-reload 2>/dev/null || true
-    echo "[ok] systemd 单元已安装到 /etc/systemd/system/satnet-stubd.service"
+    echo "[ok] systemd 单元已安装到 $INST_UNIT"
   else
     echo "[warn] 这台机器上没有跑着的 systemd（容器 / 早期 WSL / init 不是 systemd）：" >&2
     echo "[warn] 单元文件已就位，但不 enable、不启动 —— 否则就在这里报错退出，像是装坏了。" >&2
