@@ -88,6 +88,10 @@ impl OpenAI {
                 let loaded = state == "loaded" || state == "running";
                 out.push(EngineModel {
                     channel: String::new(),
+                    // 这一路的闸不在引擎自己这里定：进程内多渠道路由时由 `advertise`
+                    // 按渠道 stamps 真值。这一栏留 0 = 「引擎本身不声明」，出进程模式（老写法、
+                    // 中心只能按整机顶层 engine 猜）就照 0 不写，不假装知道。
+                    max_concurrency: 0,
                     // 引擎类别由引擎自己说：中心按它把这一路建成 openai 类型（协议走
                     // /v1/chat/completions），不是按整机顶层 engine 猜
                     engine: "openai".into(),

@@ -9,6 +9,9 @@
 #         -Center wss://你的中心/satnet/tunnel  -EngineBase http://127.0.0.1:11434
 #         -ApiKey <引擎密钥，引擎开了鉴权才需要>
 #         -InstallDir C:\ProgramData\satnet  -RunAsUser "$env:USERDOMAIN\$env:USERNAME"  -TaskName satnet-stubd
+#         -ConfigFile D:\satnet\config.toml
+#               只有一种人要给：桩自己原地更新（-Update）时，它把**正在读的那份 config**传进来。
+#               手动装机不用管，留空就是 $InstallDir\config.toml。
 #         -Name <这台在中心里的显示名>  -Device <硬件串，如 "RTX 4060 8GB">
 #               两个都在建档那一刻被中心取走：不传则这台留空名字，新中心按 node_id 显示
 #               （升级前的中心会写一个「账号 · 设备」，那种旧名字它不改）；建档后改配置不刷新。
@@ -59,6 +62,11 @@ param(
     # 桩自己探不到显存，中心 provider_nodes.device 只有这一条路能填上。
     [string]$Device = "",
     [string]$InstallDir = "$env:ProgramData\satnet",
+    # 桩自己在原地更新（-Update）时把它**实际在读的那份 config** 传进来。
+    # 默认空 = $InstallDir\config.toml，也就是计划任务里写死的那条，正常装机完全不受影响。
+    # 只有当这台的 config 不在装机目录里时才需要给：不给，安装器会去读另一份文件里的
+    # link_secret —— 那等于在同一台机器上凭空分出第二个节点身份。
+    [string]$ConfigFile = "",
     [string]$RunAsUser = "$env:USERDOMAIN\$env:USERNAME",
     [string]$TaskName = "satnet-stubd",
     # 升级：只换二进制，身份原样。版本从已装 stubd.exe 的 --print-paths 头一行读，
@@ -102,7 +110,20 @@ $exe = Join-Path $PSScriptRoot "bin\stubd.exe"
 if (-not (Test-Path $exe)) { $exe = Join-Path $PSScriptRoot "stubd.exe" }
 if (-not (Test-Path $exe)) { Fail "找不到 stubd.exe（在解压目录里运行本脚本）" }
 
-$cfg = Join-Path $InstallDir "config.toml"
+# 配置在哪：默认跟着装机目录（计划任务里就是这么写死的）；-ConfigFile 只给桩自己原地更新时用。
+if ($ConfigFile) {
+    # 同 -InstallDir 的规矩：只认 ASCII 绝对路径。计划任务经 run-stubd.cmd 启桩，cmd.exe 按
+    # OEM 代码页读那一行，非 ASCII 路径会被静默写坏；相对路径则取决于谁在什么时候拉起它。
+    if ($ConfigFile -match '[^\x20-\x7e]') {
+        FailValue "-ConfigFile 只能用 ASCII 路径（当前含非 ASCII 字符）：那一行要写进 run-stubd.cmd，cmd.exe 按 OEM 代码页读，非 ASCII 会被写坏。"
+    }
+    if (-not [System.IO.Path]::IsPathRooted($ConfigFile)) {
+        FailValue "-ConfigFile 要的是绝对路径（给的是 $ConfigFile）：计划任务的 WorkingDirectory 和谁在什么目录下拉起桩都不固定，相对路径会让桩读到另一份配置、认成别的节点。"
+    }
+    $cfg = $ConfigFile
+} else {
+    $cfg = Join-Path $InstallDir "config.toml"
+}
 $example = Join-Path $PSScriptRoot "etc\stubd\config.example.toml"
 $cfgText = ""
 $SeededFromExample = $false

@@ -305,6 +305,27 @@ engine_timeout_ms = 90000
 # 那条并放两把（或确实换密钥时删掉那个 .key.json）。
 # 排障：`stubd --print-dir` 打印当前名单、epoch、过期时间与被跳过的卫星及原因。
 
+# ---- 自更新（中心下发「升级这一台桩」时怎么办）------------------------------
+# 默认两个都开：allow_self_update = true、self_update_restart = true。
+# 「开」不等于「谁都能换我的二进制」：命令得由中心签发一次性令牌，桩先拿自己的
+# link_secret 回中心核销（核不过就不动手），下载的包要 sha256 对得上，换的是**正在跑的
+# 那一条路径**（原地换、不搬家）—— 搬家会让那些按原路径拉起桩的东西（运维的 run.sh、
+# 容器 CMD、看门狗、cron）第二天起的还是旧文件：中心看到版本号升了、机器上跑的仍是老的。
+#
+# allow_self_update = false：这条隧道对升级命令装聋，照实回「本机不允许自更新」；
+#   要升级就手动跑包里的安装脚本（Linux `sudo sh <包>-install.sh --update`，
+#   Windows `.\install-service.ps1 -Update`）。推理、登记、结算一概不受影响。
+# self_update_restart = false：文件照样原地换好，但**不重启** —— 换版挑闲时，由人或
+#   监管器（systemd / cron / 容器重启策略）来做。这时进程跑的还是旧版本，回话里写的是
+#   「已就位、重启由你做」，不会谎报成「已升级」。没有 systemd 的机器照旧用后台进程跑，
+#   原地换只是把那条路径上的文件换掉，重启方式不变。
+#
+# 写法与 center_tunnel 同一套（on/true/1 与 off/false/0），也认环境变量
+# STUB_ALLOW_SELF_UPDATE / STUB_SELF_UPDATE_RESTART。写错（`of`、`ture`）当场拒绝，
+# 不会按默认值偷偷跑。
+# allow_self_update = true
+# self_update_restart = true
+
 # ---- 信任根（一般都不用动）------------------------------------------------
 # 卫星 TLS 的信任根是**编译进二进制**的（assets/satnet-ca.crt），provider 不需要配任何
 # CA；`stubd --print-paths` 会打印它的 sha256，用来确认「这台机器上装的桩带的是哪份根」。

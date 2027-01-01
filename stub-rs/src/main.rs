@@ -10,6 +10,7 @@ mod relay;
 mod satdir;
 mod session;
 mod tls;
+mod update;
 mod version;
 
 use anyhow::{anyhow, Result};
@@ -344,11 +345,27 @@ mod tests {
         assert_eq!(ms[0]["name"], "alpha-model");
         assert_eq!(ms[1]["channel"], "vendor");
         assert_eq!(ms[1]["name"], "beta-model");
+        // **每条模型条目带自己那一路的闸**：中心把它写进 provider_node_channels.max_concurrency，
+        // 卫星按 (节点, 渠道) 排队。节点级那个标量只回答「这台机器总共有几格」。
+        assert_eq!(ms[0]["max_concurrency"], 2, "这一路的闸");
+        assert_eq!(ms[1]["max_concurrency"], 2, "这一路的闸");
 
         let cap = rx.recv().await.expect("容量帧");
         assert_eq!(cap["t"], T_CAPACITY);
         assert_eq!(cap["capacity"]["max_concurrency"], 4, "两路各 2 格名额相加");
         assert_eq!(cap["capacity"]["active"], 0);
+        // 每路各自的闸与在途：卫星只按这个排队，不再拿合计当每路的额度
+        let paths = cap["capacity"]["paths"]
+            .as_array()
+            .expect("每路各自的闸与在途")
+            .clone();
+        assert_eq!(paths.len(), 2, "{cap}");
+        assert_eq!(paths[0]["channel"], "local");
+        assert_eq!(paths[0]["max_concurrency"], 2);
+        assert_eq!(paths[0]["active"], 0);
+        assert_eq!(paths[1]["channel"], "vendor");
+        assert_eq!(paths[1]["max_concurrency"], 2);
+        assert_ne!(paths[0]["scope"], paths[1]["scope"], "两个上游 = 两个闸");
         let scope = cap["capacity"]["scope_id"]
             .as_str()
             .unwrap_or("")
@@ -397,6 +414,70 @@ mod tests {
         // 渠道类型靠这一栏定：不带 = 中心只能按整机顶层 engine 猜（混引擎机器必错）
         assert_eq!(ms[0]["engine"], "openai");
         assert_eq!(ms[1]["engine"], "openai");
+    }
+
+    /// 同一个上游网关两把钥匙（cc-gtx1080 上 `modelscope-ada` / `modelscope-mike519` 那种）：
+    /// 两条渠道共用**同一个闸**（scope = kind + 归一化 base）。节点级合计按 pipes 求和会把
+    /// 这一个闸数**报两次** —— 2027-01-01 现场 cc 上报 `max_concurrency=6`，真实格子只有 5。
+    /// 卫星拿这个数排队就是凭空多卖一格，配上「合计当每路额度」的旧口径，同一条渠道一次压
+    /// 进 3 单，上游回 429。
+    #[tokio::test]
+    async fn one_shared_gate_is_counted_once_in_the_node_total() {
+        let same = r#"{"data":[{"id":"Qwen/Qwen3.8-Flash-Next"}]}"#;
+        let a = FakeEngine::start(&[("/v1/models", 200, same)]).await;
+        let base = format!("{}/v1", a.base);
+        let pool = Pool::default();
+        let ea = openai_engine(base.clone());
+        let eb = openai_engine(base);
+        let sa = Arc::new(
+            Sessions::new(
+                ea.clone(),
+                pool.clone(),
+                1,
+                32 * 1024,
+                "/tmp/stubd-chan-modelscope-ada-ledger.jsonl".to_string(),
+                20_000,
+                modelname::Policy::default(),
+                "test",
+            )
+            .with_channel(Some("modelscope-ada".to_string())),
+        );
+        let sb = Arc::new(
+            Sessions::new(
+                eb.clone(),
+                pool,
+                1,
+                32 * 1024,
+                "/tmp/stubd-chan-modelscope-mike519-ledger.jsonl".to_string(),
+                20_000,
+                modelname::Policy::default(),
+                "test",
+            )
+            .with_channel(Some("modelscope-mike519".to_string())),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(
+            advertise(
+                &[
+                    pipe_named("modelscope-ada", &ea, &sa),
+                    pipe_named("modelscope-mike519", &eb, &sb)
+                ],
+                &tx
+            )
+            .await
+        );
+        let _ = rx.recv().await.expect("models 帧");
+        let cap = rx.recv().await.expect("容量帧");
+        assert_eq!(
+            cap["capacity"]["max_concurrency"], 1,
+            "两条渠道共用一个闸：合计不能再把这个闸数相加：{cap}"
+        );
+        let paths = cap["capacity"]["paths"].as_array().expect("每路").clone();
+        assert_eq!(paths.len(), 2, "{cap}");
+        assert_eq!(paths[0]["scope"], paths[1]["scope"], "同一个上游同一个闸");
+        assert_eq!(paths[0]["max_concurrency"], 1);
+        assert_eq!(paths[1]["max_concurrency"], 1);
     }
 
     /// 一路引擎连不上：只丢那一路的条目，另一路照报 —— 整机不断供。
@@ -1064,8 +1145,7 @@ mod tests {
             "正文确实为空（预算全花在思考上）——正因为空，结束原因更不能撒谎"
         );
         assert_eq!(
-            out["choices"][0]["message"]["reasoning_content"],
-            "用户要求只回两个字母……",
+            out["choices"][0]["message"]["reasoning_content"], "用户要求只回两个字母……",
             "思考正文不该被丢"
         );
         assert_eq!(out["usage"]["completion_tokens"], 200);
@@ -2535,6 +2615,38 @@ async fn main() -> Result<()> {
     let want = cfg.sat_max_connections;
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<TunnelEnd>();
     let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<String>();
+    // ---- 自更新（2027-01-01 spec）：帧由隧道读循环塞进来，活儿在这条任务里跑 ----
+    // 为什么单独一条任务：一次 update 是「核销 → 下载十几 MB → 跑安装器 → 安排重启」，
+    // 几十秒量级；在读循环里做会把 ping/cancel/后续请求全堵住，卫星那边只会看到超时。
+    let (upd_tx, upd_rx) = mpsc::unbounded_channel::<update::Msg>();
+    if cfg.link_secret.trim().is_empty() {
+        eprintln!("[stubd] 没有 link_secret：自更新无法向中心证明身份，这条隧道不会接受 update 帧");
+    }
+    // **这台实际在跑的那条可执行文件**：升级时要换回这一条，不是安装器的标准落点。
+    // 机器上可能有别的方式按原路径把桩拉起来（run.sh、容器 CMD、看门狗、cron），
+    // 换了位置 = 那些方式第二天拉起的还是旧文件。拿不到就留空，让安装器退回标准落点
+    // 并在回话里说明「路径可能变」。
+    let upd_exe = update::running_exe();
+    if upd_exe.is_none() {
+        eprintln!(
+            "[stubd] 认不出自己的可执行文件路径（被删掉/权限）：自更新会退回安装器的标准落点"
+        );
+    }
+    // 上一次升级留下的东西（旧二进制的 `.old`、下载来的安装器）由**活下来的这个进程**扫：
+    // 它能确认新版本真的跑起来了，而旧进程当时可能还拿着那个 inode。
+    update::sweep_update_leftovers(upd_exe.as_deref(), std::path::Path::new(&cfg.state_dir));
+    tokio::spawn(update::supervisor(
+        upd_rx,
+        update::OwnedCtx {
+            center_base: config::enroll_http_base(&cfg.center_url),
+            link_secret: cfg.link_secret.clone(),
+            state_dir: std::path::PathBuf::from(&cfg.state_dir),
+            restart: cfg.self_update_restart,
+            allow: cfg.allow_self_update,
+            exe: upd_exe.unwrap_or_default(),
+            config_path: std::path::PathBuf::from(&cfg.config_path),
+        },
+    ));
     // label -> 连接建立时间（日志/诊断用）
     let mut live: HashMap<String, Instant> = HashMap::new();
     // 每台候选的下一次可重试时间：坏候选不该把 supervisor 拖成忙等
@@ -2558,6 +2670,7 @@ async fn main() -> Result<()> {
             let force = dir_force_tx.clone();
             let done = done_tx.clone();
             let drain = drain_tx.clone();
+            let upd = upd_tx.clone();
             let label = label.clone();
             let url = url.clone();
             tokio::spawn(async move {
@@ -2571,6 +2684,7 @@ async fn main() -> Result<()> {
                     &dir,
                     &force,
                     &drain,
+                    &upd,
                 )
                 .await;
                 let _ = done.send(TunnelEnd {
@@ -2804,6 +2918,8 @@ async fn run_tunnel(
     dir: &DirSlot,
     force: &mpsc::UnboundedSender<()>,
     drain_tx: &mpsc::UnboundedSender<String>,
+    // 自更新帧的出口（见 update::supervisor）：读循环只转帧，不在这里下载/安装。
+    upd_tx: &mpsc::UnboundedSender<update::Msg>,
 ) -> Result<()> {
     // 一条卫星连接上挂**全部**渠道：每路一份 Sessions（各自的 sid→取消表、各自的台账文件），
     // 请求帧按 `channel` 分到对应那一份。闸仍是引擎级那一份 Pool（本机直连口 + 每条隧道
@@ -2937,6 +3053,14 @@ async fn run_tunnel(
                                 T_HELLO_ACK => {
                                     acked = true;
                                     let peer_epoch = f.dir_epoch.unwrap_or(0);
+                                    // 中心在这一帧里告诉我们「它是按哪个编号认的这台机器」。
+                                    // 自更新要用它去核销令牌：载荷里写的 node_id 必须与它一致，
+                                    // 否则就是有人把别的节点的指令塞进了这条隧道。
+                                    if let Some(nid) = f.node_id.as_deref() {
+                                        if !nid.trim().is_empty() {
+                                            let _ = upd_tx.send(update::Msg::Ack(nid.to_string()));
+                                        }
+                                    }
                                     eprintln!(
                                         "[stubd] 已接入 {label}: node_id={} max_concurrency={} max_body={} sat_id={} 对端目录epoch={}",
                                         f.node_id.clone().unwrap_or_default(),
@@ -3016,6 +3140,10 @@ async fn run_tunnel(
                                             }));
                                         }
                                     }
+                                }
+                                T_UPDATE => {
+                                    // 只转手，不就地执行：见 update::supervisor 的理由。
+                                    let _ = upd_tx.send(update::Msg::Frame(f, out_tx.clone()));
                                 }
                                 T_CANCEL => {
                                     // sid 落在哪一路只有各路自己知道；逐个转一圈，认不出的一路
@@ -3162,8 +3290,13 @@ async fn advertise(pipes: &[ChanPipe], tx: &mpsc::UnboundedSender<Value>) -> boo
                 // OpenAI 那一路会被建成 Ollama 类型，请求发的是 `/api/chat`。
                 let kind = p.engine.name();
                 let label = p.sessions.channel_label();
+                // **这一路的闸**，不是整机合计：卫星要按路排队，中心要把它存进
+                // provider_node_channels.max_concurrency。取的是引擎级池的真实 max
+                // （两条渠道共用同一个 scope 时，这个数就是那一个闸的数）。
+                let gate = p.sessions.capacity().max as i64;
                 for m in ms.iter_mut() {
                     m.engine = kind.to_string();
+                    m.max_concurrency = gate;
                     if let Some(c) = &label {
                         m.channel = c.to_string();
                     }
@@ -3199,14 +3332,47 @@ async fn advertise(pipes: &[ChanPipe], tx: &mpsc::UnboundedSender<Value>) -> boo
         }));
     }
     let caps: Vec<enginepool::Capacity> = pipes.iter().map(|p| p.sessions.capacity()).collect();
-    let max: usize = caps.iter().map(|c| c.max).sum();
-    let active: usize = caps.iter().map(|c| c.active).sum();
+    // **节点级合计按 scope 去重再相加**（2027-01-02）。以前直接对 `pipes` 求和，
+    // 两条渠道指向同一个上游 base（modelscope-ada / modelscope-mike519 同一个
+    // `api-inference.modelscope.cn`）就共用同一个闸，却把这个闸数**报了两次**：
+    // cc-gtx1080 于是上报 max_concurrency=6，而这台机器真实格子是 5
+    // （local 2 + amd 1 + modelscope 共用 1 + axforge 1）。卫星拿这个数排队 = 凭空多卖一格。
+    let mut uniq: std::collections::BTreeMap<&str, &enginepool::Capacity> = Default::default();
+    for c in caps.iter() {
+        uniq.entry(c.scope.as_str()).or_insert(c);
+    }
+    let max: usize = uniq.values().map(|c| c.max).sum();
+    let active: usize = uniq.values().map(|c| c.active).sum();
+    // **每路各自的闸与在途**（`paths`，2027-01-02 新增）。节点级那个标量的用途已经变了：
+    // 它只回答「这台机器总共有几格」，**不能**再当成「这台机器的每条渠道还能接几单」。
+    // 卫星按 (node, channel) 排队时读这里；不带 `paths` = 老桩，卫星退回节点级口径。
+    // 只在**带标签**的多路配置下发（老形状不变）。
+    let paths: Vec<Value> = pipes
+        .iter()
+        .zip(caps.iter())
+        .filter(|(p, _)| p.label.is_some() || p.sessions.channel_label().is_some())
+        .map(|(p, c)| {
+            let label = p
+                .label
+                .clone()
+                .or_else(|| p.sessions.channel_label().map(str::to_string))
+                .unwrap_or_default();
+            json!({
+                "channel": label,
+                "scope": c.scope.clone(),
+                "max_concurrency": c.max as i64,
+                "active": c.active as i64,
+                "state": c.state(),
+            })
+        })
+        .collect();
     let _ = tx.send(json!({
         "t": T_CAPACITY,
         "capacity": {
             "max_concurrency": max,
             "active": active,
             "state": if max == 0 || active >= max { "busy" } else { "idle" },
+            "paths": paths,
             "scope_id": caps
                 .iter()
                 .map(|c| c.scope.clone())

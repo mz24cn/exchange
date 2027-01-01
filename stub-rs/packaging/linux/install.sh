@@ -141,6 +141,8 @@ CENTER_WEB="https://x.ei.ac.cn"
 SECRET_MIN_CHARS=16
 
 SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0; NEW_IDENTITY=0; UPDATE=0; NO_TAKEOVER=0; ADOPTED=0; ROOT_PREFIX=""
+# 原地升级（桩自己触发自动更新时走这条）：只换正在跑的那条可执行文件 + 按原形态重启。
+INPLACE=0; INPLACE_BIN=""; INPLACE_CFG=""
 # 带没带过参数？只在「一个参数都没有」时打印说明（见下面 SEEN_ARG 那段）。用「循环前
 # 看一眼 $#」而不是「循环里置位」：--secret 这类分支自己会 shift，置位点会漏。
 # 用 if 而不是 `[ $# -gt 0 ] && SEEN_ARG=1`：脚本开头是 set -eu，条件不成立时这条顶层
@@ -188,6 +190,19 @@ while [ $# -gt 0 ]; do
     # 「这次就是要一枚新令牌」的显式确认位：见头部 --new-identity 那段。
     --new-identity) NEW_IDENTITY=1 ;;
     --update) UPDATE=1 ;;
+    # 原地升级：只换**正在跑的那条可执行文件**，路径一字不改，然后按原形态重启。
+    # 为什么要有这条（2027-01-01 用户补的硬约束）：机器上可能有**别的方式按原路径把程序
+    # 拉起来**（run.sh、nohup 包装、外部看门狗、cron、容器 CMD）。自动更新要是把二进制
+    # 挪到 ~/.local/bin/stubd 这类「标准位」，那些拉起方式第二天起的还是旧的那份 ——
+    # 中心那边看到版本号变了、人看到的还是老行为，比不更新更糟。
+    # 于是桩自己触发更新时带上这三个参数，把落点交回给「这台实际在跑的那条路径」。
+    --in-place) INPLACE=1 ;;
+    --bin-path)
+      [ $# -ge 2 ] || { echo "[err] --bin-path 后面要跟正在跑的那条可执行文件路径" >&2; exit 2; }
+      INPLACE_BIN="$2"; shift ;;
+    --config-path)
+      [ $# -ge 2 ] || { echo "[err] --config-path 后面要跟那份 config.toml" >&2; exit 2; }
+      INPLACE_CFG="$2"; shift ;;
     -h|--help) awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     *) echo "[err] 未知参数 $1（-h 看帮助）" >&2; exit 2 ;;
   esac
@@ -563,6 +578,252 @@ alive_desc() {
   return 0
 }
 sec_prefix() { printf '%s' "$1" | cut -c1-8; }
+
+# ---------------- 0.6) 原地升级：换正在跑的那条路径，然后按原形态重启 ----------------
+# 桩自己触发自动更新时走这条（中心下发升级命令 → 桩下载并校验产物 → 跑这条）。它只管三件事：
+#   1) 把包里的新二进制换到**正在跑的那条可执行文件路径**上（路径一字不改）；
+#   2) 按这台原本的形态重启那一条（常驻服务就 restart，后台进程就 setsid nohup 同一条路径）；
+#   3) 除此之外什么都不动：不写配置、不注册、不发单元、不动状态目录。
+# 为什么不复用下面 1)~6) 那套完整装机：那套的落点是「形态的标准位」（/usr/local/bin/stubd
+# 或 ~/.local/bin/stubd）。而这次要保的是「这台机器上别人是怎么把它拉起来的」——机器上可能
+# 有 run.sh、容器 CMD、外部看门狗、计划任务按**原路径**再把它拉起来，路径一挪，它们第二天
+# 起的还是旧的那份：中心看到版本号升了、机器上跑的却还是老程序，比不更新更糟。
+# 宁可在这里重复几十行启停代码，也不去改那套被实测打磨过的装机分支（改错的代价是全量装机）。
+if [ "$INPLACE" = "1" ]; then
+  die_ip() { printf '[err] %s\n' "$1" >&2; exit 1; }
+  die_ip_arg() { printf '[err] %s\n' "$1" >&2; exit 2; }
+
+  # ---- 参数：路径只能由「正在跑的那个桩」给（它知道自己的 exe 与配置在哪），猜不得 ----
+  if [ "$UPDATE" != "1" ]; then
+    die_ip_arg "--in-place 只在 --update 时用：原地升级就是把正在跑的那份换掉，不是首装"
+  fi
+  if [ -n "$ROOT_PREFIX" ] || [ "$UNINSTALL" = "1" ] || [ "$NEW_IDENTITY" = "1" ] \
+     || [ -n "$SETUP_KEY" ] || [ -n "$SECRET" ] || [ -n "$ACCOUNT" ] || [ -n "$NAME" ] || [ -n "$DEVICE" ]; then
+    die_ip_arg "--in-place 只换二进制：不能同时带 --root-prefix / --uninstall / --new-identity / --setup-key / --secret / --account / --name / --device（那些是装机参数，会动身份）"
+  fi
+  [ -n "$INPLACE_BIN" ] || die_ip_arg "--in-place 要配 --bin-path <正在跑的那条可执行文件路径>"
+  [ -n "$INPLACE_CFG" ] || die_ip_arg "--in-place 要配 --config-path <那份 config.toml>（拿它认进程，也拿它重启）"
+  case "$INPLACE_BIN" in /*) : ;; *) die_ip_arg "--bin-path 要是绝对路径：$INPLACE_BIN" ;; esac
+  case "$INPLACE_CFG" in /*) : ;; *) die_ip_arg "--config-path 要是绝对路径：$INPLACE_CFG" ;; esac
+  case "$(basename "$INPLACE_BIN")" in stubd|stubd.exe) : ;; *)
+    die_ip_arg "--bin-path 的名字得是 stubd（这台在跑的那份），给的是 $(basename "$INPLACE_BIN")" ;;
+  esac
+  [ -f "$INPLACE_BIN" ] || die_ip "这台没有 $INPLACE_BIN 这个文件：原地升级没有对象（进程可能已经退出，或路径给错了）"
+  [ -x "$INPLACE_BIN" ] || die_ip "$INPLACE_BIN 不可执行：不像是正在跑的那份"
+  [ -f "$INPLACE_CFG" ] || die_ip "读不到配置 ${INPLACE_CFG}：不动任何东西"
+  case "$INPLACE_BIN" in
+    "$HERE"/*) die_ip "--bin-path 指到了解包目录里（${HERE}）：那是这次下载来的新包，不是这台在跑的那份" ;;
+  esac
+  # 目录不可写就直接停：跑一半才发现权限不够，会把这台停在「旧文件已改名、新文件没落地」的半路。
+  _bindir="$(dirname "$INPLACE_BIN")"
+  [ -w "$_bindir" ] || die_ip "换不了 ${INPLACE_BIN}：目录 $_bindir 这台机器上的当前用户写不动（常驻服务那份得用 root 升级：sudo sh $0 --update --in-place --bin-path $INPLACE_BIN --config-path ${INPLACE_CFG}）"
+
+  # ---- 身份：读不出 link_secret 就别动。换身份比不更新糟得多（中心那边会多出台机器） ----
+  IP_SECRET_ST=0
+  toml_get link_secret "$INPLACE_CFG" || IP_SECRET_ST=$?
+  case "$IP_SECRET_ST" in
+    2) die_ip "$INPLACE_CFG 里有不止一条 link_secret：哪条生效判定不了，原地升级不猜" ;;
+    3) die_ip "$INPLACE_CFG 里的 link_secret 行读不出取值（没引号 / 引号没闭合）：不动任何东西" ;;
+    1) die_ip "$INPLACE_CFG 里没有 link_secret：这台还没身份，原地升级不该跑（首装用带 --setup-key 的那句）" ;;
+    *) : ;;
+  esac
+
+  # ---- 新二进制先自检，再动旧文件：架构不对 / 包坏了就原样退出，进程照旧跑 ----
+  [ -x "$BIN" ] || die_ip "包里没有可执行的 bin/stubd（${BIN}）：下载没解出来？"
+  if ! "$BIN" --config "$INPLACE_CFG" --print-paths >/dev/null 2>&1; then
+    die_ip "包里的新二进制读不通 ${INPLACE_CFG}（架构不对 / 包坏了 / 配置改坏了）：一样没动，这台还在跑旧版本"
+  fi
+
+  # ---- 日志与 pid 落在哪：配置里写的 state_dir 优先，否则按这台是哪一级取默认 ----
+  IP_STATE=""
+  if toml_get state_dir "$INPLACE_CFG"; then IP_STATE="$TOML_VAL"; fi
+  if [ -z "$IP_STATE" ]; then
+    case "$INPLACE_CFG" in
+      /etc/stubd/*|/etc/stubd/*/*|/usr/local/etc/stubd/*) IP_STATE="/var/lib/stubd" ;;
+      *) IP_STATE="${XDG_STATE_HOME:-$HOME/.local/share}/stubd" ;;
+    esac
+  fi
+
+  # 这条路径 + 这份配置的那个进程是谁：可能零个（桩已经自己退了），也可能因为看门狗多开着一两个。
+  # 只按 pid 文件找不够：外部看门狗（run.sh / 容器 CMD / 计划任务）拉起的那份没有 pid 文件，
+  # 杀不到它 —— 「重启」之后就变成两个同 link_secret 的隧道在中心互相顶，比不更新更难查。
+  ip_pids() {
+    _il=""; _is=" "
+    for _pf in "$IP_STATE/stubd.pid" "/var/lib/stubd/stubd.pid" \
+               "${XDG_STATE_HOME:-$HOME/.local/share}/stubd/stubd.pid"; do
+      if [ -f "$_pf" ]; then
+        _p=$(LC_ALL=C tr -dc '0-9' < "$_pf" 2>/dev/null || true)
+        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then _il="$_il $_p"; fi
+      fi
+    done
+    # 命令行那条：argv[0] 得是桩（别把调用方 sh / grep 自己算进来），且带着这份配置。
+    if [ -d /proc ]; then
+      for _d in /proc/[0-9]*; do
+        _p=${_d#/proc/}
+        # 跳过我自己和派生我的那个桩（第一步已经停过它了；第二步才动它）。
+        # PID 1 **不**跳过：容器里「这条桩就是 PID 1」是最常见的形态之一，
+        # 认不出它反而会另起一份、两条隧道打架。怎么处理见下面重启那段。
+        if [ "$_p" = "$$" ]; then continue; fi
+        if [ "$_p" = "$PPID" ] && [ "$_p" != "1" ]; then continue; fi
+        [ -r "$_d/cmdline" ] || continue
+        _a0=$(LC_ALL=C tr '\0' '\n' < "$_d/cmdline" 2>/dev/null | LC_ALL=C sed -n '1p')
+        case "$_a0" in "$INPLACE_BIN"|*/stubd|*/stubd.exe|stubd) : ;; *) continue ;; esac
+        # 带着**别的** --config 的是另一份桩（一台机器多份时别误杀），跳过。
+        _cl=$(LC_ALL=C tr '\0' ' ' < "$_d/cmdline" 2>/dev/null)
+        case "$_cl" in
+          *--config*"$INPLACE_CFG"*) : ;;
+          *"--config=$INPLACE_CFG"*) : ;;
+          *--config*) continue ;;
+          *) : ;;   # 没写 --config 的就是默认配置那份；本机的默认配置正是我们手里这份
+        esac
+        _il="$_il $_p"
+      done
+    elif command -v pgrep >/dev/null 2>&1; then
+      for _p in $(pgrep -f "stubd --config $INPLACE_CFG" 2>/dev/null || true); do
+        if [ "$_p" != "$$" ] && kill -0 "$_p" 2>/dev/null; then _il="$_il $_p"; fi
+      done
+    fi
+    for _p in $_il; do
+      case "$_is" in *" $_p "*) continue ;; esac
+      _is="$_is $_p "
+      printf '%s\n' "$_p"
+    done
+    return 0
+  }
+
+  # ---- 换文件：路径不变，靠两次同目录 rename ----
+  # 正在运行的可执行文件**不能写**（ETXTBSY），但**可以改名**：旧的挪成 .old，新的以同目录
+  # rename 顶到原位（rename 是原子的）。已经在跑的进程拿着旧 inode 活到自己退出为止。
+  # .old 留着当 rollback 材料，由新桩下次启动清扫（src/update.rs::sweep_old_binary）。
+  ip_swap() {
+    if cmp -s "$BIN" "$INPLACE_BIN"; then
+      printf '[i ] %s 已经是这次要的版本了，不用再换文件\n' "$INPLACE_BIN"
+      return 0
+    fi
+    _old="$INPLACE_BIN.old"
+    if ! mv -f "$INPLACE_BIN" "$_old"; then
+      die_ip "旧的那份改不成 ${_old}：路径保不住了，一样没动，这台还在跑旧版本"
+    fi
+    if ! install -m 755 "$BIN" "$INPLACE_BIN"; then
+      mv -f "$_old" "$INPLACE_BIN" 2>/dev/null \
+        || printf '[!] 回滚也失败：$INPLACE_BIN 现在没有文件，旧的还在 %s —— 先手动 mv 回去\n' "$_old" >&2
+      die_ip "新的没落到 ${INPLACE_BIN}（已把旧的那份放回原位）：这台还在跑旧版本"
+    fi
+    printf '[ok] 原地换好：%s（旧的那份留在 %s，新桩启动时会扫掉）\n' "$INPLACE_BIN" "$_old"
+    return 0
+  }
+
+  ip_swap
+
+  # 第一步（桩在前台等结果）：只落文件，不碰进程 —— 失败信息才能回给中心。
+  if [ "$NO_START" = "1" ]; then
+    printf '[i ] --no-start：进程没动，这台**还在跑旧版本**；重启后才换成新的\n'
+    exit 0
+  fi
+
+  # ---- 第二步：按这台原本的形态重启「这一条」，不换成别的形态 ----
+  IPS_PIDS="$(ip_pids | tr '\n' ' ')"
+  IPS_UNIT=""
+  if [ -n "$IPS_PIDS" ]; then
+    # 这个进程是谁管的：cgroup 里那个 .service 就是它的重启出口（systemd 起的桩一定有）。
+    _first=$(printf '%s' "$IPS_PIDS" | cut -d' ' -f1)
+    if [ -r "/proc/$_first/cgroup" ]; then
+      IPS_UNIT=$(LC_ALL=C grep -o '[A-Za-z0-9_.@-]*\.service' "/proc/$_first/cgroup" 2>/dev/null | LC_ALL=C sed -n '1p')
+    fi
+  fi
+
+  if [ -n "$IPS_UNIT" ]; then
+    # 常驻服务形态：单元里的 ExecStart 指的就是这条路径，我们只换了文件，所以 restart 就够。
+    printf '[i ] 这台是常驻服务（%s）：restart 它，路径不变\n' "$IPS_UNIT"
+    if ! systemctl restart "$IPS_UNIT"; then
+      die_ip "systemctl restart $IPS_UNIT 没成功（多半不是 root）：文件已经就位，重启这条进程就是新版本 —— sudo systemctl restart $IPS_UNIT"
+    fi
+    sleep 1
+    if [ -n "$(ip_pids)" ]; then
+      printf '[ok] 服务已重启（pid %s），版本：见中心侧节点列表\n' "$(ip_pids | tr '\n' ',' | sed 's/,$//')"
+      exit 0
+    fi
+    die_ip "restart 之后没看到在跑的桩：查 systemctl status $IPS_UNIT"
+  fi
+
+  # 后台进程形态（没 systemd 的容器 / LXC / WSL，或用户自己 nohup 起的）：
+  # 先把旧的停干净（含看门狗起的、没有 pid 文件的那些），再按**同一条路径 + 同一份配置**拉起。
+
+  # 特例：这条桩就是 PID 1 —— 容器里 CMD 直接跑桩最常见。不杀它：杀了容器就没了，
+  # 我们自己也跟着没，升级反而变成一次事故；也不另起一份（同一个 link_secret 起两条
+  # 隧道会互相抢中心侧的连接）。文件已在原位换好，容器按自己的重启策略重开就是新版本。
+  _init=0
+  for _p in $IPS_PIDS; do
+    if [ "$_p" = "1" ]; then _init=1; fi
+  done
+  if [ "$_init" = "1" ]; then
+    printf '[i ] 这条桩是容器里的 PID 1：不杀它（杀了容器就没了），也不另起一份\n'
+    printf '[ok] 新版本已在原位 %s：容器重开（docker restart / 重建部署）就是新版本\n' "$INPLACE_BIN"
+    exit 0
+  fi
+
+  if [ -n "$IPS_PIDS" ]; then
+    for _p in $IPS_PIDS; do
+      printf '[i ] 停掉旧的桩进程：pid %s\n' "$_p"
+      kill "$_p" 2>/dev/null || true
+    done
+    _wait=0
+    while [ "$_wait" -lt 10 ]; do
+      _wait=$((_wait + 1))
+      sleep 1
+      # 写成 if 而不是 `[ -z "$(ip_pids)" ] && break`：脚本开头是 set -eu，条件不成立时
+      # 那条顶层 AND 语句返回非零，errexit 会在还没停干净的时候就把脚本打死。
+      if [ -z "$(ip_pids)" ]; then break; fi
+    done
+    _left="$(ip_pids)"
+    if [ -n "$_left" ]; then
+      for _p in $_left; do kill -9 "$_p" 2>/dev/null || true; done
+      sleep 1
+    fi
+  fi
+
+  # 停完之后再看一眼：外部看门狗可能已经抢先把新的拉起来了 —— 那就别再另起一份。
+  _now="$(ip_pids)"
+  if [ -n "$_now" ]; then
+    printf '[ok] 已经有桩在跑（pid %s）：多半是这台的看门狗先一步按原路径拉起来的，不再另起一份\n' "$(printf '%s' "$_now" | tr ' ' ',')"
+    exit 0
+  fi
+
+  mkdir -p "$IP_STATE" 2>/dev/null || true
+  IP_LOG="$IP_STATE/stubd.log"; IP_PID="$IP_STATE/stubd.pid"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$INPLACE_BIN" --config "$INPLACE_CFG" >>"$IP_LOG" 2>&1 &
+  else
+    nohup "$INPLACE_BIN" --config "$INPLACE_CFG" >>"$IP_LOG" 2>&1 &
+  fi
+  # 确认「按原路径拉起来了」用命令行而不是 $!：setsid 在某些情况下会先 fork 一次，
+  # $! 那个 pid 当场就没了、进程却活得好好的 —— 只盯 $! 会把成功报成失败。
+  _run=""; _i=0
+  while [ "$_i" -lt 4 ]; do
+    _i=$((_i + 1))
+    sleep 1
+    _run=$(ip_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    if [ -n "$_run" ]; then break; fi
+  done
+  if [ -n "$_run" ]; then
+    _ip_first=$(printf '%s' "$_run" | cut -d' ' -f1)
+    if ! echo "$_ip_first" > "$IP_PID" 2>/dev/null; then
+      printf '[!] pid 文件写不进 %s：这次的进程没人记账，重启这台得自己再拉一次\n' "$IP_PID" >&2
+    fi
+    printf '[ok] 已按原路径后台拉起（pid %s）：%s --config %s；日志：%s\n' \
+      "$(printf '%s' "$_run" | tr ' ' ',')" "$INPLACE_BIN" "$INPLACE_CFG" "$IP_LOG"
+    _n=0
+    for _p in $_run; do _n=$((_n + 1)); done
+    if [ "$_n" -gt 1 ]; then
+      printf '[!] 注意：现在同时有 %d 个桩进程在跑（%s）——这台上有别的拉起方式，去查一下，同一条 link_secret 会互相顶隧道\n' "$_n" "$(printf '%s' "$_run" | tr ' ' ',')" >&2
+    fi
+    exit 0
+  fi
+  printf '[err] 新的起来又退了（pid %s 不在了）——这台现在没有桩在跑。%s 最后几行：\n' "$_newpid" "$IP_LOG" >&2
+  if [ -s "$IP_LOG" ]; then tail -n 8 "$IP_LOG" >&2; else echo "[err] （日志是空的）" >&2; fi
+  rm -f "$IP_PID" 2>/dev/null || true
+  exit 1
+fi
 
 OTH_PRESENT=0
 for _f in "$OTH_CFG" "$OTH_BIN" "$OTH_UNIT"; do

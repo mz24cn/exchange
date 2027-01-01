@@ -57,6 +57,50 @@ impl Body {
         Ok(acc.join("\n"))
     }
 
+    /// 整段收进内存，带**硬上限**：给「必须全在手里才能下一步」的场合用（自更新下载
+    /// 安装包就是这种 —— 它的 sha256 是同一条连接给的，摘要只有收完才能算）。
+    ///
+    /// 为什么非要一个上限：装的是**要以 root 跑的字节**，而对端可以吐一个无限流。超了就
+    /// 直接断、不返回半截：半截文件的摘要对不上，那时报的是「sha 不符」，反而把真正发生的
+    /// 事（流太大）盖掉了。
+    pub async fn read_all_bytes(&mut self, max: usize) -> Result<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        if self.chunked {
+            // 分帧的响应只能按 chunk 收：pending 里剩下多少就收多少，再要下一块。
+            loop {
+                while self.pos < self.pending.len() {
+                    out.extend_from_slice(&self.pending[self.pos..]);
+                    self.pos = self.pending.len();
+                }
+                if out.len() > max {
+                    return Err(anyhow!(
+                        "响应体超过 {max} 字节上限：中断读取，不收下这半截东西"
+                    ));
+                }
+                if !self.fill_chunk().await? {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        // 非分帧：只能读到 EOF（或对端关掉连接）为止，因此上限就是唯一的护栏。
+        loop {
+            let buf = self.reader.fill_buf().await.context("读响应流失败")?;
+            if buf.is_empty() {
+                break;
+            }
+            let take = std::cmp::min(buf.len(), max.saturating_sub(out.len()) + 1);
+            out.extend_from_slice(&buf[..take]);
+            self.reader.consume(take);
+            if out.len() > max {
+                return Err(anyhow!(
+                    "响应体超过 {max} 字节上限：中断读取，不收下这半截东西"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
     /// 真正的行读取：把 pending 里的字节攒成一行再返回。
     pub async fn read_line(&mut self) -> Result<Option<String>> {
         if !self.chunked {

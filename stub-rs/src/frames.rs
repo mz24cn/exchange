@@ -19,6 +19,10 @@ pub const T_ERR: &str = "err";
 /// 卫星/中心要退役这条隧道时发的帧（需求 4：排空要通知已连上的桩）。
 /// 与 `satnet-rs/crates/satnet-stun/src/frames.rs` 的 `T_DRAIN` 同名同义。
 pub const T_DRAIN: &str = "drain";
+/// 中心要**这台桩自己升级自己**（2027-01-01 spec）。载荷走 body_len / body_sha256 / b64
+/// 三个字段，与推理请求同一套体例；结果按 resp_head/resp_body/resp_end 回到同一个 sid。
+/// 与 `satnet-rs/crates/satnet-stun/src/frames.rs` 的 `T_UPDATE` 同名同义。
+pub const T_UPDATE: &str = "update";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -76,6 +80,17 @@ pub struct EngineModel {
     /// 热态 TTFT 承诺（ms）；0 = 不声明。中心据此做 SLA 评分，未到阈值不摘模型
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sla_ttft_ms: i64,
+    /// **这一路真实生效的并发闸**（引擎级池 `max` 的原样数字，不是节点级合计）。
+    ///
+    /// 为什么按**路**报（2027-01-02）：节点级那个标量是把各路闸**相加**给出去的
+    /// （`local` 2 + `amd` 1 + 两条 modelscope 各 1 + `axforge` 1 = 6），可卫星把它当成
+    /// 「这台机器还能接 6 单」挂到这台桩的**每一条**渠道上排队。实测 `amd` 那一路的闸是 1，
+    /// 卫星却在同一秒往它身上压了 3 单（决策日志里 `candidate_free=6`），上游回 429。
+    /// 闸本来就是路的属性，合计只是「这台机器总共有几格」的另一种口径。
+    ///
+    /// 0 = 不上报（老中心/老桩都按节点级那个标量走，行为不变）。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_concurrency: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_modalities: Vec<String>,
 }

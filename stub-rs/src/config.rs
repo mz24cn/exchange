@@ -286,6 +286,13 @@ pub struct FileConfig {
     pub local_token_env: Option<String>,
     pub local_warn_days: Option<i64>,
     pub sat_max_connections: Option<usize>,
+    /// 中心/卫星能不能让**这台桩自己升级自己**（2027-01-01 spec）。默认 on：
+    /// 动手之前桩会拿自己的 link_secret 回中心核销一次性令牌，归属由中心判、
+    /// 由本机证 —— 关掉它只是让这条隧道对 `update` 帧装聋，不影响推理与登记。
+    pub allow_self_update: Option<String>,
+    /// 装好之后是否自己安排重启。默认 on。关掉 = 只把新版本落到**同一个路径**，
+    /// 重启由人（或 systemd/cron 那类监管器）来做 —— 有些机器希望换版本挑在闲时。
+    pub self_update_restart: Option<String>,
     pub ca_file: Option<String>,
     pub relay: Option<String>,
     pub relay_token_env: Option<String>,
@@ -777,6 +784,12 @@ pub struct Config {
     pub local_warn_days: i64,
     /// 同时挂几条卫星隧道（需求 2）。
     pub sat_max_connections: usize,
+    /// 是否接受 `update` 帧（中心下发的自更新）。见 FileConfig 同名键。
+    pub allow_self_update: bool,
+    /// 自更新装完后是否自己另起进程重启。见 FileConfig 同名键。
+    pub self_update_restart: bool,
+    /// 状态目录（journal / 待回执文件落在这里）。**不是配置项**：与身份、账本同源。
+    pub state_dir: String,
     /// 额外的信任根（PEM CA bundle）：**逃生口/自用场景**（需求 8）。只**追加**在
     /// webpki 公共根与内置卫星 CA（`assets/satnet-ca.crt`）之后，链与主机名照常校验，
     /// 不加任何「跳过校验」的开关。自建 CA 的卫星已内置，这里主要给自建内网 CA 的引擎用。
@@ -1168,6 +1181,28 @@ fn state_dir() -> PathBuf {
     dir
 }
 
+/// `on/off` 类开关：与 `center_tunnel` 的取值口径一致（on/true/1/yes 与 off/false/0/no）。
+/// 读不懂就**停下**而不是按默认值跑：一个写错的 `allow_self_update = "of"` 若被当成
+/// 「没写」，等于在运营者以为关掉的时候留着远端换程序的口子。
+fn parse_switch(raw: Option<String>, key: &str, dflt: bool) -> Result<bool> {
+    let Some(v) = raw
+        .map(|x| x.trim().to_ascii_lowercase())
+        .filter(|x| !x.is_empty())
+    else {
+        return Ok(dflt);
+    };
+    if matches!(v.as_str(), "on" | "true" | "1" | "yes" | "allow") {
+        return Ok(true);
+    }
+    if matches!(v.as_str(), "off" | "false" | "0" | "no" | "deny") {
+        return Ok(false);
+    }
+    Err(anyhow!(
+        "{key} = {v:?} 不识别：只能写 on（{key} 生效）或 off（明确关掉）；\
+           写错开关时宁可停下来，也不要按默认值继续跑"
+    ))
+}
+
 /// 配置文件里认得的键（与 FileConfig 一一对应）。
 /// 加字段时同步这里：拼错的键会被点名，而不是静默失效。
 const KNOWN_KEYS: &[&str] = &[
@@ -1209,6 +1244,8 @@ const KNOWN_KEYS: &[&str] = &[
     "local_token_env",
     "local_warn_days",
     "sat_max_connections",
+    "allow_self_update",
+    "self_update_restart",
     "ca_file",
     "relay",
     "relay_token_env",
@@ -1619,6 +1656,27 @@ impl Config {
                 }
             }
         };
+        // 自更新两个开关：写法与 center_tunnel 同一套（on/true/1 与 off/false/0）。
+        // 这里不接受 "auto"：「这台机器能不能被远端换掉自己的可执行文件」没有人能替
+        // 运营者猜，默认开是因为它已经带了中心签发 + 本机核销这两层授权。
+        let allow_self_update = parse_switch(
+            pick(
+                None,
+                "STUB_ALLOW_SELF_UPDATE",
+                file.allow_self_update.clone(),
+            ),
+            "allow_self_update",
+            true,
+        )?;
+        let self_update_restart = parse_switch(
+            pick(
+                None,
+                "STUB_SELF_UPDATE_RESTART",
+                file.self_update_restart.clone(),
+            ),
+            "self_update_restart",
+            true,
+        )?;
         let link_secret = pick(
             cli.secret.as_deref(),
             "SATNET_LINK_SECRET",
@@ -2317,6 +2375,9 @@ impl Config {
             local_token,
             local_warn_days,
             sat_max_connections,
+            allow_self_update,
+            self_update_restart,
+            state_dir: state_dir().to_string_lossy().to_string(),
             ca_file,
             relay,
             relay_token_env,
@@ -3113,7 +3174,10 @@ mod tests {
         assert_eq!(cfg.channels.len(), 1);
         let ch = &cfg.channels[0];
         assert_eq!(ch.id, "default", "省略 id 的那一段自动叫 default");
-        assert_eq!(ch.name, "box-a", "default 这一路沿用顶层名字（中心档案名不变）");
+        assert_eq!(
+            ch.name, "box-a",
+            "default 这一路沿用顶层名字（中心档案名不变）"
+        );
         assert_eq!(
             cfg.ledger_path_for(ch),
             cfg.ledger_path,
@@ -3255,7 +3319,11 @@ mod tests {
         // 没写 id 的那一段叫 default，不叫 e3：id 是中心给这一路记账的键，按位置起名会让
         // 用户挪动一段顺序就把一整本台账挪到另一个键上。多段缺 id 是直接报错（见上面的规则），
         // 所以这里只有一段能落到 default。
-        assert_eq!(ids, vec!["my-local-gpu", "my-local-gpu-2", "default"], "{ids:?}");
+        assert_eq!(
+            ids,
+            vec!["my-local-gpu", "my-local-gpu-2", "default"],
+            "{ids:?}"
+        );
     }
 
     /// 只留着 `engine = "auto"`、一个 base 都没有：不合成幽灵渠道。
@@ -3278,7 +3346,10 @@ mod tests {
         .expect("解析");
         let ids: Vec<&str> = cfg.channels.iter().map(|c| c.engine.id.as_str()).collect();
         assert_eq!(ids, vec!["local"], "{ids:?}");
-        assert!(!cfg.channels[0].engine.from_legacy_keys, "这一路是老键合成的？");
+        assert!(
+            !cfg.channels[0].engine.from_legacy_keys,
+            "这一路是老键合成的？"
+        );
     }
 
     /// 别名表：节点级一份 + 每路一份，同一对外前缀以引擎级为准。
