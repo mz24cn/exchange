@@ -504,6 +504,17 @@ mod tests {
         serde_json::from_str(&text).expect("resp_body 不是 JSON")
     }
 
+    /// 正文较长时 resp_body 会切成多帧（隧道上本来就分帧），这里按帧拼回完整正文再解析。
+    /// 只用第一帧的 `body_of` 对短正文够用，对「思考很长、正文为空」这种就只捞到半截。
+    fn whole_body_of(frames: &[Value]) -> Value {
+        let mut text = String::new();
+        for f in frames.iter().filter(|f| f["t"] == T_RESP_BODY) {
+            let raw = f["b64"].as_str().expect("resp_body 帧没有 b64");
+            text.push_str(&String::from_utf8_lossy(&B64.decode(raw).expect("b64")));
+        }
+        serde_json::from_str(&text).expect("resp_body 不是完整 JSON")
+    }
+
     /// 需求 1 + 需求 2 的交界，用假引擎（capacity=1）钉死：
     /// **本机直连口在跑的时候，已经连上的卫星隧道一律派不进来**，
     /// 而且拒得说出原因（谁占着这一格）。本机跑完后卫星立刻能接单。
@@ -992,6 +1003,131 @@ mod tests {
             .find(|f| f["t"] == T_RESP_END)
             .expect("没有 resp_end");
         assert_eq!(end["usage"]["total_tokens"], 6);
+    }
+
+    /// 截断必须说成截断。Ollama 非流式响应里的 `done_reason` 原样进客户端的 `finish_reason`，
+    /// 也原样进账本（resp_end）——这里曾写死 `"stop"`，于是「max_tokens 太小、正文还没开口
+    /// 就被掐断」在两边都长得像一次正常完成的服务：中心侧按 finish_reason 记账与评分，
+    /// 那条 200 token 全花在思考上、正文为空的回答会被当成成功供应（qwen3 这类默认开思考的
+    /// 模型最常踩）。
+    #[tokio::test]
+    async fn a_truncated_ollama_answer_says_length_not_stop() {
+        let fake = FakeEngine::start(&[
+            ("/api/tags", 200, r#"{"models":[{"name":"qwen3:4b"}]}"#),
+            ("/api/ps", 200, r#"{"running":[]}"#),
+            (
+                "/api/chat",
+                200,
+                r#"{"model":"qwen3:4b","message":{"role":"assistant","content":"","thinking":"用户要求只回两个字母……"},
+                   "done":true,"done_reason":"length","prompt_eval_count":17,"eval_count":200}"#,
+            ),
+        ])
+        .await;
+        let engine = Engine::Ollama(engine::ollama::Ollama {
+            base: fake.base.clone(),
+            disclosure: Disclosure::default(),
+            api_key: String::new(),
+        });
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
+        let _ = rx.recv().await.expect("models 帧");
+
+        let body = serde_json::to_vec(&json!({
+            "model": "qwen3:4b",
+            "messages": [{"role": "user", "content": "只回两个字母：PONG"}],
+            "max_tokens": 200
+        }))
+        .expect("json");
+        sessions.start(
+            tx.clone(),
+            Frame {
+                t: T_REQ.into(),
+                sid: Some("sid-cut".into()),
+                method: Some("POST".into()),
+                // 消费端走的是 OpenAI 兼容路径（桩在这里把 Ollama 原生 JSON 改写成 chat.completion）；
+                // 走 /api/chat 是原生语义，引擎说什么就转什么，改写路径上的撒谎在这儿看不见。
+                path: Some("/v1/chat/completions".into()),
+                b64: Some(B64.encode(&body)),
+                ..Default::default()
+            },
+        );
+        let frames = drain(&mut rx).await;
+        let out = whole_body_of(&frames);
+        assert_eq!(
+            out["choices"][0]["finish_reason"], "length",
+            "客户端看到的结束原因被改写了：{out}"
+        );
+        assert_eq!(
+            out["choices"][0]["message"]["content"], "",
+            "正文确实为空（预算全花在思考上）——正因为空，结束原因更不能撒谎"
+        );
+        assert_eq!(
+            out["choices"][0]["message"]["reasoning_content"],
+            "用户要求只回两个字母……",
+            "思考正文不该被丢"
+        );
+        assert_eq!(out["usage"]["completion_tokens"], 200);
+
+        let end = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_END)
+            .expect("没有 resp_end");
+        assert_eq!(
+            end["finish_reason"], "length",
+            "账本里的 finish_reason 还写着 stop：{end}"
+        );
+    }
+
+    /// 退回路径也得站稳：引擎没给 `done_reason` 时按 stop 报，别凭空造一个 length 出来。
+    #[tokio::test]
+    async fn an_ollama_answer_without_done_reason_still_says_stop() {
+        let fake = FakeEngine::start(&[
+            ("/api/tags", 200, r#"{"models":[{"name":"qwen2.5:7b"}]}"#),
+            ("/api/ps", 200, r#"{"running":[]}"#),
+            (
+                "/api/chat",
+                200,
+                r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"PONG"},"done":true,"prompt_eval_count":4,"eval_count":3}"#,
+            ),
+        ])
+        .await;
+        let engine = Engine::Ollama(engine::ollama::Ollama {
+            base: fake.base.clone(),
+            disclosure: Disclosure::default(),
+            api_key: String::new(),
+        });
+        let sessions = sessions_for(&engine, modelname::Policy::default());
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+
+        assert!(advertise(&[pipe(&engine, &sessions)], &tx).await);
+        let _ = rx.recv().await.expect("models 帧");
+
+        let body = serde_json::to_vec(&json!({
+            "model": "qwen2.5:7b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .expect("json");
+        sessions.start(
+            tx.clone(),
+            Frame {
+                t: T_REQ.into(),
+                sid: Some("sid-nodone".into()),
+                method: Some("POST".into()),
+                path: Some("/v1/chat/completions".into()),
+                b64: Some(B64.encode(&body)),
+                ..Default::default()
+            },
+        );
+        let frames = drain(&mut rx).await;
+        let out = whole_body_of(&frames);
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        let end = frames
+            .iter()
+            .find(|f| f["t"] == T_RESP_END)
+            .expect("没有 resp_end");
+        assert_eq!(end["finish_reason"], "stop");
     }
 
     /// provider 用 --model-deny / --model-allow 收窄目录时，两种写法都要生效：

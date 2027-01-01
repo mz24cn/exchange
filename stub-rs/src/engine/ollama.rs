@@ -668,12 +668,21 @@ async fn passthrough_json(
             "estimate".to_string(),
         )
     };
+    // done_reason 原样照抄，**别写死 "stop"**。Ollama 把预算花完时说的是 length；写死就是把
+    // 「max_tokens 太小、正文还没开口就被截断」报成「正常说完」。代价不止在客户端看见的那一眼：
+    // 账本里的 finish_reason 也来自这里，中心侧按它记账/评分，一条空正文的截断回答会被当成
+    // 一次成功服务（qwen3 这类开着思考的模型最常踩：200 个 token 全花在 thinking 上）。
+    // 只有引擎没给这个字段时才退回 stop。
+    let fin = match v.get("done_reason").and_then(|x| x.as_str()) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => "stop".to_string(),
+    };
     let resp = json!({
         "id": "chatcmpl-ollama",
         "object": "chat.completion",
         "created": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
         "model": model,
-        "choices": [{"index":0,"message":{"role":"assistant","content":content,"reasoning_content":thinking},"finish_reason":"stop"}],
+        "choices": [{"index":0,"message":{"role":"assistant","content":content,"reasoning_content":thinking},"finish_reason": fin}],
         "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
     });
     let bytes = resp.to_string().into_bytes();
@@ -686,7 +695,7 @@ async fn passthrough_json(
             stub_estimated: source == "estimate",
         },
         usage_source: source,
-        finish_reason: "stop".into(),
+        finish_reason: fin,
         ttft_ms: super::now_millis(start),
         duration_ms: super::now_millis(start),
         engine: "ollama".into(),
