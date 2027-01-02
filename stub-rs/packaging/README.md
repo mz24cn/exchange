@@ -119,11 +119,29 @@ STUB_GH_OFFLINE_DIR=/tmp/ghrel ./packaging/publish-manifest-from-github.sh
    缺包时整次拒绝（`tests/live-dir.sh`）。清单响应带 `Cache-Control: no-store` 且不进压缩字节
    缓存，否则要等中心那条 `max-age=604800` 才被浏览器看见。详见 `new-api/docs/07` §1.2。
 
+7. **verify.sh 除了查包，还扫仓库里每一份 .sh**（新增的测试脚本也算在内）。0.1.35 第一次
+   发不出去就红在这条：`in-place.sh` / `in-place-live.sh` 里 `$PID0）` 这种裸变量紧跟全角
+   括号，bash 3.2 会把 `）` 吞进变量名，那行变成「找不到命令」。本地 bash 5 全绿、所有套件
+   全绿，只有 macOS 那个解释器炸 —— 所以这道「包体外」的门禁不是洁癖。发之前先跑：
+   `bash packaging/bash32-lint.sh $(git ls-files '*.sh')`。
+8. **mac runner 的 rustc 比开发机旧**：别用只有新 std 才有的 API。这是 0.1.35 那一次红的
+   第二条：`std::os::unix::process::parent_pid()` 本机 1.100 编得过，mac runner 上
+   E0425（not found in `std::os::unix::process`）。要问父进程就换 `ps -o ppid= -p <自己>`，
+   BSD ps 与 GNU ps 都认，一次 fork 换掉「绑某个编译器版本」。
+
 失败时怎么看日志：Actions 的 runs/jobs/artifacts 三个 REST 接口对匿名请求一律 404（公开仓库
 也一样），开发机上通常只有 SSH key。所以除了 `gh issue` 那条通道，`ci-diag.sh` 会把日志按 job
 推到 `ci-diagnostics-<job>` 分支，`git fetch origin 'refs/heads/ci-diagnostics-*:refs/remotes/origin/*'`
 就能读；再不行就用匿名可读的 `commits/<sha>/check-runs` 与 `/annotations`，至少拿到退出码和行号，
 然后照着在干净 clone 里把 CI 的步骤顺序复跑一遍 —— 0.1.1 那次就是这么定位到 verify.sh 的。
+
+2027-01-02 起这条通道补硬了：「失败时开 issue」那步原本排在出包**之后、自检之前**，红在
+verify.sh 时它已经 skipped，issue 里连一行 FAIL 都没有；现在它挪到 linux / macos 两个 job 的
+末尾，并把 `build.log` + `verify.log` 一起带出去（macos 那条还会把 mac 安装器重新 `--unpack`
+一遍）。顺带破了一桩旧悬案：macos job 上一版红在「看包」那步、退 127 却毫无原因，其实是
+build.sh 把编译失败的平台列进「跳过」后仍退 0，dist 里没有 mac 包，那一步的 glob 展开成空 →
+`bash` 找不到一个叫 `stubd-*-macos-*-install.sh` 的命令。（旁证：那一次 release 只有 linux 与
+windows 三个包、一个 mac 包都没有。）
 
 清单里还带一份**出厂默认中心地址**（`default_center_url = wss://x.ei.ac.cn/satnet/tunnel`），
 首页的安装命令就是用它拼的；**清单缺失时首页也回落到同一个地址**，不会给出
