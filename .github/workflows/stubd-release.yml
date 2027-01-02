@@ -188,6 +188,27 @@ jobs:
           ./packaging/build.sh 2>&1 | tee build.log
           exit "${PIPESTATUS[0]}"
 
+      - name: 自检产物（全静态 / SHA256SUMS 一致 / install.sh 行为）
+        working-directory: stub-rs
+        # tee 到文件是这轮补的：0.1.35 就挂在 verify.sh（仓库里 .sh 的 bash 3.2 门禁），
+        # 而它原本排在「失败时开 issue」之后 —— 那步早跑完（skipped），issue 里一行 FAIL 都没有；
+        # 本地又交叉不出包（ar 在 ring 上 SIGSEGV），于是「红在哪一行」只能靠猜。
+        run: |
+          ./packaging/verify.sh 2>&1 | tee verify.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: 产物快照
+        working-directory: stub-rs
+        run: |
+          ls -la dist/*/
+          head -40 dist/*/MANIFEST.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stubd-linux
+          path: stub-rs/dist/*/
+          if-no-files-found: error
+
       - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
         if: failure()
         env:
@@ -204,6 +225,9 @@ jobs:
             fi
             for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
             [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
+            [ -f stub-rs/verify.log ] && { echo "### verify.sh";
+              grep -E "FAIL|失败|通过" stub-rs/verify.log | tail -40 \
+                || tail -25 stub-rs/verify.log; }
             echo '```'
           } > "$b"
           title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
@@ -215,21 +239,6 @@ jobs:
           STUB_DIAG_JOB="${JOBSLUG}" bash stub-rs/packaging/ci-diag.sh \
             || echo "推 ci-diagnostics-${JOBSLUG} 失败（多半是 token 没有 contents:write）" >&2
 
-      - name: 自检产物（全静态 / SHA256SUMS 一致 / install.sh 行为）
-        working-directory: stub-rs
-        run: ./packaging/verify.sh
-
-      - name: 产物快照
-        working-directory: stub-rs
-        run: |
-          ls -la dist/*/
-          head -40 dist/*/MANIFEST.json
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: stubd-linux
-          path: stub-rs/dist/*/
-          if-no-files-found: error
 
   macos:
     needs: plan
@@ -251,31 +260,6 @@ jobs:
         run: |
           ./packaging/build.sh 2>&1 | tee build.log
           exit "${PIPESTATUS[0]}"
-
-      - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOBSLUG: ${{ github.job }}
-        run: |
-          set +e
-          b=$(mktemp)
-          {
-            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "host: $(uname -sm)（mac runner 出 Mach-O 用的是 Xcode 的 SDK 与 ld）"
-            echo '```'
-            if ! ls /tmp/stubd-build-*.log >/dev/null 2>&1 && [ ! -f stub-rs/build.log ]; then
-              echo "（build.sh 没跑过：失败在更早的步骤 —— 看该 job 的步骤列表，别只看这个 issue）"
-            fi
-            for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
-            [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
-            echo '```'
-          } > "$b"
-          title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
-          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
-          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
-          STUB_DIAG_JOB="${JOBSLUG}" bash stub-rs/packaging/ci-diag.sh \
-            || echo "推 ci-diagnostics-${JOBSLUG} 失败（多半是 token 没有 contents:write）" >&2
 
       - name: 看包里的 launchd 定义与签名状态
         working-directory: stub-rs
@@ -302,6 +286,41 @@ jobs:
           name: stubd-macos
           path: stub-rs/dist/*/
           if-no-files-found: error
+
+      - name: 失败时把日志开成 issue（job 日志要 admin 才能下载，issue 公开可读）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBSLUG: ${{ github.job }}
+        run: |
+          set +e
+          b=$(mktemp)
+          {
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "host: $(uname -sm)（mac runner 出 Mach-O 用的是 Xcode 的 SDK 与 ld）"
+            echo '```'
+            if ! ls /tmp/stubd-build-*.log >/dev/null 2>&1 && [ ! -f stub-rs/build.log ]; then
+              echo "（build.sh 没跑过：失败在更早的步骤 —— 看该 job 的步骤列表，别只看这个 issue）"
+            fi
+            for f in /tmp/stubd-build-*.log; do [ -f "$f" ] && { echo "### $f"; tail -60 "$f"; }; done
+            [ -f stub-rs/build.log ] && { echo "### build.sh 输出"; tail -40 stub-rs/build.log; }
+            # 「看包」那步挂了只有它自己的控制台知道为什么（exit 127 猜不出来）：
+            # 这里把同一条解包再跑一遍，失败原因直接写进 issue。
+            for t in stub-rs/dist/*/stubd-*-macos-*-install.sh; do
+              [ -f "$t" ] || continue
+              echo "### 重新解包 $t"
+              rm -rf /tmp/diag-mac
+              bash "$t" --unpack /tmp/diag-mac 2>&1 | tail -20 \
+                || echo "  解包失败（多半就是这一步让 job 红的）"
+            done
+            echo '```'
+          } > "$b"
+          title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
+          ex=$(gh issue list --search "$title in:title" --json number -q '.[0].number // empty')
+          if [ -n "$ex" ]; then gh issue comment "$ex" --body-file "$b"; else gh issue create --title "$title" --body-file "$b"; fi
+          STUB_DIAG_JOB="${JOBSLUG}" bash stub-rs/packaging/ci-diag.sh \
+            || echo "推 ci-diagnostics-${JOBSLUG} 失败（多半是 token 没有 contents:write）" >&2
+
 
   # macOS 那条队会被「排 15 分钟然后 cancel」（run 67/69/73 实测：job 连 Set up job
   # 都没有，runner=None）。这里再要一张 macos-latest 的排队票：同一 attempt 里两次
