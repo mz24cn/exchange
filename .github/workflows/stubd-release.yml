@@ -204,7 +204,10 @@ jobs:
           # 所以脚本默认关掉（开发机上跑会把测试造出来的假二进制装进真 PATH，2027-01-02 本机
           # 就是这么中的）。GitHub 的 runner 是一次性虚拟机，这里显式开闸换回真覆盖：
           # 「服务读的那份配置里完成登记」这条只能以 root 验。
-          sudo env STUB_TEST_ALLOW_SYSTEM_WRITES=1 bash packaging/tests/install-identity.sh
+          # tee 的理由与 verify 一样：这一步红的时候 issue 里得看得见是哪条用例红的。
+          sudo env STUB_TEST_ALLOW_SYSTEM_WRITES=1 bash packaging/tests/install-identity.sh \
+            2>&1 | tee /tmp/stubd-test-identity-system.log
+          if [ "${PIPESTATUS[0]}" -ne 0 ]; then exit "${PIPESTATUS[0]}"; fi
           echo "--- 退出后自检：runner 上也不该留下 stubd 用户与系统级假二进制 ---"
           ! getent passwd stubd
           [ ! -e /usr/local/bin/stubd ]
@@ -240,6 +243,10 @@ jobs:
             [ -f stub-rs/verify.log ] && { echo "### verify.sh";
               grep -E "FAIL|失败|通过" stub-rs/verify.log | tail -40 \
                 || tail -25 stub-rs/verify.log; }
+            for f in /tmp/stubd-test-*.log; do
+              [ -f "$f" ] && { echo "### $f";
+                grep -E "FAIL|SKIP|通过 [0-9]+" "$f" | tail -40 || tail -30 "$f"; }
+            done
             echo '```'
           } > "$b"
           title="CI 出包失败 ${GITHUB_SHA:0:7} ${JOBSLUG}"
