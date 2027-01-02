@@ -80,7 +80,7 @@ trap cleanup_end EXIT HUP INT TERM
 SYSTEM_TESTS=0
 if [ "$(id -u)" = "0" ] && [ "${STUB_TEST_ALLOW_SYSTEM_WRITES:-0}" = "1" ]; then SYSTEM_TESTS=1; fi
 SYS_WHY="需要 root，且需要 STUB_TEST_ALLOW_SYSTEM_WRITES=1（这组会写 /etc、/usr/local/bin、/var/lib 并建系统用户，只在一次性容器里开）"
-NO_SYS="$SYS_WHY；且本机原本没有 systemd"
+NO_SYS="${SYS_WHY}；且本机原本没有 systemd"
 
 PASS=0; FAIL=0; SKIP=0
 CASE=""
