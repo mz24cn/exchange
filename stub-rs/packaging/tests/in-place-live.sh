@@ -90,9 +90,9 @@ while [ "$_i" -lt 6 ]; do
   [ -n "$PID0" ] && break
 done
 t "场景本身"
-[ -n "$PID0" ] && ok "桩在跑（pid $PID0）" || bad "假桩没起来，后面无意义"
+[ -n "$PID0" ] && ok "桩在跑（pid ${PID0}）" || bad "假桩没起来，后面无意义"
 if [ -n "$PID0" ]; then
-  [ "$(exe_of "$PID0")" = "$BIN" ] && ok "它的可执行文件就是这条路径" || bad "exe 不是 $BIN（$(exe_of "$PID0")）"
+  [ "$(exe_of "$PID0")" = "$BIN" ] && ok "它的可执行文件就是这条路径" || bad "exe 不是 ${BIN}（$(exe_of "$PID0")）"
 fi
 
 IPARGS="--in-place --bin-path $BIN --config-path $CFG"
@@ -108,7 +108,7 @@ exists "$BIN.old" "旧那份留成 rollback"
 
 t "改名没打断正在跑的那台（旧进程跟着 inode 走到 .old）"
 if [ -n "$PID0" ] && kill -0 "$PID0" 2>/dev/null; then
-  ok "旧进程还活着（pid $PID0）"
+  ok "旧进程还活着（pid ${PID0}）"
   case "$(exe_of "$PID0")" in
     *"$BIN.old"*) ok "它的 exe 变成 $BIN.old（rename 跟着走，不是「已删除」）" ;;
     *) bad "旧进程 exe = $(exe_of "$PID0")，应跟着改名到 .old" ;;
@@ -124,7 +124,7 @@ code_is 0
 has "已按原路径后台拉起"
 has "$BIN --config $CFG"
 if [ -n "$PID0" ]; then
-  kill -0 "$PID0" 2>/dev/null && bad "旧进程（$PID0）还在 —— 会出现两个同 link_secret 的隧道" || ok "旧进程已停"
+  kill -0 "$PID0" 2>/dev/null && bad "旧进程（${PID0}）还在 —— 会出现两个同 link_secret 的隧道" || ok "旧进程已停"
 fi
 PID1=""; _i=0
 while [ "$_i" -lt 6 ]; do
@@ -134,9 +134,9 @@ while [ "$_i" -lt 6 ]; do
 done
 t "重启后跑的是**原来那条路径**上的新二进制"
 if [ -n "$PID1" ]; then
-  ok "有桩在跑（pid $PID1）"
+  ok "有桩在跑（pid ${PID1}）"
   [ "$(exe_of "$PID1")" = "$BIN" ] \
-    && ok "exe = $BIN（不是 .old、不是「已删除」、不是标准落点）" \
+    && ok "exe = ${BIN}（不是 .old、不是「已删除」、不是标准落点）" \
     || bad "exe = $(exe_of "$PID1")，应为 $BIN"
 else
   bad "没按原路径把桩拉起来"

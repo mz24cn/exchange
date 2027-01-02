@@ -123,7 +123,7 @@ if [ -z "$PID0" ]; then
   printf '小结：%d 条通过，%d 条失败\n' "$PASS" "$FAIL"
   exit 1
 fi
-ok "桩在跑（pid $PID0）"
+ok "桩在跑（pid ${PID0}）"
 
 IPARGS="--in-place --bin-path $APPBIN --config-path $CFGF"
 
