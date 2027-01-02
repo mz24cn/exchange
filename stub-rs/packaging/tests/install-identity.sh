@@ -52,17 +52,35 @@ STUBD_USER_CREATED=0
 PRE_ETC=0; [ -d /etc/stubd ] && PRE_ETC=1
 PRE_UNIT=0; [ -f /etc/systemd/system/satnet-stubd.service ] && PRE_UNIT=1
 PRE_BIN=0; [ -e /usr/local/bin/stubd ] && PRE_BIN=1
+PRE_STATE=0; [ -d /var/lib/stubd ] && PRE_STATE=1
+PRE_USER=0; getent passwd stubd >/dev/null 2>&1 && PRE_USER=1
 cleanup_end() {
   rm -rf "$WORK"
   [ "$PRE_UNIT" = 0 ] && rm -f /etc/systemd/system/satnet-stubd.service
   [ "$PRE_BIN" = 0 ] && rm -f /usr/local/bin/stubd
   [ "$PRE_ETC" = 0 ] && rm -rf /etc/stubd
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
-  if [ "$STUBD_USER_CREATED" = "1" ] && command -v userdel >/dev/null 2>&1; then
+  # 状态目录与系统用户：开闸跑过就得收干净。判据用「跑之前有没有」而不是「哪一步建的」——
+  # 建用户的入口不止一处（install.sh 自己 useradd、组内 useradd、macOS 模拟分支也 mkdir），
+  # 数漏一个就在开发机上留一个 uid 995 的账号和一个空的 /var/lib/stubd。
+  [ "$PRE_STATE" = 0 ] && rm -rf /var/lib/stubd
+  if [ "$PRE_USER" = 0 ] || [ "$STUBD_USER_CREATED" = "1" ]; then
     userdel stubd >/dev/null 2>&1 || true
+    groupdel stubd >/dev/null 2>&1 || true
   fi
 }
 trap cleanup_end EXIT HUP INT TERM
+
+# root 只是必要条件之一。这一组用例会**真刀真枪**写本机：/etc/stubd/config.toml、
+# /usr/local/bin/stubd、/var/lib/stubd、/etc/systemd/system/satnet-stubd.service，还建 stubd
+# 系统用户。一次性容器里无所谓，在**跑着真桩的开发机**上就是事故（2027-01-02 本机踩过：
+# 测试造的假二进制装进了 /usr/local/bin，系统用户留下了，卸载用例还把在跑的用户级桩连
+# pid 一起收走 —— 上面的 cleanup 只收尾文件，收尾不了被杀掉的进程）。所以除了 root，
+# 还要显式开闸：STUB_TEST_ALLOW_SYSTEM_WRITES=1（CI 的容器 job 里设）。
+SYSTEM_TESTS=0
+if [ "$(id -u)" = "0" ] && [ "${STUB_TEST_ALLOW_SYSTEM_WRITES:-0}" = "1" ]; then SYSTEM_TESTS=1; fi
+SYS_WHY="需要 root，且需要 STUB_TEST_ALLOW_SYSTEM_WRITES=1（这组会写 /etc、/usr/local/bin、/var/lib 并建系统用户，只在一次性容器里开）"
+NO_SYS="$SYS_WHY；且本机原本没有 systemd"
 
 PASS=0; FAIL=0; SKIP=0
 CASE=""
@@ -94,9 +112,9 @@ cp "$EXAMPLE_SRC" "$PKG/etc/stubd/config.example.toml"
 cat > "$PKG/bin/stubd" <<'FAKE'
 #!/bin/sh
 BAKED_VER=test
-cfg=""; pp=0
+cfg=""; pp=0; enr=0
 while [ $# -gt 0 ]; do
-  case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) pp=1; shift ;; *) shift ;; esac
+  case "$1" in --config) cfg="$2"; shift 2 ;; --print-paths) pp=1; shift ;; --enroll) enr=1; shift ;; *) shift ;; esac
 done
 [ -n "$cfg" ] || { echo "fake-stubd: 缺 --config" >&2; exit 2; }
 [ -f "$cfg" ] || { echo "fake-stubd: 配置文件不存在 $cfg" >&2; exit 1; }
@@ -121,6 +139,18 @@ inchan=$(LC_ALL=C awk '
   END { print n + 0 }
 ' "$cfg")
 [ "${inchan:-0}" = "0" ] || { echo "fake-stubd: 渠道不带身份：link_secret/setup_key 写在引擎/渠道段里了" >&2; exit 1; }
+# 安装器现在把登记这一步交给桩（0.1.36 起不再把装机凭据写进配置）。--enroll 时只该从
+# 环境里拿到那枚 key：把「拿到的是什么、配置里有几行 setup_key」记下来，让测试断言
+# 「key 走环境变量、没落盘」。FAKE_ENROLL_FAIL=1 模拟中心不可达 / key 打错。
+if [ "$enr" = "1" ]; then
+  if [ -n "${FAKE_ENROLL_LOG:-}" ]; then
+    _incfg=$(LC_ALL=C grep -c '^[[:space:]]*setup_key[[:space:]]*=' "$cfg" 2>/dev/null)
+    printf 'enroll key=%s cfg_setup_key_lines=%s\n' "${SATNET_SETUP_KEY:-}" "${_incfg:-0}" >> "$FAKE_ENROLL_LOG"
+  fi
+  [ "${FAKE_ENROLL_FAIL:-0}" = "1" ] && { echo "fake-stubd: 模拟中心不可达，登记没走通" >&2; exit 1; }
+  printf '已向中心登记本机（fake）\n'
+  exit 0
+fi
 acc=$(LC_ALL=C awk 'match($0,/^[[:space:]]*account[[:space:]]*=[[:space:]]*"/){t=substr($0,RSTART+RLENGTH);q=index(t,"\"");if(q>0){print substr(t,1,q-1);exit}}' "$cfg")
 [ "${#sec}" -ge 16 ] || { echo "fake-stubd: link_secret 至少 16 字符（当前 ${#sec}）" >&2; exit 1; }
 LC_ALL=C printf '%s' "$sec" | LC_ALL=C grep -q '[[:cntrl:]]' && { echo "fake-stubd: link_secret 含控制字符" >&2; exit 1; }
@@ -129,7 +159,12 @@ printf 'stubd %s\n  配置: %s\n  account: %s\n  node_id: %s\n' "${FAKE_STUBD_VE
 # 不能一起常驻，否则脚本自己等自己 sleep。
 if [ "$pp" = "1" ]; then exit 0; fi
 if [ "${FAKE_STUBD_DIE:-0}" = "1" ]; then echo "fake-stubd: 模拟引擎地址错了，起来就退" >&2; exit 3; fi
-if [ "${FAKE_STUBD_DAEMON:-0}" = "1" ]; then printf 'fake-stubd: 常驻中\n'; sleep 120; fi
+if [ "${FAKE_STUBD_DAEMON:-0}" = "1" ]; then
+  if [ -n "${FAKE_ENROLL_LOG:-}" ]; then
+    printf 'daemon key=%s\n' "${SATNET_SETUP_KEY:-}" >> "$FAKE_ENROLL_LOG"
+  fi
+  printf 'fake-stubd: 常驻中\n'; sleep 120
+fi
 FAKE
 chmod 755 "$PKG/bin/stubd"
 
@@ -177,18 +212,19 @@ home_reset() { rm -rf "$WORK/home"; mkdir -p "$WORK/home"; }
 # account / secret / api-key 的落盘规则，所以默认替它们带上一个测试 setup-key；
 # 只有「缺 setup-key 该拒装」那一组用 run_user_bare 原样跑。
 TEST_SK="sk-IDENTITYTEST00000000000000000"
+ENROLL_LOG="$WORK/enroll.log"   # 假桩把「被叫去登记时拿到了什么」记在这儿（key 明文只进这个文件）
 run_user() {
-  : > "$SYSCCTL_LOG"
+  : > "$SYSCCTL_LOG"; : > "$ENROLL_LOG"
   # --run --no-start：把形态钉死成「用户级、只落文件」。0.1.21 起不带形态参数会自己选
   # （root + 有 systemd 就装成服务！），身份类用例只关心配置文件怎么写，必须钉住形态，
   # 也不能顺手拉起一个 sleep 的假进程留给下一个用例。
-  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start "$@" 2>&1)
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= FAKE_ENROLL_LOG="$ENROLL_LOG" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start "$@" 2>&1)
   CODE=$?
   CFG_READ=$(cat "$CFG_USER" 2>/dev/null)   # 断言「值还在不在」用原始文件内容，不依赖某一种引号读法
 }
 run_user_bare() {
-  : > "$SYSCCTL_LOG"
-  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run --no-start "$@" 2>&1)
+  : > "$SYSCCTL_LOG"; : > "$ENROLL_LOG"
+  OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= FAKE_ENROLL_LOG="$ENROLL_LOG" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run --no-start "$@" 2>&1)
   CODE=$?
   CFG_READ=$(cat "$CFG_USER" 2>/dev/null)
 }
@@ -210,7 +246,7 @@ absent "$CFG_USER" "用户级配置文件"
 absent "$WORK/home/.local/share/stubd" "状态目录"
 [ ! -s "$SYSCCTL_LOG" ] && ok "没调用过 systemctl" || bad "缺 setup-key 时不该调用 systemctl：$(cat "$SYSCCTL_LOG")"
 t "缺 setup-key（--system，校验在建目录/建用户/装单元之前）"
-if [ "$(id -u)" = "0" ]; then
+if [ "$SYSTEM_TESTS" = "1" ]; then
   sys_reset
   : > "$SYSCCTL_LOG"
   OUT=$(PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system 2>&1); CODE=$?
@@ -223,7 +259,7 @@ if [ "$(id -u)" = "0" ]; then
   absent "/etc/systemd/system/satnet-stubd.service" "systemd 单元"
   [ ! -s "$SYSCCTL_LOG" ] && ok "没调用过 systemctl（未注册/未 enable/未启动）" || bad "缺 setup-key 时不该调用 systemctl：$(cat "$SYSCCTL_LOG")"
 else
-  skip "--system 缺 setup-key 副作用检查" "需要 root"
+  skip "--system 缺 setup-key 副作用检查" "$SYS_WHY"
 fi
 t "已有 link_secret 的机器不带 setup-key：照样装（重跑 / 恢复档案不该被拦）"
 home_reset; mkdir -p "$(dirname "$CFG_USER")"
@@ -246,7 +282,11 @@ has "rotate"
 SEC1="$(cfg_get link_secret "$CFG_USER")"
 ACC1="$(cfg_get account "$CFG_USER")"
 [ "$ACC1" = "alice" ] && ok "account=alice 落盘" || bad "account 应为 alice，实际 $ACC1"
-[ "$(cfg_get setup_key "$CFG_USER")" = "$TEST_SK" ] && ok "setup_key 落盘（桩首次启动拿它登记）" || bad "setup_key 没落盘：$(cfg_get setup_key "$CFG_USER")"
+# 装机凭据是一次性的：写进配置就等于把这枚能花钱的 key 交给这台机器上所有读得到配置的人，
+# 而「写进去等桩自己删」在登记失败时根本不会删。所以配置里不该有它，登记由安装器现拿现用。
+[ -z "$(cfg_get setup_key "$CFG_USER")" ] && ok "setup_key 不落盘（一次性，交给桩登记）" || bad "setup_key 被写进了配置"
+[ "$(grep -c 'enroll key='"$TEST_SK"' cfg_setup_key_lines=0' "$ENROLL_LOG" 2>/dev/null)" -ge 1 ] \
+  && ok "登记这一步真跑了，凭据走环境变量、配置里没有它" || bad "桩没被叫去登记：$(cat "$ENROLL_LOG" 2>/dev/null)"
 hasnt "$TEST_SK" "终端里没有 setup-key 明文"
 if [ "${#SEC1}" -eq 64 ] && ! LC_ALL=C printf '%s' "$SEC1" | LC_ALL=C grep -q '[^0-9a-f]'; then
   ok "生成的是 64 个十六进制字符"
@@ -505,7 +545,7 @@ code_is 2; has "被注释掉了"
   && ok "停手时没往里补一条生效的 secret" || bad "停手却写了一条生效的 secret"
 
 echo "== 4. --system：参数齐了才真的注册 + enable + 启动，权限收窄"
-if [ "$(id -u)" = "0" ]; then
+if [ "$SYSTEM_TESTS" = "1" ]; then
   if ! id stubd >/dev/null 2>&1; then
     STUBD_USER_CREATED=1   # 之前不存在 → 这轮安装/测试建的 → 退出时删
     useradd --system --no-create-home --shell /usr/sbin/nologin --user-group stubd >/dev/null 2>&1 || true
@@ -603,7 +643,7 @@ if [ "$(id -u)" = "0" ]; then
   fi
   sys_reset
 else
-  skip "--system 全组（enable/restart、权限 640、重装保留、校验失败不注册）" "需要 root"
+  skip "--system 全组（enable/restart、权限 640、重装保留、校验失败不注册）" "$SYS_WHY"
 fi
 
 echo "== 4b. 没有 systemd/launchd 的机器（容器是最常见的一种）与 --run"
@@ -611,7 +651,7 @@ echo "== 4b. 没有 systemd/launchd 的机器（容器是最常见的一种）�
 # 在容器里按首页那条 --system 命令跑就是失败。这条路径必须做到三件事：失败时把容器能走的
 # 路讲清楚；加 --run 就真把进程拉起来并确认真的活着；起来又退时不能报成功。
 STATE_USER="$WORK/home/.local/share/stubd"
-if [ "$(id -u)" = "0" ]; then
+if [ "$SYSTEM_TESTS" = "1" ]; then
   t "--system 但这台机器没有跑着的 systemd：非 0 退出，并把容器路径说清楚"
   sys_reset
   rm -rf /run/systemd/system           # 本组就是要没有 systemd；退出时 cleanup 会照原样处理
@@ -664,7 +704,7 @@ if [ "$(id -u)" = "0" ]; then
   has "停掉 --run 起的后台进程"
   if [ -n "$PIDS_BEFORE" ] && kill -0 "$PIDS_BEFORE" 2>/dev/null; then bad "卸载后进程还在跑"; else ok "卸载把后台进程停了"; fi
 else
-  skip "--system + --run / 无 systemd / 卸载停进程 三条" "需要 root"
+  skip "--system + --run / 无 systemd / 卸载停进程 三条" "$SYS_WHY"
 fi
 
 t "用户级 --run：进程真的在跑，日志与 pid 都在状态目录"
@@ -756,7 +796,7 @@ fi
 stop_fake_stubd
 
 t "默认 + 这台机器有 systemd 且是 root：直接装成开机常驻服务，不留后台进程"
-if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+if [ "$SYSTEM_TESTS" = "1" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
   OUT=$(HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
@@ -769,11 +809,11 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   [ ! -f /var/lib/stubd/stubd.pid ] && ok "服务形态没有 --run 那种 pid 文件" || bad "服务形态却落了 pid 文件"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
-  skip "默认 + 有 systemd → 服务形态" "需要 root 且本机原本没有 systemd"
+  skip "默认 + 有 systemd → 服务形态" "$NO_SYS"
 fi
 
 t "服务装得上但起不来：默认自动退成后台进程，不留一个开机自启的坏服务"
-if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+if [ "$SYSTEM_TESTS" = "1" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
   OUT=$(FAKE_STUBD_DAEMON=1 FAIL_START=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" 2>&1); CODE=$?
@@ -786,11 +826,11 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   if [ -f /var/lib/stubd/stubd.pid ]; then _p=$(cat /var/lib/stubd/stubd.pid); kill "$_p" 2>/dev/null || true; rm -f /var/lib/stubd/stubd.pid; fi
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
-  skip "服务起不来自动退级" "需要 root 且本机原本没有 systemd"
+  skip "服务起不来自动退级" "$NO_SYS"
 fi
 
 t "明确 --system 但服务起不来：照样非 0，不悄悄换个形态交付（CI / 镜像构建要的是这个）"
-if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+if [ "$SYSTEM_TESTS" = "1" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
   OUT=$(FAIL_START=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" 2>&1); CODE=$?
@@ -799,11 +839,11 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   [ ! -f /etc/systemd/system/satnet-stubd.service ] && ok "没留下半注册的坏单元" || bad "留下了半注册的坏单元"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
-  skip "--system 硬失败" "需要 root 且本机原本没有 systemd"
+  skip "--system 硬失败" "$NO_SYS"
 fi
 
 t "以前按用户级装过：改成常驻服务时沿用那条 link_secret，不在 /etc/stubd 现生成第二条"
-if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+if [ "$SYSTEM_TESTS" = "1" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system        # 这台机器本来没有 systemd；给它一个，看的是「装服务时身份跟不跟着走」
   sys_reset; home_reset; stop_fake_stubd
   mkdir -p "$(dirname "$CFG_USER")"
@@ -830,11 +870,11 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   hasnt "已现场生成 link_secret" "没有偷偷生成第二条身份"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
-  skip "装服务时沿用用户级 link_secret" "需要 root 且本机原本没有 systemd"
+  skip "装服务时沿用用户级 link_secret" "$NO_SYS"
 fi
 
 t "用户级那份里 link_secret 读不出（重复 key）：停手，不挑一条搬进 /etc/stubd"
-if [ "$(id -u)" = "0" ]; then
+if [ "$SYSTEM_TESTS" = "1" ]; then
   sys_reset; home_reset
   mkdir -p "$(dirname "$CFG_USER")"
   printf 'account = "alice"\nlink_secret = "%s"\nlink_secret = "%s"\n' "$HEX_A" "$HEX_B" > "$CFG_USER"
@@ -847,7 +887,7 @@ else
 fi
 
 t "系统级已有 link_secret：用户级那条不会覆盖它（哪边生效按装的位置算）"
-if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
+if [ "$SYSTEM_TESTS" = "1" ] && [ ! -d /run/systemd/system ]; then
   mkdir -p /run/systemd/system
   sys_reset; home_reset
   mkdir -p "$(dirname "$CFG_USER")" /etc/stubd
@@ -859,7 +899,7 @@ if [ "$(id -u)" = "0" ] && [ ! -d /run/systemd/system ]; then
   hasnt "把它接到 /etc/stubd" "系统级有身份时不提沿用"
   if [ "$SYSTEMD_PREEXISTED" = "0" ]; then rmdir /run/systemd/system /run/systemd 2>/dev/null || true; fi
 else
-  skip "系统级已有身份不被覆盖" "需要 root 且本机原本没有 systemd"
+  skip "系统级已有身份不被覆盖" "$NO_SYS"
 fi
 
 t "--no-start：文件就位，没有服务也没有进程（自己拼镜像 / 让桩当容器 PID 1）"
@@ -874,7 +914,7 @@ has "本次就要它在后台跑"
 [ ! -s "$SYSCCTL_LOG" ] && ok "没有碰 systemctl" || bad "--no-start 却调了 systemctl"
 
 t "--system 与 --run 同时给不是参数错误：那是「服务优先、失败退进程」的老写法"
-if [ "$(id -u)" = "0" ]; then
+if [ "$SYSTEM_TESTS" = "1" ]; then
   home_reset; sys_reset
   OUT=$(FAKE_STUBD_DAEMON=1 HOME="$WORK/home" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --run --setup-key "$TEST_SK" 2>&1); CODE=$?
   [ "$CODE" != 2 ] && ok "退出码不是 2（不是参数错误，实际 ${CODE}）" || bad "--system --run 被当成互斥参数拒了"
@@ -959,11 +999,10 @@ if [ -n "$FIRSTCH" ] && [ -n "$SEC_LINE" ] && [ "$SEC_LINE" -lt "$FIRSTCH" ]; th
 else
   bad "link_secret 位置错：line=${SEC_LINE:-无} 第一个渠道段=${FIRSTCH:-无}（真 stubd 会拒启）"
 fi
-if [ -n "$FIRSTCH" ] && [ -n "$SK_LINE" ] && [ "$SK_LINE" -lt "$FIRSTCH" ]; then
-  ok "setup_key 也在节点级那一段（第 $SK_LINE 行）"
-else
-  bad "setup_key 落进渠道段了：line=${SK_LINE:-无}"
-fi
+[ -z "$SK_LINE" ] && ok "setup_key 一行都没有（一次性凭据不写进配置，也就谈不上落在哪一段）" \
+  || bad "setup_key 又落盘了（第 $SK_LINE 行）"
+[ "$(grep -c 'cfg_setup_key_lines=0' "$ENROLL_LOG" 2>/dev/null)" -ge 1 ] \
+  && ok "桩被叫去登记时，配置里没有装机凭据" || bad "桩登记时配置里还留着装机凭据"
 if grep -qF 'api_key = "keep-me-local"' "$CFG_USER" && grep -qF 'api_key = "keep-me-vendor"' "$CFG_USER"; then
   ok "两条渠道自带的 api_key 一字未动"
 else
@@ -1245,7 +1284,7 @@ else
   grep -q '这台机器上没有' "$WORK/op.err" && ok "把「没有这个组」说出来了" \
     || bad "降级时一声不吭：$(cat "$WORK/op.err")"
 
-  if [ "$(id -u)" = "0" ]; then
+  if [ "$SYSTEM_TESTS" = "1" ]; then
     OPD2="$(mktemp -d "$WORK/op-present.XXXXXX")"
     own_path "root:$(id -gn)" 0750 0700 "$OPD2" 2>/dev/null
     [ "$(stat -c '%a' "$OPD2")" = "750" ] && ok "组存在时按目标 mode 收窄（正向分支没被改坏）" \
@@ -1351,9 +1390,9 @@ has "0.1.31"
 hasnt "缺 setup-key"
 [ "$(cfg_get link_secret "$CFG_USER")" = "$_SEC_KEEP" ] \
   && ok "--update 后 link_secret 一字未改（中心还是那台节点）" || bad "--update 换了身份"
-# setup_key 只该有一份（第一次装写的），--update 没再补一行
+# setup_key 一行都不该有：装机那份不落盘，--update 也不补
 _n_sk=$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")
-[ "$_n_sk" = "1" ] && ok "setup_key 没被 --update 再补一行" || bad "setup_key 出现 ${_n_sk} 行"
+[ "$_n_sk" = "0" ] && ok "setup_key 一行都没有" || bad "setup_key 出现 ${_n_sk} 行"
 
 t "同一版本再 --update：说清是重装而不是升级"
 run_user_bare --update
@@ -1385,6 +1424,137 @@ run_user --update --setup-key sk-ANOTHERKEYVALUE0000000000000000
 code_is 0
 [ "$(cfg_get link_secret "$CFG_USER")" = "$_SEC_KEEP" ] && ok "带 setup-key 也不换 link_secret" \
   || bad "带 setup-key 的 --update 把身份换了"
+
+# ============ 6) 装机凭据不落盘：新写法 + 老遗留 ============
+# 旧规矩是「把 setup_key 写进配置，桩登记成功后自己删」。这条链子有三个断点：登记没成
+# （key 打错 / 中心不可达 / 档案被拒）它就一直在盘上；系统级安装下配置属 root、桩以 stubd
+# 跑，删不动那一行；别人复制配置时顺手把能花钱的 key 也复制走。新规矩是一次性凭据只活在
+# 一条命令里。下面几条盯的是新规矩，以及**老配置里已经写着的**那份要被谁删掉。
+
+t "带 --setup-key 装机：配置里没有 setup_key，登记用环境变量喂给桩"
+home_reset
+run_user --account alice
+code_is 0
+[ -z "$(cfg_get setup_key "$CFG_USER")" ] && ok "配置里没有 setup_key" || bad "setup_key 被写进了配置"
+hasnt "$TEST_SK" "终端里没有 setup-key 明文"
+
+t "老配置里残留的 setup_key：不带 --setup-key 也被清掉，身份一字未改"
+home_reset
+run_user --account alice
+SEC_BEFORE=$(cfg_get link_secret "$CFG_USER")
+# 模拟 0.1.35 那次装机留下的那一行
+LC_ALL=C awk '{print} NR==1 {print "setup_key = \"sk-STALELEFTOVER0000000000000\""}' "$CFG_USER" > "$CFG_USER.new" \
+  && mv "$CFG_USER.new" "$CFG_USER"
+[ "$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")" = "1" ] || bad "预置遗留行没写进去"
+run_user_bare
+code_is 0
+[ "$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")" = "0" ] && ok "残留的 setup_key 被清掉了" \
+  || bad "重跑一次安装器，残留的 setup_key 还在"
+[ "$(cfg_get link_secret "$CFG_USER")" = "$SEC_BEFORE" ] && ok "清凭据不顺手动 link_secret（中心还是那台节点）" \
+  || bad "清 setup_key 把身份也改了"
+has "清掉了配置里上一版安装器留下的 setup_key"
+
+t "带 --setup-key 重跑：先把残留删掉，再把新 key 一次性递进登记"
+LC_ALL=C awk '{print} NR==1 {print "setup_key = \"sk-STALELEFTOVER0000000000000\""}' "$CFG_USER" > "$CFG_USER.new" \
+  && mv "$CFG_USER.new" "$CFG_USER"
+run_user --account alice
+code_is 0
+[ "$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")" = "0" ] && ok "旧残留 + 新 key 都没留在配置里" \
+  || bad "配置里还有 setup_key：$(grep -nE '^[[:space:]]*setup_key' "$CFG_USER")"
+[ "$(grep -c 'enroll key='"$TEST_SK"' cfg_setup_key_lines=0' "$ENROLL_LOG" 2>/dev/null)" -ge 1 ] \
+  && ok "登记时拿到的是命令行上那枚 key（配置里此时已清空）" || bad "登记没拿到 key：$(cat "$ENROLL_LOG" 2>/dev/null)"
+
+t "登记失败（中心不可达 / key 打错）：装机照完，配置里没有凭据，桩下次启动会再试"
+home_reset
+OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= FAKE_ENROLL_LOG="$ENROLL_LOG" FAKE_ENROLL_FAIL=1 \
+      PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --setup-key "$TEST_SK" --run --no-start 2>&1); CODE=$?
+[ "$CODE" = "0" ] && ok "登记没走通也不把装机判失败（装完的东西是对的）" || bad "登记失败导致装机退出 $CODE"
+[ -f "$CFG_USER" ] && ok "配置文件在（link_secret 已生成）" || bad "登记失败时连配置都没写出来"
+[ "$(grep -cE '^[[:space:]]*setup_key[[:space:]]*=' "$CFG_USER")" = "0" ] && ok "失败也不留凭据：配置里没有 setup_key" \
+  || bad "登记失败，凭据就躺在配置里了 —— 正是要修的那个洞"
+case "$OUT" in *"登记这一步没走通"*) ok "说清登记没走通、下次启动会再试" ;; *) bad "登记失败却没说清：应提示下次启动会再试" ;; esac
+hasnt "$TEST_SK" "登记失败的输出里也不回显 key"
+
+t "渠道段里同名的 setup_key 不碰（那是引擎自己的键）"
+home_reset; mkdir -p "$(dirname "$CFG_USER")"
+cat > "$CFG_USER" <<'CFGIN'
+center_url = "wss://x.ei.ac.cn/satnet/tunnel"
+link_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[channels]]
+id = "engine-a"
+base = "http://127.0.0.1:11434/v1"
+setup_key = "do-not-touch-me"
+CFGIN
+# 这里刻意让桩报错（渠道段带身份键 = 桩硬拒），要盯的是安装器**没有**顺手删用户的键来"修好"
+# 它：安装器只删节点级那一条，段里的同名键属于引擎自己，删了就是把用户的配置改了。
+run_user_bare
+code_is 1
+grep -qF 'setup_key = "do-not-touch-me"' "$CFG_USER" && ok "渠道段里的同名键一字未动（安装器不越权改用户配置）" \
+  || bad "安装器把渠道段里的 setup_key 也删了（那是引擎自己的配置）"
+has "渠道不带身份"
+
+t "凭据也可以走环境变量 SATNET_SETUP_KEY（命令行上不留这枚 key）"
+home_reset
+OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= FAKE_ENROLL_LOG="$ENROLL_LOG" FAKE_STUBD_DAEMON=1 \
+      SATNET_SETUP_KEY="$TEST_SK" PATH="$WORK/fakebin:$PATH" sh "$PKG/install.sh" --run 2>&1); CODE=$?
+[ "$CODE" = "0" ] && ok "退出码 0" || bad "环境变量交凭据时装机失败：$CODE"
+[ "$(grep -c 'enroll key='"$TEST_SK" "$ENROLL_LOG" 2>/dev/null)" -ge 1 ] \
+  && ok "登记照样跑了" || bad "环境变量里的凭据没被用来登记：$(cat "$ENROLL_LOG" 2>/dev/null)"
+[ -z "$(cfg_get setup_key "$CFG_USER")" ] && ok "配置里没有 setup_key" || bad "环境变量交进来的凭据被写进了配置"
+hasnt "$TEST_SK" "输出里没有 key 明文"
+# 安装器 --run 是直接把桩 nohup 起来的：桩继承了这份环境。安装器必须在接住凭据后立刻
+# 从自己的环境里抹掉，否则那枚 key 常驻在桩的 /proc/<pid>/environ 里，本机任何用户读得到。
+if grep -q '^daemon key=$' "$ENROLL_LOG" 2>/dev/null; then
+  ok "起起来的桩没有继承这枚 key（不在常驻进程的 environ 里）"
+else
+  bad "起起来的桩继承了 SATNET_SETUP_KEY：$(grep -a '^daemon ' "$ENROLL_LOG" 2>/dev/null)"
+fi
+pkill -f "$WORK/home/.local/bin/stubd" >/dev/null 2>&1 || true
+
+t "系统级安装：登记以服务账号跑（标记归服务），凭据与环境钉在服务那套目录上"
+# 本机没有 su / 没有 systemd，真跑不了 --system；这里用假的 id + su 盯**调用契约**：
+# 以哪个账号跑、状态目录钉没钉成单元里那个（enroll.ok 落在服务读得到的位置）、凭据是不是
+# 走环境而不是拼进命令行（拼进去的话一个带引号的值就能改写这条命令）。账号切换本身由
+# home-install-flow.sh 那套真建用户、真写 /etc 的用例覆盖。
+mkdir -p "$WORK/subin"
+cat > "$WORK/subin/id" <<'FAKEID'
+#!/bin/sh
+case "$1" in
+  stubd) exit 0 ;;
+  *) exec /usr/bin/id "$@" ;;
+esac
+FAKEID
+cat > "$WORK/subin/su" <<'FAKESU'
+#!/bin/sh
+# 只演 su 的调用契约：不带 - 时环境照带（真 su 也是），命令交给 -s 指定的 shell，
+# -c 后面的参数按位置参数传下去。契约不对就直接失败，别让断言去猜。
+user=""; sh_path=""; cmd=""; args=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) sh_path="$2"; shift 2 ;;
+    -c) cmd="$2"; shift 2 ;;
+    *) if [ -z "$user" ]; then user="$1"; else args="$args $1"; fi; shift ;;
+  esac
+done
+printf 'user=%s sh=%s key=[%s] state=[%s] home=[%s] cmd=%s args=%s\n' \
+  "$user" "$sh_path" "${SATNET_SETUP_KEY:-}" "${STUB_STATE_DIR:-}" "${HOME:-}" "$cmd" "$args" \
+  >> "${SU_CALL_LOG:-/dev/stdout}"
+[ "$user" = "stubd" ] && [ "$sh_path" = "/bin/sh" ] && [ -n "$cmd" ] || exit 8
+exec "$sh_path" -c "$cmd" $args
+FAKESU
+chmod 755 "$WORK/subin/id" "$WORK/subin/su"
+home_reset
+SU_LOG="$WORK/su-call.log"; : > "$SU_LOG"
+OUT=$(HOME="$WORK/home" XDG_CONFIG_HOME= FAKE_ENROLL_LOG="$ENROLL_LOG" SU_CALL_LOG="$SU_LOG" \
+      PATH="$WORK/subin:$WORK/fakebin:$PATH" sh "$PKG/install.sh" --system --setup-key "$TEST_SK" --no-start 2>&1); CODE=$?
+[ "$CODE" = "0" ] && ok "退出码 0" || bad "系统级形态装机失败：$CODE / $OUT"
+if grep -q 'user=stubd sh=/bin/sh' "$SU_LOG"; then ok "登记以 stubd 身份跑（标记归服务自己）"; else bad "没以服务账号登记：$(cat "$SU_LOG")"; fi
+grep -q "key=\[$TEST_SK\]" "$SU_LOG" && ok "凭据走环境递给桩" || bad "凭据没通过环境递进去：$(cat "$SU_LOG")"
+grep -qF 'state=[/var/lib/stubd]' "$SU_LOG" && grep -qF 'home=[/var/lib/stubd]' "$SU_LOG" \
+  && ok "状态目录钉成单元里那个（enroll.ok 落在服务读得到的位置）" || bad "没钉状态目录：$(cat "$SU_LOG")"
+grep -q -- '--enroll' "$SU_LOG" && ok "叫的是 stubd --enroll（登记逻辑只有一份）" || bad "没走 stubd --enroll：$(cat "$SU_LOG")"
+[ -z "$(cfg_get setup_key "$CFG_USER")" ] && ok "配置里没有 setup_key" || bad "系统级形态把凭据写进了配置"
 
 # —— bash 3.2 兼容（macOS 自带的那只 bash）——
 # 0.1.5 的 macOS 首装死在「变量名紧跟全角括号」：3.2 把 >=0x80 的字节当成变量名的一部分，

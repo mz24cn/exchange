@@ -178,6 +178,17 @@ Ubuntu/Debian、Alpine 用的都是它 —— 二进制里不带 libc，所以�
 `sk-…`）决定：`--account` 已废弃，带上来只会提示「已废弃并被忽略」，改不了归属。要把一台已
 登记过的机器挪到别的账号，先在中心删掉那个节点，再用新账号的密钥**加一把新的 link_secret**重跑安装（删节点不换身份：同一枚 link_secret 接回来还是原账号那份档案，会被直接拒）。
 
+**`--setup-key` 是一次性的，不进配置文件**（0.1.36 起）。安装器现场拿它打一次
+`/satnet/enroll`（凭据走环境变量交给 `stubd --enroll`，不落进命令行，也不落进 `config.toml`），
+脚本退出这枚 key 就没了 —— 这台机器往后的身份只有 `link_secret`。为什么改：0.1.35 及以前把
+这一行写进配置、指望桩登记成功后自己删，而登记没成（key 打错 / 中心不可达 / 档案被拒）它就一直
+在盘上，那是一枚能花钱的 API key；更糟的是系统级安装下配置属 root、桩以 `stubd` 身份跑，那一行
+根本删不动，「用后即焚」在最常见的那种安装里从来没发生过。桩仍然读得懂老配置里遗留的那一行：
+已登记就直接把它烧掉（不再打中心），没登记就登记完再烧；安装器重跑一次也顺手清掉（只删节点级
+那一条，`[[channels]]` 里的同名键属于引擎，不碰）。想让命令行上也不留痕：
+`SATNET_SETUP_KEY='<sk-…>' ./install.sh`（安装器接住后立刻从自己环境里抹掉，免得那枚 key
+常驻在桩的 `/proc/<pid>/environ` 里）。
+
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing     # 不查也行：自解压外壳自己会校验载荷字节与 SHA
 bash ./stubd-<ver>-linux-x86_64-install.sh --setup-key <中心「API 密钥」页里的 sk-…>   # arm64 换 arch
@@ -216,7 +227,8 @@ bash ./stubd-<ver>-linux-x86_64-install.sh --uninstall   # 停服/停后台进�
   两条出路不同，前者 `sudo` 重跑就把现在这条 `link_secret` 接过去（不现生第二条身份），后者得先
   启用 systemd 或改成容器 CMD。合成一句「没有 systemd 或不是 root」在一台有 systemd 的机器上读着
   像骗人——gpu-dev 上就是这么被问的（那边 PID 1 就是 systemd，缺的只是 sudo）。
-- 只给当前用户装、又不想起进程：`./install.sh --no-start --setup-key <sk-…>` →
+- 只给当前用户装、又不想起进程：`./install.sh --no-start --setup-key <sk-…>` →（`--no-start`
+  只是不起进程；登记照打一次中心 —— 不然下次启动还得再要一遍那枚凭据）→
   `~/.local/bin/stubd` + `~/.config/stubd/config.toml`（0600）。root + 有 systemd 的机器上
   不带参数会装成系统级服务，想留在用户级就显式加 `--run` 或 `--no-start`。
 - `install.sh` 里的 awk 一律用**正则字面量**，别用双引号字符串拼带反斜杠的动态正则：脚本叫的是
@@ -385,10 +397,11 @@ stubd --self-check --engine-base http://127.0.0.1:8080 --api-key '<引擎密钥>
 
 ```sh
 # 0.1.31 起：升级就是同一句加 --update（覆盖二进制；配置与状态目录不动，令牌有效则自动 restart）
-bash ./stubd-<新ver>-linux-x86_64-install.sh --update --setup-key <中心「API 密钥」页里的 sk-…>
+bash ./stubd-<新ver>-linux-x86_64-install.sh --update
 #   --update 要求本机已有 link_secret（没有就报错退出，不会把你变成另一台节点）；
+#   升级不需要 --setup-key：档案早就在了。带着它也只多做一次登记（key 不落盘，见上面那节）；
 #   包版本 == 已装版本就直接退出：不 stop 服务、不改配置、不 restart。跨版本才换二进制
-# windows：powershell -ExecutionPolicy Bypass -File .\stubd-<新ver>-windows-x86_64-install.ps1 --update --setup-key <sk-…>
+# windows：powershell -ExecutionPolicy Bypass -File .\stubd-<新ver>-windows-x86_64-install.ps1 -Update
 # 旧包（tar.gz 时代）：重跑里面的 install.sh 效果相同，只是没有版本比较这一步
 # 或者只换二进制：sudo cp bin/stubd /usr/local/bin/stubd && sudo systemctl restart satnet-stubd
 ```
@@ -406,6 +419,21 @@ bash packaging/tests/prune-dist.sh          # dist 只留最新两个版本，�
 sh   packaging/tests/manifest-serve.sh      # 中心清单与镜像可达（要在跑起来的中心上）
 bash packaging/verify.sh                    # 真发布物：五平台包、sha256、qemu 跑通 --version
 ```
+
+`install-identity.sh` 的 `--system` 那一组**默认关着**：它要 root，而且会真写本机的
+`/etc/stubd`、`/usr/local/bin/stubd`、`/var/lib/stubd`、systemd 单元并建 `stubd` 系统用户。
+一次性容器 / CI runner 里开闸跑（`.github/workflows/stubd-release.yml` 已加这步）：
+
+```sh
+sudo env STUB_TEST_ALLOW_SYSTEM_WRITES=1 bash packaging/tests/install-identity.sh
+```
+
+开发机上直接跑就是 12 条 SKIP——那是有意的。2027-01-02 在这台跑着真桩的机器上没开闸时它是
+照常执行的，结果测试造的假二进制进了 `/usr/local/bin/stubd`、系统用户被建起来，卸载用例还把
+在跑的用户级桩连 pid 一起收走了（那份 pid 文件属于另一个形态，本不该被 `--system` 卸载读）。
+两处都补了：脚本侧只停本次形态的进程，用例侧要显式开闸；退出时的 cleanup 现在按「跑之前有没有」
+来收尾，数漏一个入口也不会留东西在机器上。
+
 
 **这两个要在本机编 Rust，9p 挂载上跑不了**：`channels-config.sh` 和 `engines-config.sh` 第 45 行是
 `cargo build --offline --quiet`，没有 `target/debug/stubd` 就现编。这台开发机的 stub-rs 在 9p 共享盘上，

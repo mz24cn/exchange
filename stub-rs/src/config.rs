@@ -248,8 +248,10 @@ pub struct FileConfig {
     pub link_secret: Option<String>,
     /// 已废弃：见 Cli.account。中心不再据此定归属；留着只为读旧配置不报「未知键」。
     pub account: Option<String>,
-    /// 装机凭据（中心 web 上的 API 密钥）。**不该长期留在配置文件里**：`--enroll` 成功后
-    /// 会被 strip_setup_key_from_config 从文件里删掉（用后即焚）。
+    /// 装机凭据（中心 web 上的 API 密钥）。**约定是不落盘**：只从 `--setup-key` /
+    /// `SATNET_SETUP_KEY` 进来，安装器拿它换一次档案就完。这个字段留着是为向后兼容 ——
+    /// 0.1.35 及以前的安装器把它写进过配置，桩读到就照旧登记，并在登记成功后
+    /// （`strip_setup_key_from_config`）或启动发现已建档时（`drop_leftover_setup_key`）删掉。
     pub setup_key: Option<String>,
     /// 兼容项：中心侧已有的 node_id；留空由中心编号
     pub node_id: Option<String>,
@@ -1714,11 +1716,11 @@ impl Config {
             );
         }
         if setup_key_source == "config file" && !setup_key.is_empty() {
-            // 密钥躺在配置文件里 = 一枚能花钱的凭据长期留在别人机器上。装机成功后会被
-            // 从文件里删掉；这里先说明白，免得 provider 以为「写进配置才是正解」。
+            // 密钥躺在配置文件里 = 一枚能花钱的凭据长期留在别人机器上。0.1.36 起安装器不写它了，
+            // 读到的是老装机留下的尾巴；这里说明白它会被烧掉，免得 provider 以为「写进配置才是正解」。
             eprintln!(
-                "[stubd] 提示：setup_key 写在配置文件里只是装机用的，建档成功后会被删掉（用后即焚）；\
-                 之后的权利和义务都在 link_secret 上。"
+                "[stubd] 提示：配置里还写着一行 setup_key —— 装机用的一次性凭据（那枚 key 能花钱），\
+                 0.1.36 起安装器不再写它；这台已登记过就手工删掉，没登记过的话桩登记成功后会自己删。"
             );
         }
         // 引擎密钥：命令行 > 环境变量 > 配置文件，和其余项走同一条优先级链。
@@ -2603,9 +2605,22 @@ mod tests {
             fc.account.is_none(),
             "示例配置不该再出现有效的 account：归属由 setup-key 决定，account 已废弃"
         );
+        // setup_key 不许在示例里占一行（连注释占位都不行）：安装器不写它、桩也不该读它。
+        // 有人照示例抄、把占位取消注释 = 那枚能花钱的 key 落到盘上。示例只能教「怎么一次性给」。
+        let setup_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let t = l.trim().strip_prefix('#').unwrap_or(l.trim()).trim_start();
+                t.starts_with("setup_key")
+            })
+            .collect();
         assert!(
-            text.contains(r#"setup_key = "sk-"#),
-            "示例配置必须把 setup_key（中心 web 上那枚 API 密钥）摆在明面上：装机靠它换 link_secret"
+            setup_lines.is_empty(),
+            "示例配置不该给 setup_key 留行（含注释占位）：{setup_lines:?}"
+        );
+        assert!(
+            text.contains("--setup-key") && text.contains("SATNET_SETUP_KEY"),
+            "示例必须写清 setup-key 只能从命令行/环境变量给一次"
         );
     }
 

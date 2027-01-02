@@ -197,6 +197,18 @@ jobs:
           ./packaging/verify.sh 2>&1 | tee verify.log
           exit "${PIPESTATUS[0]}"
 
+      - name: 安装器的系统形态用例（root；一次性 runner 才开闸）
+        working-directory: stub-rs
+        run: |
+          # 这一组会真写 /etc/stubd、/usr/local/bin/stubd、/var/lib/stubd 并建 stubd 系统用户，
+          # 所以脚本默认关掉（开发机上跑会把测试造出来的假二进制装进真 PATH，2027-01-02 本机
+          # 就是这么中的）。GitHub 的 runner 是一次性虚拟机，这里显式开闸换回真覆盖：
+          # 「服务读的那份配置里完成登记」这条只能以 root 验。
+          sudo env STUB_TEST_ALLOW_SYSTEM_WRITES=1 bash packaging/tests/install-identity.sh
+          echo "--- 退出后自检：runner 上也不该留下 stubd 用户与系统级假二进制 ---"
+          ! getent passwd stubd
+          [ ! -e /usr/local/bin/stubd ]
+
       - name: 产物快照
         working-directory: stub-rs
         run: |

@@ -347,15 +347,23 @@ put_bin "$BIN_SYS"
 mkdir -p "$(dirname "$UNIT_SYS")"; cp "$UNIT_SRC" "$UNIT_SYS"
 mk_cfg "$CFG_USER" "$(rand64)"
 put_bin "$BIN_USER"
-t "卸系统级：提示还剩用户级"
+t "卸系统级：摘掉系统级那份，提示还剩用户级"
 run_install --uninstall --system
 code_is 0
 absent "$UNIT_SYS" "systemd 单元"
+# 卸载的语义是「程序没了、身份留着」：配置与状态目录故意保留（link_secret 在里面），
+# 但可执行文件必须跟着本次形态一起摘掉。旧版只删单元不删二进制，/usr/local/bin/stubd
+# 留在 PATH 上，run.sh / 容器 CMD / cron 一拉又是一台在跑 —— 中心那边看见「这台还在供」，
+# 人以为卸了。这一条是 2027-01-02 在真机上踩出来的（那台机器上真留了一份假包二进制）。
+absent "$BIN_SYS" "系统级可执行文件（本次该摘掉）"
 has "还有一份用户级的桩没动"
 exists "$BIN_USER" "用户级可执行文件（本次没动）"
-t "卸用户级：提示还剩系统级"
+# 上一例已把 $BIN_SYS 摘掉；这一例要验的是「卸用户级不碰系统级」，得先把那份放回去。
+put_bin "$BIN_SYS"
+t "卸用户级：摘掉用户级那份，提示还剩系统级"
 run_install --uninstall --run
 code_is 0
+absent "$BIN_USER" "用户级可执行文件（本次该摘掉）"
 has "还有一份系统级的桩没动"
 exists "$BIN_SYS" "系统级可执行文件（本次没动）"
 

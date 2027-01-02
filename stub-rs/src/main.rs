@@ -2470,11 +2470,20 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if !cfg.setup_key.is_empty() {
-        // 登记失败就直接让启动失败：档案没落成而继续跑，现象会是「桩一直在重连、
-        // 名单里始终没有本机」——那种状态最难排查。中心此刻已给了明确 reason。
-        // 登记成功后这一行就被删掉了，之后每次启动都不会再走这条路（只有一次副作用）。
-        enroll::ensure_enrolled(&mut cfg).await?;
+        if enroll::already_enrolled(&cfg) {
+            // 档案早就落成了（状态目录里有 enroll.ok），配置里这行 setup_key 就只是上一版
+            // 安装器留下的尾巴：别再拿它打中心，当场烧掉。
+            enroll::drop_leftover_setup_key(&mut cfg);
+        } else {
+            // 登记失败就直接让启动失败：档案没落成而继续跑，现象会是「桩一直在重连、
+            // 名单里始终没有本机」——那种状态最难排查。中心此刻已给了明确 reason。
+            // 登记成功后这一行就被删掉了，之后每次启动都不会再走这条路（只有一次副作用）。
+            enroll::ensure_enrolled(&mut cfg).await?;
+        }
     }
+    // 没有 setup_key 是常态（安装器只在装机那一次拿它换档案，不写进配置）：这时不试登记，
+    // 直接拨隧道。中心不认这枚 link_secret 时会走 identity_rejected_hint 那条路，话里已经
+    // 写清「带 --setup-key 重跑一次」。
     if !cfg.node_id.is_empty() {
         eprintln!(
             "[stubd] 提示：显式 node_id={} 只在对接不认识 setup-key 的老中心时才需要；正常留空，由中心编号。",

@@ -98,7 +98,8 @@ probe() {
   # （0.1.30 实装翻过一次——中心 401 后重跑，补的两行掉进 channels[4]，桩起不来）。
   _sec="$(LC_ALL=C grep -n -m1 -E '^[[:space:]]*\[' "${_cfg}" | cut -d: -f1)"
   _sec="${_sec:-999999}"
-  for _k in setup_key name link_secret; do
+  # setup_key 不在名单里：装机凭据是一次性的，0.1.36 起安装器不写进配置（下面单独盯它）
+  for _k in name link_secret; do
     _ln="$(LC_ALL=C grep -n -m1 -E "^[[:space:]]*${_k}[[:space:]]*=" "${_cfg}" | cut -d: -f1)"
     if [ -z "${_ln}" ]; then bad "${_tag}：${_k} 没落盘"; continue; fi
     if [ "${_ln}" -lt "${_sec}" ]; then
@@ -122,6 +123,11 @@ probe() {
     _inside="$(LC_ALL=C awk -v from="${_chan}" 'NR>from && /^[[:space:]]*(link_secret|setup_key)[[:space:]]*=/ {n++} END{print n+0}' "${_cfg}")"
     if [ "${_inside}" = "0" ]; then ok "${_tag}：渠道段里没有身份键"; else bad "${_tag}：渠道段里混进了 ${_inside} 行身份键"; fi
   fi
+  # 装机凭据不落盘：换着 awk 方言跑一遍，确认 strip_cfg_key 那段 awk 在 busybox/mawk/gawk
+  # 下都认「节点级那一段」，别只在本机的 gawk 上对。
+  _sk="$(LC_ALL=C grep -cE '^[[:space:]]*(#?[[:space:]]*)?setup_key[[:space:]]*=' "${_cfg}")"
+  if [ "${_sk}" = "0" ]; then ok "${_tag}：setup_key 没落盘（一次性凭据）"
+  else bad "${_tag}：setup_key 被写进配置了（${_sk} 行）"; fi
   # link_secret 必须是现生成的十六进制，不是示例里那句「请替换成中心发给你的节点令牌」
   _ls="$(LC_ALL=C sed -n 's/^[[:space:]]*link_secret[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${_cfg}" | head -1)"
   case "${_ls}" in

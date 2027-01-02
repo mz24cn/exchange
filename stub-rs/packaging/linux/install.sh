@@ -51,9 +51,11 @@
 #
 # 参数从哪来（必填只有 --setup-key；--secret 省略就现场生成。参数没凑齐之前，本脚本不会
 # 安装、注册、enable 或启动任何东西）：
-#   --setup-key 你在中心（https://x.ei.ac.cn）「API 密钥」页里的那条密钥（sk-…）。
-#              它只用来在中心给这台机器开一条节点档案：桩第一次启动时拿它换 link_secret，
-#              换完即焚（配置里那行删掉）。多台机器 = 每台各换各的，不搞配额；
+#   --setup-key 你在中心（https://x.ei.ac.cn）「API 密钥」页里的那条密钥（sk-…），
+#              或用环境变量 SATNET_SETUP_KEY 交进来（命令行上不留痕）。
+#              它只用来在中心给这台机器开一条节点档案：安装器现场拿它打一次 /satnet/enroll，
+#              用完即忘 —— **这一行不会写进配置文件**，落盘的只有 link_secret。也可以
+#              SATNET_SETUP_KEY=sk-… ./install.sh：命令行上不留这枚 key。多台机器各换各的；
 #              之后删掉或停用这条密钥，也不影响已建好的节点继续服务。
 #              缺了它，新机器装的桩拨不进中心（直连隧道默认关闭、卫星名单也要先有档案），
 #              所以新身份一律非 0 退出拒装 —— 装上去只会得到一台连不上网的常驻服务。
@@ -140,6 +142,7 @@ CENTER_WEB="https://x.ei.ac.cn"
 # 「密钥太短会拖低握手性能」那条产品约束，不是随手取的数。
 SECRET_MIN_CHARS=16
 
+# setup-key 有两种给法：--setup-key <sk-…>，或环境变量 SATNET_SETUP_KEY（见参数解析之后那段）
 SYSTEM=0; RUN=0; NO_START=0; SECRET=""; ACCOUNT=""; SETUP_KEY=""; CENTER=""; ENGINE=""; API_KEY=""; NAME=""; DEVICE=""; UNINSTALL=0; NEW_IDENTITY=0; UPDATE=0; NO_TAKEOVER=0; ADOPTED=0; ROOT_PREFIX=""
 # 原地升级（桩自己触发自动更新时走这条）：只换正在跑的那条可执行文件 + 按原形态重启。
 INPLACE=0; INPLACE_BIN=""; INPLACE_CFG=""
@@ -208,6 +211,17 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# 装机凭据也可以走环境变量：`curl … | bash` 这种形态里，命令行上那枚 key 会留在进程列表
+# （/proc/<pid>/cmdline 任何本地用户读得到）和 shell 历史里。显式 --setup-key 优先，
+# 环境变量只是补一条不留痕的给法 —— 两种都不写进配置文件。
+if [ -z "$SETUP_KEY" ] && [ -n "${SATNET_SETUP_KEY:-}" ]; then
+  SETUP_KEY="$SATNET_SETUP_KEY"
+  # 立刻从自己的环境里抹掉：下面 --run 那种形态是安装器直接把桩 nohup 起来的，桩会继承这份
+  # 环境 —— 那枚能花钱的 key 就会常驻在进程.environ 里（本机任何用户读 /proc/<pid>/environ
+  # 都能看到），正是这次要修的东西换了个地方躺着。登记时用的是下面那份临时赋值。
+  unset SATNET_SETUP_KEY
+fi
 
 # --root-prefix 定的是「系统级那一套住在哪个前缀下」，跟本次装哪一层是两件事：
 #   --root-prefix X                → 顺带按 --system 装（只落文件，将来的根不 enable 不启动）
@@ -470,8 +484,15 @@ if [ -n "$ROOT_PREFIX" ]; then SCOPED_BY_PREFIX=1; fi
 # 这台机器在中心的身份就在配置文件里那行 link_secret，删了它等于抹掉这台机器的历史。
 if [ "$UNINSTALL" = "1" ]; then
   # 先停 --run 起的后台进程：卸载脚本删的是二进制与单元，进程还活着就会一直握着旧配置跑。
-  for _pf in "$SYS_STATE/stubd.pid" "${HOME%/}/.local/share/stubd/stubd.pid" \
-             "${HOME%/}/.local/state/stubd/stubd.pid" "$USR_STATE/stubd.pid"; do
+  # 只停**本次这一种形态**的后台进程。带 --system 卸载时去读 ~/.local/share/stubd/stubd.pid
+  # 是错的：那份属于用户级的桩，下面还要专门提示它没动、留着让人自己卸；上面却已经把它杀了。
+  # （2027-01-02 本机踩过：一次 --system 卸载测试把在跑的用户级桩连 pid 一起收走了。）
+  if [ "$SYSTEM" = "1" ]; then
+    _pids="$SYS_STATE/stubd.pid"
+  else
+    _pids="${HOME%/}/.local/share/stubd/stubd.pid ${HOME%/}/.local/state/stubd/stubd.pid $USR_STATE/stubd.pid"
+  fi
+  for _pf in $_pids; do
     if [ -f "$_pf" ]; then
       _pid="$(cat "$_pf" 2>/dev/null || true)"
       if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
@@ -483,12 +504,30 @@ if [ "$UNINSTALL" = "1" ]; then
       rm -f "$_pf" 2>/dev/null || true
     fi
   done
-  unset _pf _pid
+  unset _pf _pid _pids
   if have_systemd; then
     systemctl disable --now satnet-stubd 2>/dev/null || true
     rm -f "$INST_UNIT"
     systemctl daemon-reload 2>/dev/null || true
     echo "[ok] 已移除 systemd 单元（$CFG 与 $STATE_DIR 保留）"
+  elif [ -f "$INST_UNIT" ]; then
+    # 容器里没有 systemd 在跑，可单元文件照样在盘上。只删单元不删程序、或者干脆两步都不删，
+    # 下次谁按 PATH、run.sh 或容器 CMD 一拉又是一台在跑 —— 中心那边看见的是「这台还在供」，
+    # 而人以为已经卸了。没有 systemctl 可 disable，就直接把文件拿走。
+    rm -f "$INST_UNIT" && echo "[ok] 已移除 systemd 单元文件（这台没有 systemd 在跑）：$INST_UNIT"
+  fi
+  # 本次形态的那一份可执行文件也拿走。上一版只删单元，二进制留在 /usr/local/bin/stubd
+  # （或 ~/.local/bin/stubd）里，PATH 一敲又是一台；卸载的语义应当是「程序没了、身份留着」，
+  # 留着的是配置与状态（link_secret 在那儿，见下面那句「故意留着」）。
+  # 用各自形态算好的那条路径，不再自己拼：--root-prefix 只挪系统级那份，用户级路径本来就是
+  # 从 $HOME 算出来的（测试里 HOME 就在 prefix 里，再拼一次前缀会变成 $SYSR$SYSR/home/…）。
+  if [ "$SYSTEM" = "1" ]; then UN_BIN="$SYS_BIN"; else UN_BIN="$USR_BIN"; fi
+  if [ -f "$UN_BIN" ]; then
+    if rm -f "$UN_BIN" 2>/dev/null; then
+      echo "[ok] 已移除可执行文件：$UN_BIN"
+    else
+      echo "[!] 删不掉 ${UN_BIN}（权限不够？）：手工 sudo rm -f \"${UN_BIN}\"" >&2
+    fi
   fi
   if [ "$(uname -s)" = "Darwin" ] && [ -f "$INST_PLIST" ]; then
     launchctl bootout system/com.satnet.stubd 2>/dev/null || launchctl remove com.satnet.stubd 2>/dev/null || true
@@ -1255,7 +1294,8 @@ if [ "$GENERATED" = "1" ] && [ -z "$SETUP_KEY" ]; then
     printf '      没档案的 link_secret 拨不进中心：直连隧道默认关闭，取卫星名单也要先有档案。\n'
     printf '      setup-key = 你在 %s 「API 密钥」页里的那条密钥（sk-…）。带上它重跑：\n' "$CENTER_WEB"
     printf '          sudo ./install.sh --system --setup-key sk-xxxxxxxxxxxxxxxxxxxx\n'
-    printf '      桩第一次启动时拿它登记一次，登记完即焚（配置里那行会被删掉）。\n'
+    printf '      装完这一步安装器拿它替这台机器登记一次（凭据只活在那条命令里），\n'
+    printf '      配置里从头到尾不写这枚 key：那是你在 web 上花钱的 API 密钥，不该落在盘上。\n'
     printf '      已经有档案的机器：从别处恢复 %s（那行 link_secret 就是这台机器的身份），\n' "$CFG"
     printf '      或者用 --secret <中心为该节点重新签发的新令牌>。本次没装、没注册、没启动。\n'
   } >&2
@@ -1637,9 +1677,12 @@ if [ -n "$ACCOUNT" ]; then
   set_toml account "$ACCOUNT"
 fi
 if [ -n "$SETUP_KEY" ]; then
-  # 装机登记凭据。桩第一次启动拿它 POST /satnet/enroll 建档，成功后会把这一行从配置里删掉
-  # （用后即焚）—— 那是一枚能花钱的 key，不该长期留在机器上。
-  set_toml setup_key "$SETUP_KEY"
+  # 装机登记凭据**不写进配置**：那是用户在中心 web 上花钱的那枚 API key，落盘等于把它交给
+  # 这台机器上所有读得到配置的人，而「写进去、等桩登记成功后自己删」有两个洞 —— 登记没成
+  # （key 打错 / 中心不可达 / 档案被拒）它就一直在盘上，系统级安装下配置属于 root 时桩还删不掉。
+  # 用法：装完这一段后由本脚本拿它打一次 /satnet/enroll（见 5.5 步），凭据只活在这条命令的
+  # 环境里，进程退出就没了。之后这台机器的身份只有 link_secret。
+  :
 fi
 if [ -n "$CENTER" ]; then
   # key 名要跟 stubd 读的字段一致：配置里是 center_url（config.rs 的字段表），
@@ -1660,7 +1703,7 @@ if [ -n "$DEVICE" ]; then
 fi
 if [ "$SYSTEM" = "1" ]; then protect_config; fi
 if [ -n "$SETUP_KEY" ]; then
-  echo "[i ] 身份参数已写入 ${CFG}（link_secret 来源：${SECRET_SRC}；setup_key 已写入，桩首次启动登记后会自动删掉这一行）"
+  echo "[i ] 身份参数已写入 ${CFG}（link_secret 来源：${SECRET_SRC}；setup_key 不写入配置，只用于下面那一次登记）"
   echo "[i ] 登记走的是 ${CENTER_WEB}/satnet/enroll：不占隧道、不计量，只把这台机器的 link_secret 落成档案"
 else
   echo "[i ] 身份参数已写入 ${CFG}（account 来源：${ACCOUNT_SRC}；link_secret 来源：${SECRET_SRC}）"
@@ -1782,6 +1825,88 @@ elif [ "$SYSTEM" = "1" ] && [ -f "$UNIT" ]; then
     echo "[warn] 容器里更稳的是让桩当 PID 1：容器 CMD 写 $DEST_BIN --config $CFG" >&2
     echo "[warn] 要开机自启（如 WSL）先启用 systemd，再重跑本脚本" >&2
   fi
+fi
+
+# ---------------- 5.5) 登记：setup-key 只活在这一条命令里 ----------------
+# 0.1.35 及以前的安装器把 setup_key 写进配置，指望桩登记成功后自己删那一行。两个洞：
+#   · 登记没成（key 打错 / 中心不可达 / 档案被拒）它就一直在盘上 —— 那是一枚能花钱的 API key；
+#   · 系统级安装下配置是 root:stubd 0640，桩以 stubd 身份跑，删不动属于 root 的那一行，
+#     于是「用后即焚」在最常见的安装形态下从来没发生过。
+# 改法：安装器自己拿它打一次 /satnet/enroll，打完即忘；配置里从头到尾不出现这一行。
+# 老配置里已经写着的，这里顺手删掉（桩那边也留了「读到就烧」的兼容路径，两边谁先删都行）。
+strip_cfg_key() { # $1 = 键名；只删节点级那一段，段头之后的同名键属于渠道/引擎，不碰
+  sk_n=$(LC_ALL=C awk -v key="$1" '
+    !sec && /^[[:space:]]*#?[[:space:]]*\[/ { sec = 1 }
+    !sec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") { n++ }
+    END { print n + 0 }
+  ' "$CFG" 2>/dev/null)
+  [ "${sk_n:-0}" -gt 0 ] || return 0
+  sk_tmp="$CFG.tmp.$$"
+  LC_ALL=C awk -v key="$1" '
+    !sec && /^[[:space:]]*#?[[:space:]]*\[/ { sec = 1 }
+    !sec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") { next }
+    { print }
+  ' "$CFG" > "$sk_tmp" && chmod 600 "$sk_tmp" && mv -f "$sk_tmp" "$CFG"
+  sk_rc=$?
+  [ "$sk_rc" = 0 ] || rm -f "$sk_tmp"
+  return "$sk_rc"
+}
+if [ -n "$SETUP_KEY" ]; then
+  strip_cfg_key setup_key || true   # 上一版安装器留下的那一行（本次不该再写， defensively 清一次）
+fi
+
+enroll_once() {
+  # 登记这一步交给桩自己做（stubd --enroll），安装器只负责把那枚凭据递进去：
+  # 清单（models[]）、name/device/vram 这批事实、以及「作废就换身份重试」这条路都在桩那边，
+  # 安装器另写一份 JSON 迟早跟 config.rs / 中心字段对不上号。
+  # 凭据走环境变量，不走命令行：/proc/<pid>/cmdline 是本机任何用户都读得到的。
+  if [ ! -x "$DEST_BIN" ]; then
+    echo "[warn] 没找到可执行文件 ${DEST_BIN}，登记这一步跳过了。" >&2
+    return 1
+  fi
+  if [ -n "$ROOT_PREFIX" ]; then
+    # --root-prefix 那个前缀是「将来才成为根的目录」，中心地址、证书、引擎都不在眼前：
+    # 这里不打中心，登记留给第一次真启动（装机凭据届时用 SATNET_SETUP_KEY 再给一次）。
+    echo "[i ] --root-prefix：不替这台机器登记（那是要将来才成立的环境）。第一次真启动时："
+    echo "     SATNET_SETUP_KEY='<装机凭据>' $DEST_BIN --config $CFG --enroll"
+    return 1
+  fi
+  if [ "$SYSTEM" = "1" ] && [ "$(id -u)" = "0" ] && id stubd >/dev/null 2>&1; then
+    # 系统级安装：桩是以 stubd 身份跑的，登记标记（state_dir 下的 enroll.ok）必须落在服务那个
+    # 状态目录里、属于服务自己 —— systemd 单元钉了 Environment=STUB_STATE_DIR=/var/lib/stubd
+    # 与 HOME=/var/lib/stubd，这里就照着钉。root 直接跑的话 enroll.ok 归 root、模式跟着 umask
+    # 收紧，服务那边读不到，等于每次开机多打一次中心。
+    # 路径与凭据都不拼进那条命令行：`su ... -c '...$VAR...'` 这种写法一旦被 shell 再解析一遍，
+    # 一个带引号的值就能改写这条命令。这里把值放进环境、把路径作为位置参数交给 sh。
+    en_out=$(SATNET_SETUP_KEY="$SETUP_KEY" STUB_STATE_DIR=/var/lib/stubd HOME=/var/lib/stubd \
+      su -s /bin/sh stubd -c '"$0" --config "$1" --enroll' "$DEST_BIN" "$CFG" 2>&1)
+  else
+    en_out=$(SATNET_SETUP_KEY="$SETUP_KEY" "$DEST_BIN" --config "$CFG" --enroll 2>&1)
+  fi
+  en_rc=$?
+  if [ "$en_rc" = 0 ]; then
+    printf '%s\n' "$en_out" | sed 's/^/[i ] /'
+    echo "[ok] 已向中心登记本机：这台机器的身份只剩 link_secret（$CFG 里没有、也不会有装机凭据）"
+    return 0
+  fi
+  # 登记没成不算装坏：桩照起、链路照连，被拒的原因中心已经在上面几行里说清了。
+  printf '%s\n' "$en_out" | sed 's/^/[warn] /' >&2
+  echo "[warn] 登记这一步没走通：桩照起、隧道照连，桩下次启动会再试；急着接上可重跑：" >&2
+  echo "[warn]   SATNET_SETUP_KEY='<装机凭据>' $DEST_BIN --config $CFG --enroll" >&2
+  return 1
+}
+ENROLL_NOTE=""
+# 带了 --setup-key 就在这里登记，哪怕 --no-start：登记只是打中心一次，不是拉起常驻进程，
+# 而「等下次启动再说」等于把那枚凭据再要一遍 —— 正是要避免的事。
+if [ -n "$SETUP_KEY" ]; then
+  if enroll_once; then ENROLL_NOTE="ok"; else ENROLL_NOTE="warn"; fi
+  if [ "$NO_START" = "1" ]; then
+    echo "[i ] 凭据只用了一次：${CFG} 里没有它，桩下次启动拿 link_secret 直接接上。"
+  fi
+else
+  # 没带 --setup-key：可能这台早就登记过（配置里有 link_secret 且桩已在跑），也可能第一次装。
+  # 桩自己会在启动时按 need_setup_key 提示，安装器在这里不替用户猜。
+  strip_cfg_key setup_key >/dev/null 2>&1 && echo "[i ] 清掉了配置里上一版安装器留下的 setup_key（登记凭据不该落在盘上）"
 fi
 
 # ---------------- 6) 按安装模式把常驻起来（身份已校验，这里只管起）----------------

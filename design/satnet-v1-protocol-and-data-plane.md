@@ -249,7 +249,9 @@ satnet-rs 的 `Limits::center_parity()` 就是中心那一列，测试钉住它�
 | 帧/限额/校验 | `crates/satnet-stun/` | stun/0 兼容 + v1 增量帧（`drain/revoke/usage_signed/migrate_ack`）、中心 parity 限额、`SeqGuard` |
 | 信任/目录/账本 | `crates/satnet-trust/` | SPKI pin 提取、Ed25519 密钥、签名目录与验签、hash-chain 账本、卫星排序（weight<=0 视为排空） |
 | 数据面内核 | `crates/satnet-core/` | 额度租约（reserve/settle/release/expire、epoch 不回退）、路由排除、请求状态（HeadSeen 后不换供给）、模型目录（路由与对外列表同一份真相）、排空计划 |
-| 卫星进程 | `crates/satnetd/` | 19191 供给隧道 WSS（Bearer link_secret，<16 字符升级前就拒）、注册/保活/坏帧容忍、排空广播 + WS Close(1001)、TLS 装载与 pin 自检、仅回环诊断口（`/healthz`、`/v1/models`、`/metrics`）、`keygen/pin/selfcheck/run` 子命令、未知配置键当场点名 |
+| 模型身份层（2026-12-28 起） | `crates/satnet-core/src/modelkey.rs` | 请求名 ↔ 桩声明名：`Exact` = 逐字节；`Loose` = ASCII 小写 + 去一个命名空间前缀（`nvidia/x` ↔ `x`）。**不**折叠 quant、**不**折叠 `:free`、**不自动**做子串/前缀。要前缀语义只能由消费方在末尾写 `*`（2026-12-29）：`nemotron-3-ultra-550b-a55b*` 同时命中裸名与 `:free`，永远算 `Loose`，并在同一隧道内先收敛到一个具体模型（公开名最短者优先）再读它的 channel/context/cold_start；空前缀与归一化后不足 3 字符的前缀不算通配。命中层级与**被服务的实际名字**进候选、日志、账本、统计；转发时把 JSON body 的 `model` 改写成实际名字（不可解析就原样透传）；`near_misses` 只给建议，不改 404 语义 |
+| 卫星本地选路统计（2026-12-28 起） | `crates/satnet-core/src/stats.rs` | 逐请求样本 + 逐次选路决策（含选不出来的 404/429）+ 被剔原因分布 + 影子选法（口径整轮统一）。落盘在 `<store_dir>/stats.jsonl`（与账本按字段分工：账本记结果，这份记选路现场，`request_id` 对号；不发中心），超 `stats_journal_max_bytes`（默认 32 MiB）转 `stats.jsonl.old` 留一份。**只写不读**（2026-12-29 定）：开机不把日志灌回内存，跨重启的分析在卫星进程外读这个文件；开机只从账本回灌二手结果，且不往日志里多写一行。落盘位置/额度/失败原因由 `/supply-stats` 的 `journal` 块报出（含写死的 `replayed_at_boot: false`）。不记提示词与响应正文。语义与口径见 `design/satnet-satellite-routing-stats.md` |
+| 卫星进程 | `crates/satnetd/` | 19191 供给隧道 WSS（Bearer link_secret，<16 字符升级前就拒）、注册/保活/坏帧容忍、排空广播 + WS Close(1001)、TLS 装载与 pin 自检、仅回环诊断口（`/healthz`、`/status`、`/v1/models`、`/metrics`、`/supply-stats`、`/supply-stats/brief`）、`keygen/pin/selfcheck/run` 子命令、未知配置键当场点名 |
 | 回环冒烟 | `scripts/loopback-smoke.sh` | 真实 `satnetd` + 真实 `stubd` + 本机 ollama：接入、模型目录、指标、SIGTERM 排空必须是 Close 而不是 RST |
 
 **尚未实现（别当成已完成）**：
@@ -259,13 +261,26 @@ satnet-rs 的 `Limits::center_parity()` 就是中心那一列，测试钉住它�
 - 卫星侧对中心签名目录只做**尽力解析**（取候选），严格验签在桩侧/高保证路径（`verify_directory`）。
 - `usage_signed` 上报与中心主账本对账、离线租约跨卫星原子性（§8 已记为已知限制）。
 - 多卫星发现/迁移的桩侧改造（桩目前只连一个 `center_url`）。
+- **真实排序仍然把中心 `weight` 放第一位**（`weight<=0` 视为排空）：硬参数过滤（`context` /
+  `input_modalities`）、冷状态准入、按实测 TTFT 与失败史排序**都还没上线**——统计层刚把证据
+  记下来，`shadow_differs` 就是换排序键的对照依据。决定权在卫星（用户方案 C），中心 weight
+  只是目前还挂在那儿的第一键。
+- **两条链路都是拉式，没有中心 → 卫星的推送**：
+  - 桩 → 卫星：桩每 `advertise_interval_secs`（默认 15s，下限 5s）发一帧 `T_MODELS`，
+    整表替换该隧道的模型列表；隧道内模型列表**没有 TTL**，只有新帧 / 隧道移除 / 断连会改它。
+    所以桩侧的模型启用、停止、加载最坏 15s 后被卫星看见。
+  - 中心 → 卫星：只有卫星主动问 `satnodes/1`（`ROSTER_POLL_SECS = 300`，且中心 epoch
+    按内容指纹**惰性**推进 —— 没卫星来问就不推）。中心 web 上改一个模型的启用/停用，
+    最坏 ~300s 后才变成卫星的供应门。中心侧目前没有面向卫星的常驻接收端，
+    卫星也只有每次上报时短开一条 WSS —— 想做"中心一改，卫星立刻知道"，
+    要先补的是这条常驻控制连接，不是调度算法。
 
 验收命令（每批都跑）：
 
 ```bash
 cd satnet-rs
 cargo fmt --all -- --check
-cargo test --workspace            # 帧/信任/内核/卫星：92 通过
+cargo test --workspace            # 帧/信任/内核/卫星：436 通过（含集成，2026-12-28）
 bash scripts/loopback-smoke.sh    # 真实二进制回环：SMOKE OK
 cd ../stub-rs && cargo test       # 现网桩 73 通过（M0 链路未被改动）
 ```

@@ -12,8 +12,14 @@
 //! 直接写进 provider_nodes.owner_user_id —— 于是 web 上的账号、结算 payout 的账号、roster 里的
 //! owner 是同一个账号，不用维护第二套映射。中心**不保存**这把 key（只读它认不认）。
 //!
-//! 用完即焚：登记成功之后 setup_key 从配置文件里删掉（`config::strip_setup_key_from_config`）。
-//! 后续的权利义务全在 link_secret 上，那枚能花钱的 key 不该长期躺在别人机器的配置里。
+//! 一次性凭据，**不落盘**：setup_key 只从 `--setup-key` / `SATNET_SETUP_KEY` 进来（安装器装机
+//! 那一次拿它换档案），**不写进配置文件**。理由很硬：它就是用户在 web 上花钱的那把 API key，
+//! 落盘等于把它交给这台机器上所有读得到配置的人；而「写进去、等登记成功再删」有两个洞 ——
+//! 登记没成（key 打错、中心不可达、档案被拒）它就一直躺在盘上，系统级安装下配置属于 root
+//! 时桩更是根本删不掉。桩仍读得懂老配置里遗留的那行（0.1.35 及以前的安装器写过）：照旧登记，
+//! 登记成功后用 `config::strip_setup_key_from_config` 烧掉；启动时发现本机早已建档、配置里却
+//! 还留着凭据，也当场烧掉（`drop_leftover_setup_key`）。
+//! 一次登记换一把长期身份：后续的权利义务全在 link_secret 上，那枚能花钱的 key 不该躺在机器上。
 //! 一台机器换一次：多台机器就是同一个 setup-key 换多把各自生成的 link_secret。
 
 use crate::config::Config;
@@ -49,18 +55,18 @@ pub async fn enroll(cfg: &mut Config) -> anyhow::Result<()> {
     // 装一次。此时本机那枚 link_secret 已被中心作废，相信本地标记等于拿一把废钥匙一直敲门
     // —— 日志里一串串 401、界面上永远「离线、一个模型都没有」，而唯一走通的出路是让人手工
     // 删掉配置文件。带凭据就向中心复查一次（判定为作废则就地换发新身份，见 enroll_reply）。
-    if already_enrolled(&cfg.link_secret) && cfg.setup_key.trim().is_empty() {
+    if already_enrolled_in(&marker_dir(cfg), &cfg.link_secret) && cfg.setup_key.trim().is_empty() {
         eprintln!(
             "[stubd] 本机已登记过（标记 {}），--enroll 不再打中心。\n  \
              换一台机器 = 换 link_secret；确认要重登记就删掉那个标记文件。",
-            marker_path().display()
+            marker_dir(cfg).join(MARKER_FILE).display()
         );
         return Ok(());
     }
     let r = enroll_reply(cfg).await?;
     // 手工 `--enroll` 也要落标记：否则这台机器每次开机都会再登一遍（中心只会回「已存在」，
     // 但「已经登过」这件事在桩这边应该看得见、查得到）。
-    mark_enrolled(&cfg.link_secret, &r.node_id);
+    mark_enrolled(cfg, &r.node_id);
     Ok(())
 }
 
@@ -71,9 +77,11 @@ async fn enroll_reply(cfg: &mut Config) -> anyhow::Result<EnrollReply> {
     let setup_key = cfg.setup_key.trim().to_string();
     if setup_key.is_empty() {
         anyhow::bail!(
-            "登记需要 setup-key（--setup-key / SATNET_SETUP_KEY / 配置里的 setup_key）：\n  \
+            "登记需要 setup-key（--setup-key <sk-…> 或 SATNET_SETUP_KEY=<sk-…>；\n  \
+             老配置里遗留的那行 setup_key 也照认，登记成功后会烧掉）：\n  \
              它就是你在 web 上用的那枚 API key，中心靠它确定这台机器属于哪个账号。\n  \
-             登记完就会被从配置里删掉，不需要也不应该长期留着。"
+             它一次用完就没了、不落到配置里（那枚 key 能花钱）；要重登记就再给一次：\n  \
+             SATNET_SETUP_KEY=<sk-…> stubd --config <这份配置> --enroll"
         );
     }
     if cfg.link_secret.trim().is_empty() {
@@ -168,12 +176,40 @@ pub async fn ensure_enrolled(cfg: &mut Config) -> anyhow::Result<()> {
     // 就是拿一把废钥匙一直敲门（现场看到的是「桩进程在跑、界面永远离线没有模型」）。
     // 代价：系统级安装的配置删不掉 setup_key 时，每次启动会多一次登记请求；中心对同一把
     // link_secret 是幂等的（回 exists），这个代价换掉「永远修不好的离线」是值得的。
-    if already_enrolled(&cfg.link_secret) && cfg.setup_key.trim().is_empty() {
+    if already_enrolled_in(&marker_dir(cfg), &cfg.link_secret) && cfg.setup_key.trim().is_empty() {
         return Ok(());
     }
     let r = enroll_reply(cfg).await?;
-    mark_enrolled(&cfg.link_secret, &r.node_id);
+    mark_enrolled(cfg, &r.node_id);
     Ok(())
+}
+
+/// 老配置里遗留的 setup_key：档案早就落成了，这把能花钱的 key 就再无用处 —— 当场烧掉。
+///
+/// 为什么要在启动路径上补这一刀：0.1.35 及以前的安装器会把 setup-key 写进配置文件，指望桩
+/// 登记成功后自己删。那条路有两个洞：登记没成（key 打错、中心不可达、档案被拒）它就一直在盘上；
+/// 系统级安装里配置属于 root，桩根本删不掉。现在安装器不写了，但**已经装上的机器上还有**，
+/// 所以启动时只要看见「本机已登记 + 配置里还留着凭据」就删一次，并在日志里说清删了什么。
+pub fn drop_leftover_setup_key(cfg: &mut Config) {
+    if cfg.setup_key.trim().is_empty() || cfg.setup_key_source != "config file" {
+        return;
+    }
+    if crate::config::strip_setup_key_from_config(&cfg.config_path) {
+        cfg.setup_key.clear();
+        cfg.setup_key_source = "unset";
+        eprintln!(
+            "[stubd] 已删掉 {} 里遗留的 setup_key：这台的身份只有 link_secret，\n  \
+             那枚 API key 能花钱，本来就不该躺在别人机器上（0.1.36 起安装器也不写了）。\n  \
+             以后要在中心重建档：SATNET_SETUP_KEY=<sk-…> stubd --config {} --enroll。",
+            cfg.config_path, cfg.config_path
+        );
+    } else {
+        eprintln!(
+            "[stubd] ⚠ {} 里还有一行 setup_key，但桩删不掉（多半是系统级安装、配置属于 root）：\n  \
+             那枚 key 能花钱，请手工删掉那一行；桩每次启动都会再提醒一次。",
+            cfg.config_path
+        );
+    }
 }
 
 /// 隧道握手被挡，是不是「本机这枚 link_secret 中心不认」这一类？
@@ -266,15 +302,26 @@ fn new_link_secret() -> String {
 
 const MARKER_FILE: &str = "enroll.ok";
 
-/// 登记标记放在状态目录，不放配置文件旁边：系统级安装下配置是 root:stubd 0640，
-/// 服务用户写不回去；状态目录是安装器建好的 0700，属主就是跑服务的那个人。
-fn marker_dir() -> std::path::PathBuf {
-    let (_, state, _, _) = crate::config::base_dirs();
-    state
+/// 登记标记放在**这台桩自己报的那个状态目录**里，不另起一套推导，也不放配置文件旁边：
+/// 系统级安装下配置是 root:stubd 0640，服务用户写不回去；状态目录是安装器建好的，
+/// 属主就是跑服务的那个人。
+///
+/// 为什么要接 `cfg` 而不是就地调 `base_dirs()`：`--print-paths` 报给运维的就是
+/// `cfg.state_dir`，两处各算各的迟早漂移（`enroll.ok` 到底在哪，是排查「为什么每次开机
+/// 都重登一遍」时第一个被问到的路径）。跟着 cfg 走还顺手留出 `STUB_STATE_DIR` 这条路：
+/// 安装器以 root 手工跑那一次 `--enroll` 时，把这个变量钉成 systemd 单元里同一个目录，
+/// 装机那次落下的标记服务才读得见 —— 否则标记掉进 /root/.local/share，下次启动多打一次中心。
+fn marker_dir(cfg: &Config) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(cfg.state_dir.trim());
+    if dir.as_os_str().is_empty() {
+        let (_, state, _, _) = crate::config::base_dirs();
+        return state;
+    }
+    dir
 }
 
-pub fn marker_path() -> std::path::PathBuf {
-    marker_dir().join(MARKER_FILE)
+pub fn marker_path(cfg: &Config) -> std::path::PathBuf {
+    marker_dir(cfg).join(MARKER_FILE)
 }
 
 fn secret_digest(link_secret: &str) -> String {
@@ -287,8 +334,8 @@ fn secret_digest(link_secret: &str) -> String {
     s
 }
 
-fn mark_enrolled(link_secret: &str, node_id: &str) {
-    mark_in(&marker_dir(), link_secret, node_id)
+fn mark_enrolled(cfg: &Config, node_id: &str) {
+    mark_in(&marker_dir(cfg), &cfg.link_secret, node_id)
 }
 
 fn mark_in(dir: &std::path::Path, link_secret: &str, node_id: &str) {
@@ -308,8 +355,8 @@ fn mark_in(dir: &std::path::Path, link_secret: &str, node_id: &str) {
 /// 或中心侧 429/5xx 时，「登记失败 → 拒绝启动」会把一台本来健康的节点锁死。
 /// 标记按 link_secret 摘要绑定：换了 secret（等于换一台节点）标记自动失效，
 /// 不会把新身份误当成「已登记」。
-pub fn already_enrolled(link_secret: &str) -> bool {
-    already_enrolled_in(&marker_dir(), link_secret)
+pub fn already_enrolled(cfg: &Config) -> bool {
+    already_enrolled_in(&marker_dir(cfg), &cfg.link_secret)
 }
 
 fn already_enrolled_in(dir: &std::path::Path, link_secret: &str) -> bool {
@@ -1064,5 +1111,108 @@ base = "https://api.vendor.example/v1"
             "列不到模型时不该带 models（中心把空清单当成明确的断供）：{body}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 标记落在**这台桩自己报的那个状态目录**里：`--print-paths` 报的是 `cfg.state_dir`，
+    /// `enroll.ok` 就必须在那儿。安装器以 root 跑那一次 `--enroll` 时把 `STUB_STATE_DIR` 钉成
+    /// systemd 单元里同一个目录，服务（`User=stubd`）才读得见装机那次落下的标记；不然下次
+    /// 开机多打一次中心，而现场看起来只是「日志里又多了一条登记」。
+    #[test]
+    fn the_enroll_marker_lands_in_the_state_dir_this_stub_reports() {
+        use clap::Parser;
+        let base = std::env::temp_dir().join(format!("stubd-enroll-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_dir = base.join("etc");
+        std::fs::create_dir_all(&cfg_dir).expect("建配置目录");
+        let file = cfg_dir.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写配置");
+
+        let cli = super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let mut cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        // 装机的安装器与服务对齐状态目录靠的就是这个值；这里直接改它，验证标记跟着它走
+        let pinned = base.join("state");
+        cfg.state_dir = pinned.to_string_lossy().to_string();
+
+        assert_eq!(marker_path(&cfg), pinned.join(MARKER_FILE), "标记应在 cfg.state_dir 里");
+        assert!(!already_enrolled(&cfg), "没登过不该说登过");
+        mark_enrolled(&cfg, "node-77");
+        assert!(already_enrolled(&cfg), "登过就该认");
+        // 同一份配置、换了 link_secret（= 换一台机器）：标记必须失效
+        cfg.link_secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        assert!(!already_enrolled(&cfg), "换了 secret 还认旧标记 = 拿废钥匙敲门");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 老配置里遗留的 setup_key（0.1.35 及以前的安装器写进去的）：档案早就落成了，这行就是尾巴。
+    /// 烧掉文件里那一行、内存里也清掉 —— 否则「这次启动到底还会不会拿它打中心」说不清。
+    #[test]
+    fn leftover_setup_key_is_burned_from_the_config_and_from_memory() {
+        use clap::Parser;
+        let base = std::env::temp_dir().join(format!("stubd-enroll-burn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("建临时目录");
+        let file = base.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nsetup_key = \"sk-LEGACY-LEFTOVER-0000000000\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写配置");
+
+        let cli = super::super::config::Cli::parse_from(["stubd", "--config", file.to_str().unwrap()]);
+        let mut cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        assert_eq!(cfg.setup_key_source, "config file", "这份配置的凭据来自文件");
+        drop_leftover_setup_key(&mut cfg);
+
+        let after = std::fs::read_to_string(&file).expect("读回配置");
+        assert!(!after.contains("sk-LEGACY-LEFTOVER"), "配置里那行没删掉：{after}");
+        assert!(
+            after.contains("24326f6ef501f297057a5026442720e7"),
+            "link_secret 不该被动：{after}"
+        );
+        assert!(cfg.setup_key.trim().is_empty(), "内存里那份也该清掉");
+        // 再跑一次不该炸（重启循环里这条会被反复调用）
+        drop_leftover_setup_key(&mut cfg);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 命令行 / 环境变量给的凭据**没有落盘**可言：不该被「清理遗留」这条路误当成文件里的东西
+    /// 去改写配置（更不该顺手把进程自己那份清没，让这次登记失去凭据）。
+    #[test]
+    fn a_key_given_on_the_command_line_is_not_touched_as_a_leftover() {
+        use clap::Parser;
+        let base = std::env::temp_dir().join(format!("stubd-enroll-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("建临时目录");
+        let file = base.join("config.toml");
+        std::fs::write(
+            &file,
+            "link_secret = \"24326f6ef501f297057a5026442720e7\"\nengine_base = \"http://127.0.0.1:11434\"\n",
+        )
+        .expect("写配置");
+
+        let cli = super::super::config::Cli::parse_from([
+            "stubd",
+            "--config",
+            file.to_str().unwrap(),
+            "--setup-key",
+            "sk-FROM-CLI-0000000000000000000",
+        ]);
+        let mut cfg = super::super::config::Config::resolve(&cli).expect("解析配置");
+        assert_eq!(cfg.setup_key_source, "cli", "凭据来源应是命令行");
+        drop_leftover_setup_key(&mut cfg);
+        assert_eq!(
+            cfg.setup_key, "sk-FROM-CLI-0000000000000000000",
+            "命令行给的那次机会不能被清掉"
+        );
+        let after = std::fs::read_to_string(&file).expect("读回配置");
+        assert!(
+            !after.contains("setup_key"),
+            "命令行给的凭据不该被写进配置：{after}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

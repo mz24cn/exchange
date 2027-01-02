@@ -45,8 +45,9 @@ param(
     # 已废弃：以前靠账号名定归属（中心会把节点挂到管理员配的 node_owner 户头上）。
     # 带上不报错（老命令还能跑完），但归属只由 -SetupKey 决定，改它也换不了归属。
     [string]$Account = "",
-    # 装机登记凭据：你在中心 web「API 密钥」页里那枚 key（sk-…）。桩第一次启动拿它
-    # POST /satnet/enroll 建档，登记成功后这一行会被桩从配置里删掉（用后即焚）。
+    # 装机登记凭据：你在中心 web「API 密钥」页里那枚 key（sk-…）。**一次性，不落配置**：
+    # 脚本在注册计划任务之前拿它打一次 POST /satnet/enroll 建档案，进程退出这枚 key 就没了，
+    # 之后这台机器的身份只有 link_secret。也可以 $env:SATNET_SETUP_KEY 传进来（命令行上不留痕）。
     # 只有「现场生成新 link_secret」（= 中心还没有这台机器的档案）时必须有它，否则拒装；
     # 已有档案的机器（配置里带着 link_secret，或 -Secret 传了中心签发的令牌）不带也能装。
     [string]$SetupKey = "",
@@ -158,7 +159,14 @@ if ($Account) {
     [Console]::Error.WriteLine("[i ] -Account 已废弃并被忽略：归属由 -SetupKey（中心 API 密钥）决定，不在这里改。")
 }
 if ($Account -match '["\\\x00-\x1f\x7f]') { FailValue "account 不能含双引号、反斜杠或控制字符（当前值会写坏 $cfg）" }
-if ($SetupKey -match '["\\\x00-\x1f\x7f]') { FailValue "setup-key 不能含双引号、反斜杠或控制字符（当前值会写坏 $cfg）" }
+# -SetupKey 也可以走环境变量：命令行上那枚 key 会留在进程列表与 PowerShell 历史里，谁都能
+# 翻出来；两种给法都一样不落盘、都只用一次。
+$SetupKeyFrom = "命令行"
+if ([string]::IsNullOrWhiteSpace($SetupKey) -and $env:SATNET_SETUP_KEY) {
+    $SetupKey     = $env:SATNET_SETUP_KEY.Trim()
+    $SetupKeyFrom = "环境变量"
+}
+if ($SetupKey -match '["\\\x00-\x1f\x7f]') { FailValue "setup-key 不能含双引号、反斜杠或控制字符（多半是复制错了，这枚 key 用不了）" }
 
 $SecretSource = "命令行"
 $Generated = $false
@@ -194,7 +202,7 @@ if ($Generated -and [string]::IsNullOrWhiteSpace($SetupKey)) {
     [Console]::Error.WriteLine("      没档案的 link_secret 拨不进中心：直连隧道默认关闭，取卫星名单也要先有档案。")
     [Console]::Error.WriteLine("      setup-key = 你在 $CenterWeb 「API 密钥」页里的那条密钥（sk-…）。带上它重跑：")
     [Console]::Error.WriteLine("          .\install-service.ps1 -SetupKey sk-xxxxxxxxxxxxxxxxxxxx")
-    [Console]::Error.WriteLine("      桩第一次启动时拿它登记一次，登记完即焚（配置里那行会被删掉）。")
+    [Console]::Error.WriteLine("      装机时登记一次，登记完即忘：**这枚 key 不写进配置文件**，落盘的只有 link_secret。")
     [Console]::Error.WriteLine("      已经有档案的机器：恢复 $cfg（那行 link_secret 就是这台机器的身份），")
     [Console]::Error.WriteLine("      或者用 -Secret <中心为该节点重新签发的新令牌>。本次没写、没注册、没启动。")
     exit 1
@@ -224,8 +232,19 @@ function Set-TomlValue([string]$Key, [string]$Value) {
         $script:cfgText = [regex]::Replace($script:cfgText, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $line })
     } else { $script:cfgText += "`r`n" + $line + "`r`n" }
 }
+# 只删顶层那一条同名键（含被注释掉的那条占位）：[[channels]] 之类段里的同名键是渠道自己的，不碰。
+function Remove-TomlValue([string]$Key) {
+    $pattern = '(?m)^\s*#?\s*' + $Key + '\s*=.*\r?\n'
+    $script:cfgText = [regex]::Replace($script:cfgText, $pattern, '')
+}
 if ($Account) { Set-TomlValue "account" $Account }      # 显式给了才写：中心已不按 account 定归属
-if ($SetupKey) { Set-TomlValue "setup_key" $SetupKey }  # 登记凭据，桩首次启动登记成功后会被桩删掉（用后即焚）
+# setup_key **不写进配置**（0.1.36 起）：它是用户在中心 web 上花钱的那枚 API key，落盘等于交给
+# 这台机器上所有读得到配置的人；而「写进去、等桩登记成功后自己删」有两个洞 —— 登记没成
+# （key 打错 / 中心不可达 / 档案被拒）它就一直在盘上，计划任务以 Limited 权限跑时还未必删得动。
+# 现在由本脚本在注册计划任务之前拿它打一次 /satnet/enroll（见下面「登记」那一节），用完即忘。
+# 老配置里遗留的那一行在这里顺手删掉（桩那边也留了「读到就烧」的兼容路径，谁先删都行）。
+$StrippedSetupKey = [regex]::IsMatch($cfgText, '(?m)^\s*setup_key\s*=')
+if ($StrippedSetupKey) { Remove-TomlValue "setup_key" }
 Set-TomlValue "link_secret" $Secret
 if ($Center) { Set-TomlValue "center_url" $Center }      # key 名跟 config.rs 的字段一致
 # Windows 这边 0.1.31 仍然写节点级老键（一路引擎的单一形状），不写 [[channels]]：
@@ -307,9 +326,13 @@ try {
 icacls $cfg /inheritance:r /grant:r "SYSTEM:F" "${RunAsUser}:F" "BUILTIN\Administrators:F" | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "无法保护配置文件（icacls 失败）。" }
 $ConfigOrigin = if ($SeededFromExample) { "配置由随包示例生成" } else { "沿用已有配置" }
+if ($StrippedSetupKey) {
+    Write-Host "[i ] 清掉了配置里上一版安装器留下的 setup_key（登记凭据不该落在盘上）"
+}
 if ($SetupKey) {
-    Write-Host "身份参数已写入 $cfg（link_secret 来源：$SecretSource；setup_key 已写入，桩首次启动登记后会自动删掉这一行；$ConfigOrigin）"
+    Write-Host "身份参数已写入 $cfg（link_secret 来源：$SecretSource；setup_key 来源：$SetupKeyFrom，不写入配置，只用于下面那一次登记；$ConfigOrigin）"
     Write-Host "登记走的是 $CenterWeb/satnet/enroll：不占隧道、不计量，只把这台机器的 link_secret 落成档案。"
+    Write-Host "登记由本脚本现拿现用，命令跑完这枚 key 就没了；想连命令行都不留：`$env:SATNET_SETUP_KEY='<装机凭据>' 然后不带 -SetupKey 重跑。"
 } else {
     Write-Host "身份参数已写入 $cfg（account 来源：$AccountSource；link_secret 来源：$SecretSource；$ConfigOrigin）"
 }
@@ -363,6 +386,35 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 #   1) 把身份目录钉死在 $InstallDir —— 换 RunAsUser（当前用户 → SYSTEM）时
 #      配置（含 link_secret）与账本不会跟着账号搬到另一个 AppData，中心侧不会把这台机器当成新的；
 #   2) 日志落到 logs\stubd.log，出问题时有的看。
+# ---------- 登记：拿 -SetupKey 打一次 /satnet/enroll，用完即忘 ----------
+# 这一步交给桩自己做（stubd.exe --enroll），脚本只把那枚凭据递进去：模型清单、name/device/vram
+# 这批事实，以及「中心说这把 link_secret 作废了就换身份重试」那条路都在桩那边；脚本自己拼一份
+# JSON 迟早跟 config.rs / 中心字段对不上号。
+# 凭据走环境变量不走命令行：命令行会留在进程列表与 shell 历史里，谁都能翻出来。
+# 登记标记（state\enroll.ok）要落在计划任务用的那个状态目录里 —— 不钉这个变量，桩下次启动
+# 读不到标记，会每次开机多打一次中心。
+if ($SetupKey) {
+    $env:STUB_CONFIG_DIR  = $InstallDir
+    $env:STUB_STATE_DIR   = $state
+    $env:SATNET_SETUP_KEY = $SetupKey
+    try {
+        $enrollOut = & $installedExe --config $cfg --enroll 2>&1
+        $enrollRc = $LASTEXITCODE
+    } catch {
+        $enrollOut = "$($_.Exception.Message)"
+        $enrollRc = 1
+    }
+    Remove-Item Env:\SATNET_SETUP_KEY -ErrorAction SilentlyContinue
+    if ($enrollRc -eq 0) {
+        foreach ($l in $enrollOut) { Write-Host "[i ] $l" }
+        Write-Host "已向中心登记本机：这台机器的身份只剩 link_secret（$cfg 里没有、也不会有装机凭据）"
+    } else {
+        foreach ($l in $enrollOut) { Write-Host "[warn] $l" }
+        Write-Host "[warn] 登记这一步没走通：计划任务照注册、隧道照连，桩下次启动会再试；急着接上可重跑："
+        Write-Host "[warn]   `$env:SATNET_SETUP_KEY='<装机凭据>'; & $installedExe --config $cfg --enroll"
+    }
+}
+
 $runner = Join-Path $InstallDir "run-stubd.cmd"
 @(
     '@echo off',

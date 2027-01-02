@@ -54,8 +54,19 @@ ok()   { PASS=$((PASS + 1)); }
 no()   { FAIL=$((FAIL + 1)); echo "  [FAIL] $1" >&2; }
 sk()   { SKIP=$((SKIP + 1)); echo "  [skip] $1" >&2; }
 ck1()  { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok; else no "$d"; fi; }
-grepF() { grep -qF -- "$2" "$1"; }
-notgrepF() { ! grep -qF -- "$2" "$1"; }
+# 两种写法都在用：grepF 文件 模式 / notgrepF -- 模式 文件。老写法下 $1 是 "--"，
+# 于是真的去 grep 一个叫 "--" 的文件 —— 每次必然"没找到"，断言恒真（秘密有没有回显根本没看）。
+# 现在认下这个形态，并且在文件不存在时判失败：文件都没有，不能算"没回显"。
+_grepf() {
+  if [ "$1" = "--" ]; then grep -qF -- "$2" "$3"; else grep -qF -- "$2" "$1"; fi
+}
+grepF() { _grepf "$@"; }
+notgrepF() {
+  local _f
+  if [ "$1" = "--" ]; then _f="$3"; else _f="$1"; fi
+  [ -f "$_f" ] || return 1
+  if _grepf "$@"; then return 1; else return 0; fi
+}
 
 # ---------- 主机现场：跑之前存不存在，退出时按原样收回 ----------
 PRE_ETC=0; [ -e /etc/stubd ] && PRE_ETC=1
@@ -206,9 +217,9 @@ ck1 '装完有配置文件' test -f "$CFG"
 S1=$(get_cfg link_secret)
 ck1 '安装器自己生成了 link_secret' test -n "$S1"
 ck1 '生成的 link_secret 够长（32 字节 = 64 个十六进制）' test "${#S1}" -ge 64
-ck1 'setup_key 落进配置（桩首次登记成功后会自己删掉这一行）' test "$(get_cfg setup_key)" = "$SETUP_KEY"
+ck1 'setup_key 不落进配置（装机凭据一次性，登记由安装器现拿现用）' test -z "$(get_cfg setup_key)"
 ck1 '没让人手填 token：配置里只有一条 link_secret' test "$(count_key link_secret)" = 1
-ck1 '凭据条数：配置里也只有一条 setup_key' test "$(count_key setup_key)" = 1
+ck1 '凭据条数：配置里一条 setup_key 都没有' test "$(count_key setup_key)" = 0
 ck1 '终端输出不回显 setup-key' notgrepF -- "$SETUP_KEY" "$d/out"
 ck1 'stderr 也不回显 setup-key' notgrepF -- "$SETUP_KEY" "$d/err"
 ck1 '默认命令不写 center_url（出厂中心在包里）' test "$(count_key center_url)" = 0
@@ -220,7 +231,7 @@ ck1 '终端输出里没有 link_secret 明文' notgrepF -- "$S1" "$d/out"
 run_page "$d" "$RUN_BASE"
 ck1 '第二次跑退出码 0' test "$(cat "$d/rc")" = 0
 ck1 '第二次跑 link_secret 不变' test "$(get_cfg link_secret)" = "$S1"
-ck1 '第二次跑 setup_key 仍是那一条（删它的是桩登记成功之后，不是安装器）' test "$(get_cfg setup_key)" = "$SETUP_KEY"
+ck1 '第二次跑也不补 setup_key（安装器从来就不写它）' test "$(count_key setup_key)" = 0
 ck1 '第二次跑也没凭空写 api_key' test "$(count_key api_key)" = 0
 
 # ============ 3) 已有身份与引擎设置：重跑不许抹掉 ============
@@ -342,9 +353,11 @@ ck1 '自解压外壳有 usage（裸调用只打印用法）' grepF "$SE_WRAP" 'u
 ck1 '自解压外壳认 --verify-only / --unpack' grepF "$SE_WRAP" '--verify-only'
 ck1 'Windows 自解压外壳收 GNU 开关名' grepF "$SE_WIN" '"--setup-key"'
 ck1 'Windows 自解压外壳把 --update 翻成 -Update' grepF "$SE_WIN" '"--update"'
-ck1 'install.sh 把 setup-key 写成 stubd 认的 setup_key' grepF "$SRC_INSTALL" 'set_toml setup_key'
+ck1 'install.sh 不把 setup-key 写进配置' notgrepF "$SRC_INSTALL" 'set_toml setup_key'
+ck1 'install.sh 拿 --setup-key 现登记一次（把凭据交给桩，走环境变量）' grepF "$SRC_INSTALL" 'SATNET_SETUP_KEY="$SETUP_KEY" "$DEST_BIN" --config "$CFG" --enroll'
 ck1 'ps1 有 -SetupKey 参数' grepF "$PS1_SRC" '[string]$SetupKey'
-ck1 'ps1 把 setup-key 写成 stubd 认的 setup_key' grepF "$PS1_SRC" 'Set-TomlValue "setup_key"'
+ck1 'ps1 不把 setup-key 写进配置' notgrepF "$PS1_SRC" 'Set-TomlValue "setup_key"'
+ck1 'ps1 拿 -SetupKey 现登记一次（走环境变量 + stubd --enroll）' grepF "$PS1_SRC" '$env:SATNET_SETUP_KEY = $SetupKey'
 ck1 '新机器没有 setup-key 就拒装（linux）' grepF "$SRC_INSTALL" '缺 setup-key / Missing setup-key'
 ck1 '新机器没有 setup-key 就拒装（windows）' grepF "$PS1_SRC" '缺 setup-key / Missing setup-key'
 ck1 'install.sh 把密钥写成 stubd 认的 api_key' grepF "$SRC_INSTALL" 'set_toml api_key'
