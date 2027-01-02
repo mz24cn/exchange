@@ -63,7 +63,7 @@ out="$(mktemp)"
   for f in /tmp/stubd-test-*.log; do
     [ -f "$f" ] || continue
     echo
-    echo "## $f（FAIL/SKIP/小结）"
+    echo "## ${f}（FAIL/SKIP/小结）"
     grep -E "FAIL|SKIP|通过 [0-9]+" "$f" | tail -60
   done
 
