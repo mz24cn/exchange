@@ -739,6 +739,24 @@ fn tail_chars(s: &str, max: usize) -> String {
     format!("…{}", &s[start..])
 }
 
+/// 我们是被谁带起来的（macOS 上判断常驻形态用）。
+///
+/// 为什么不用 `std::os::unix::process::parent_pid()`：本机 rustc 1.100 有，CI 的 mac
+/// runner 上没有（E0425：not found in `std::os::unix::process`）—— 0.1.35 第一次发不
+/// 出去就是卡在这行，本地全绿、只有 mac 那条队红。`ps -o ppid= -p <自己>` 在 BSD ps 与
+/// GNU ps 上都成立：一次 fork 换掉「依赖某个编译器版本」。
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn parent_pid_unix() -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 /// 当前进程是以哪种形态跑的：决定重启时给安装器 `--system` 还是 `--run`。
 ///
 /// 为什么要在桩这边判而不让安装器自己猜：它会按「此刻的环境」重新选形态，
@@ -758,11 +776,17 @@ pub fn current_form_override() -> Option<&'static str> {
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS 上 launchd 就是 pid 1；父进程是它 = 常驻形态。
-        if std::os::unix::process::parent_pid() == 1 {
-            return Some("--system");
+        // 常驻形态的标志是那个 LaunchDaemon 定义在不在，而不只是「父进程是 1」：
+        // `nohup stubd &` 的父壳退出后，桩会被 launchd 收养、ppid 也变成 1，
+        // 只看 ppid 就会把后台形态答成常驻形态 —— 安装器随之换单元、换落点，
+        // 按原路径拉起它的那条 wrapper 第二天起的还是旧文件。
+        let resident = std::path::Path::new("/Library/LaunchDaemons/com.satnet.stubd.plist").exists();
+        match (resident, parent_pid_unix()) {
+            (true, Some(1)) => Some("--system"),
+            // plist 在、却问不出父进程：不猜形态，交给安装器按它自己的规则判。
+            (true, None) => None,
+            _ => Some("--run"),
         }
-        return Some("--run");
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
@@ -1616,5 +1640,25 @@ mod tests {
 
         f.body_sha256 = Some("00".repeat(32));
         assert!(body_of(&f).unwrap_err().contains("body_sha256"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_who_started_us_with_a_plain_ps() {
+        // 0.1.35 在 CI 的 mac runner 上就是编在这类「本机有、runner 没有」的 API 上：
+        // std::os::unix::process::parent_pid() 本机 1.100 编得过，runner 上 E0425。
+        // 换成 ps 之后这条必须仍然问得出父进程（测试进程一定有父进程）。
+        let p = parent_pid_unix();
+        assert!(matches!(p, Some(n) if n > 0), "ps 问不出父进程：{:?}", p);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_never_calls_a_background_stub_a_daemon() {
+        // 常驻形态必须由那个 LaunchDaemon 定义说话。CI 的 mac runner 上它不在，
+        // 于是无论父进程是谁都不该答 --system —— 答错了安装器就换单元、换落点，
+        // 按原路径拉起桩的那条 wrapper 白写。
+        assert!(!std::path::Path::new("/Library/LaunchDaemons/com.satnet.stubd.plist").exists());
+        assert_ne!(current_form_override(), Some("--system"));
     }
 }
